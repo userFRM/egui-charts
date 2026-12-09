@@ -1537,8 +1537,8 @@ impl StudyTemplate {
             }
             changed = true;
         }
-        // Wedges saved before targets and the 600-bar limit draw no target and keep every wedge; a
-        // target style follows their three plot styles.
+        // Wedges saved before targets and the 600-bar limit draw no target and keep every wedge and
+        // their 100-bar span; a target style follows their three plot styles.
         if builtin_source
             && matches!(study, "Rising Wedge" | "Falling Wedge")
             && declares("price_targets")
@@ -1547,6 +1547,7 @@ impl StudyTemplate {
                 ("price_targets", InputValue::Choice(3)),
                 ("recent", InputValue::Toggle(false)),
                 ("held_boundaries", InputValue::Toggle(false)),
+                ("max_bars", InputValue::Length(100)),
             ] {
                 if !has(id) {
                     template.inputs.push((id.to_owned(), value));
@@ -2036,11 +2037,17 @@ impl StudyTemplate {
                     changed = true;
                 }
             }
-            // Saves from before the refined rules keep their rules.
+            // Saves from before the refined rules keep their rules and, for reversal formations,
+            // the 200-bar span they opened with.
             if declares("refined_rules") && !has("refined_rules") {
                 template
                     .inputs
                     .push(("refined_rules".to_owned(), InputValue::Toggle(false)));
+                if declares("depth") && !declares("pole") && !has("max_length") {
+                    template
+                        .inputs
+                        .push(("max_length".to_owned(), InputValue::Length(200)));
+                }
                 changed = true;
             }
             // A single formation's earlier saves drop the inputs its rule never read.

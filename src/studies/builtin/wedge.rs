@@ -50,7 +50,7 @@
 //! reached when those outcomes are known (an Indefinable one raises neither) and Pattern breakout
 //! on the breakout bar; display filters change none of them. Numerical outputs remain causal in
 //! either presentation. Bars with a non-finite high, low or close are skipped. The defaults are 5
-//! bars on each side of a pivot, 2 touches, a convergence of 10 percent, at most 100 bars, 5
+//! bars on each side of a pivot, 2 touches, a convergence of 10 percent, at most 600 bars, 5
 //! confirmed wedges, Patterns and Price targets All, and Latest 600 bars only and Require closes
 //! inside the boundaries on.
 
@@ -215,8 +215,8 @@ impl<const RISING: bool> Wedge<RISING> {
     ///
     /// ```
     /// use egui_charts::studies::{FallingWedge, RisingWedge};
-    /// let rising = RisingWedge::new(5, 5, 2, 10, 100, 5);
-    /// let falling = FallingWedge::new(5, 5, 2, 10, 100, 5);
+    /// let rising = RisingWedge::new(5, 5, 2, 10, 600, 5);
+    /// let falling = FallingWedge::new(5, 5, 2, 10, 600, 5);
     /// ```
     pub fn new(
         left: usize,
@@ -488,7 +488,7 @@ impl<const RISING: bool> Wedge<RISING> {
 /// Construct with the conventional default parameters.
 impl<const RISING: bool> Default for Wedge<RISING> {
     fn default() -> Self {
-        Self::new(5, 5, 2, 10, 100, 5)
+        Self::new(5, 5, 2, 10, 600, 5)
     }
 }
 
@@ -1389,6 +1389,23 @@ mod tests {
                     .inputs()
                     .iter()
                     .any(|i| i.id == "recent" && i.value == InputValue::Toggle(true))
+            );
+            assert!(
+                study
+                    .inputs()
+                    .iter()
+                    .any(|i| i.id == "max_bars" && i.value == InputValue::Length(600))
+            );
+            // A save from before the 600-bar span keeps its 100 bars.
+            let mut earlier = crate::studies::StudyTemplate::from_study(study.as_ref());
+            earlier.inputs.retain(|(id, _)| id != "max_bars");
+            assert!(
+                earlier
+                    .create()
+                    .unwrap()
+                    .inputs()
+                    .iter()
+                    .any(|i| i.id == "max_bars" && i.value == InputValue::Length(100))
             );
         }
         for name in ["Rising Wedge", "Falling Wedge"] {

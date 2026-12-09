@@ -2605,7 +2605,7 @@ mod tests {
             ("Trend Strength Index", "14 close"),
             ("Higher Interval Candles", "1M OHLC"),
             ("Accelerator Oscillator", "hl2"),
-            ("Rising Wedge", "5 5 2 10 100 5"),
+            ("Rising Wedge", "5 5 2 10 600 5"),
             // Their body average start is left out.
             ("Hammer - Bullish", "SMA50"),
             ("Kicking - Bearish", ""),

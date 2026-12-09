@@ -391,13 +391,7 @@ impl Config {
         Self {
             strength: 5,
             min_length: if reversal { 10 } else { 8 },
-            max_length: if flags {
-                600
-            } else if reversal {
-                200
-            } else {
-                120
-            },
+            max_length: if flags || reversal { 600 } else { 120 },
             tolerance: 10.0,
             touches: 2,
             pole: 5.0,
@@ -1958,7 +1952,7 @@ impl State {
 /// confirms, marks a bar or raises an alert: the formation is found once those points are pivots.
 ///
 /// Every study finds pivots with 5 bars on each side by default; formations of up to 600 bars for
-/// flags and pennants, 120 for the other continuation formations and 200 for reversal ones. The
+/// flags, pennants and reversal formations and 120 for the other continuation formations. The
 /// continuation and reversal families and All Chart Patterns find each formation with the defaults
 /// of its own study (Each pattern's defaults); with it off, as studies saved before it restore,
 /// they find every formation with their shared inputs and only flags and pennants in progress.
@@ -3164,8 +3158,8 @@ mod tests {
         );
 
         // Every chart pattern study opens with pivots of 5 bars on each side; flags, pennants,
-        // the continuation family and all formations together allow up to 600 bars, other
-        // continuation studies 120 and reversal studies 200.
+        // reversal formations, both families and all formations together allow up to 600 bars,
+        // other continuation studies 120.
         let factory = crate::studies::IndicatorFactory::new();
         for (name, strength, longest) in [
             ("Bull Flag", 5, 600),
@@ -3175,8 +3169,11 @@ mod tests {
             ("Continuation Chart Patterns", 5, 600),
             ("All Chart Patterns", 5, 600),
             ("Rectangle", 5, 120),
-            ("Reversal Chart Patterns", 5, 200),
-            ("Triple Top", 5, 200),
+            ("Reversal Chart Patterns", 5, 600),
+            ("Triple Top", 5, 600),
+            ("Double Top", 5, 600),
+            ("Head and Shoulders", 5, 600),
+            ("Cup and Handle", 5, 600),
         ] {
             let inputs = factory.create(name).unwrap().inputs();
             for (id, length) in [("strength", strength), ("max_length", longest)] {
@@ -5664,10 +5661,13 @@ mod tests {
         );
         assert_eq!(marked(restored_fresh.as_mut(), &cup_bars, 0, "CH"), [41]);
 
-        // Saves from before the refined rules keep them off, and so their four-point triangles.
+        // Saves from before the refined rules keep them off, and so their four-point triangles, and
+        // a reversal formation keeps the 200 bars it opened with.
         let earlier = |kind| {
             let mut template = StudyTemplate::from_study(&ChartPatterns::only(kind));
-            template.inputs.retain(|(id, _)| id != "refined_rules");
+            template
+                .inputs
+                .retain(|(id, _)| id != "refined_rules" && id != "max_length");
             let mut study = template.create().unwrap();
             study.set_input("strength", InputValue::Length(3)).unwrap();
             study
@@ -5680,6 +5680,16 @@ mod tests {
         assert_eq!(
             marked(triangle.as_mut(), &path(&SYMMETRICAL), 0, "STR"),
             [23]
+        );
+        assert_eq!(
+            value(triangle.as_ref(), "max_length"),
+            Some(InputValue::Length(120))
+        );
+        let double = earlier(FormationKind::DoubleTop);
+        assert_eq!(value(double.as_ref(), "refined_rules"), Some(Toggle(false)));
+        assert_eq!(
+            value(double.as_ref(), "max_length"),
+            Some(InputValue::Length(200))
         );
     }
 
