@@ -448,7 +448,9 @@ impl Chart {
     /// chart; in a layout, call it from the renderer given to
     /// [`ChartLayout::show_with`](crate::widget::ChartLayout::show_with), so every chart, detached
     /// ones included, draws its levels. Submit a returned alert through the host's alerts service,
-    /// once per frame.
+    /// once per frame. A dragged price level moves in steps of the instrument's tick, following
+    /// its tick tiers, and volume and study levels, or price levels without a tick, in steps of
+    /// their label.
     pub fn show_alert_levels<'a>(
         &self,
         ui: &mut Ui,
@@ -458,9 +460,16 @@ impl Chart {
         active_only: bool,
         format: impl Fn(f64) -> String,
     ) -> Option<Alert> {
+        let tick = self.instrument().and_then(|instrument| {
+            let tick = instrument
+                .tick_size
+                .filter(|tick| tick.is_finite() && *tick > 0.0)?;
+            Some(crate::scales::TickGrid::new(tick, &instrument.tick_tiers))
+        });
         paint_alert_levels(
             ui,
             |alert, source| self.alert_level_pane(alert, source),
+            Some(tick),
             alerts,
             color,
             labels,
@@ -3079,65 +3088,94 @@ mod tests {
     }
 
     #[test]
-    fn a_study_level_drag_writes_the_pane_value_once() {
-        use crate::model::{AlertCondition, AlertId};
-        let ctx = egui::Context::default();
-        let (mut chart, sid) = alert_level_fixture();
-        let dummy = Alert::new("SYM", AlertCondition::Above(100.0));
-        for i in 0..3 {
-            run_alert_frame(&ctx, &mut chart, &dummy, i as f64 * 0.05, vec![]);
-        }
-        let entry = chart
-            .get_rendered_indicator_panes()
-            .iter()
-            .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
-            .expect("study pane")
-            .clone();
-        let start_val = (entry.y_min + entry.y_max) / 2.0;
-        let mut alert = Alert::new("SYM", AlertCondition::Above(start_val));
-        alert.id = Some(AlertId("drag".into()));
-        alert.source = AlertSource::Study {
-            id: sid.0.to_string(),
-            output: 0,
-        };
-        alert.extend_line = false;
-
-        let (shapes, _) = run_alert_frame(&ctx, &mut chart, &alert, 0.2, vec![]);
-        let markers = gold_markers(&shapes);
-        assert_eq!(markers.len(), 1, "{markers:?}");
-        let start = markers[0];
-        let end = start + egui::vec2(0.0, 20.0);
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let steps = [
-            vec![egui::Event::PointerMoved(start)],
-            vec![button(start, true)],
-            vec![egui::Event::PointerMoved(end)],
-            vec![button(end, false)],
-            vec![],
-        ];
-        let mut saved = Vec::new();
-        for (step, events) in steps.into_iter().enumerate() {
-            if let (_, Some(updated)) =
-                run_alert_frame(&ctx, &mut chart, &alert, 0.25 + step as f64 * 0.05, events)
-            {
-                saved.push(updated);
+    fn a_level_drag_saves_once_on_the_tick_or_the_label() {
+        use crate::model::{AlertCondition, AlertId, Instrument};
+        for price in [false, true] {
+            let ctx = egui::Context::default();
+            let (mut chart, sid) = alert_level_fixture();
+            // Prices move in 0.01 below 100 and in 0.25 from there.
+            chart.set_instrument(price.then(|| {
+                Instrument::new("SYM")
+                    .with_tick_size(0.01)
+                    .with_tick_tier(100.0, 0.25)
+            }));
+            let dummy = Alert::new("SYM", AlertCondition::Above(100.0));
+            for i in 0..3 {
+                run_alert_frame(&ctx, &mut chart, &dummy, i as f64 * 0.05, vec![]);
             }
+            let entry = chart
+                .get_rendered_indicator_panes()
+                .iter()
+                .find(|entry| chart.study_ids.get(entry.indicator_idx) == Some(&sid))
+                .expect("study pane")
+                .clone();
+            let (source, mapping, start_val) = if price {
+                (AlertSource::Price, chart.get_chart_mapping(), 100.0)
+            } else {
+                let source = AlertSource::Study {
+                    id: sid.0.to_string(),
+                    output: 0,
+                };
+                (source, entry.mapping, (entry.y_min + entry.y_max) / 2.0)
+            };
+            let mut alert = Alert::new("SYM", AlertCondition::Above(start_val));
+            alert.id = Some(AlertId("drag".into()));
+            alert.source = source;
+            alert.extend_line = false;
+
+            let (shapes, _) = run_alert_frame(&ctx, &mut chart, &alert, 0.2, vec![]);
+            let markers = gold_markers(&shapes);
+            assert_eq!(markers.len(), 1, "{markers:?}");
+            let start = markers[0];
+            // The price ends between two steps of 0.25, the study 20 points down.
+            let end = if price {
+                egui::pos2(start.x, mapping.price_to_y(101.4))
+            } else {
+                start + egui::vec2(0.0, 20.0)
+            };
+            let raw = mapping.y_to_price(end.y);
+            // The study's labels show two decimals.
+            let expected = if price {
+                101.5
+            } else {
+                (raw * 100.0).round() / 100.0
+            };
+            assert_ne!(
+                raw, expected,
+                "price {price}: the drag must end off the step"
+            );
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let steps = [
+                vec![egui::Event::PointerMoved(start)],
+                vec![button(start, true)],
+                vec![egui::Event::PointerMoved(end)],
+                vec![button(end, false)],
+                vec![],
+            ];
+            let mut saved = Vec::new();
+            for (step, events) in steps.into_iter().enumerate() {
+                if let (_, Some(updated)) =
+                    run_alert_frame(&ctx, &mut chart, &alert, 0.25 + step as f64 * 0.05, events)
+                {
+                    saved.push(updated);
+                }
+            }
+            assert_eq!(
+                saved.len(),
+                1,
+                "price {price}: drag must save once: {saved:?}"
+            );
+            assert_eq!(
+                saved[0].condition,
+                AlertCondition::Above(expected),
+                "price {price}, from {start_val} to {raw}"
+            );
         }
-        assert_eq!(saved.len(), 1, "drag must save once: {saved:?}");
-        let AlertCondition::Above(moved) = saved[0].condition else {
-            panic!("expected Above condition, got {:?}", saved[0].condition);
-        };
-        let expected = entry.mapping.y_to_price(end.y);
-        assert!(
-            (moved - expected).abs() < 1e-9,
-            "got {moved}, expected {expected}"
-        );
-        assert!(moved < start_val, "dragging down must lower the level");
     }
 
     #[test]
