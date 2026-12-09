@@ -6424,9 +6424,10 @@ mod tests {
 
     /// The advanced watchlist groups the catalogue's symbols under their exchange, type and
     /// currency, also a symbol added later, and lists a symbol outside the catalogue under Other.
-    /// It offers the column presets the demo supplies, prices in US dollars and payment dates.
+    /// It offers the column presets, prices in US dollars, payment dates and the type mix the
+    /// demo supplies.
     #[test]
-    fn advanced_watchlist_groups_symbols_by_their_catalogue_details() {
+    fn advanced_watchlist_groups_charts_and_converts_the_catalogue() {
         use eframe::App as _;
         use egui::accesskit::Role;
         use egui_charts::model::Watchlist;
@@ -6585,6 +6586,24 @@ mod tests {
         assert!(
             shown.contains(&paid.format("%Y-%m-%d").to_string()),
             "{shown:?}"
+        );
+        click(&mut app, Role::Button, "Overview");
+        click(&mut app, Role::ComboBox, "Group by");
+        click(&mut app, Role::Button, "Type");
+        // Six symbols: one sixth is 16.7%, two sixths 33.3%.
+        let legend: Vec<String> = painted(&mut app)
+            .into_iter()
+            .filter(|text| text.ends_with("%)"))
+            .collect();
+        assert_eq!(
+            legend,
+            [
+                "CRYPTO 1 (17%)",
+                "FUND 1 (17%)",
+                "INDEX 1 (17%)",
+                "STOCK 2 (33%)",
+                "OTHER 1 (17%)"
+            ]
         );
     }
 

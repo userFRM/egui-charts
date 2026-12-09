@@ -302,7 +302,8 @@ enum SectionUndo {
 /// [`set_instrument`](Self::set_instrument), shows optional summary rows, and shows the host's
 /// numeric columns added with [`add_column`](Self::add_column), with tabs beside Overview for the
 /// [`WatchlistPreset`]s filled with [`add_preset_column`](Self::add_preset_column). Its Prices in
-/// USD switch converts prices with the host's [`set_usd_rate`](Self::set_usd_rate) rates.
+/// USD switch converts prices with the host's [`set_usd_rate`](Self::set_usd_rate) rates, and
+/// grouped by sector or type it charts the list's mix above the table.
 /// Each symbol has one flag in every list, kept while no list holds it, so it stays in its flag
 /// view until its flag is removed; removing it from a flag view removes its flag.
 pub struct WatchlistPanel {
@@ -1429,6 +1430,7 @@ impl WatchlistPanel {
                 }
                 return action;
             }
+            composition(ui, &theme, groups, *grouping, &shown_symbols);
         }
         let list_id = match flag_filter {
             Some(flag) => ui.scope_id().with(("watchlist_flagged", *flag)),
@@ -2729,6 +2731,88 @@ fn heading(
     );
 }
 
+/// The share of each group among `symbols`, each counted once, for the Sector and Type
+/// groupings: a bar split in heading order, with a legend of each group's count and percent.
+fn composition(
+    ui: &mut Ui,
+    theme: &Theme,
+    groups: &HashMap<String, InstrumentGroups>,
+    grouping: WatchlistGrouping,
+    symbols: &[String],
+) {
+    let name = match grouping {
+        WatchlistGrouping::Sector => "Sector composition",
+        WatchlistGrouping::InstrumentType => "Type composition",
+        _ => return,
+    };
+    let mut seen = HashSet::new();
+    let mut counts: BTreeMap<(bool, String, String), usize> = BTreeMap::new();
+    for symbol in symbols.iter().filter(|symbol| seen.insert(symbol.as_str())) {
+        *counts
+            .entry(group_slot(group_key(groups, grouping, symbol)))
+            .or_default() += 1;
+    }
+    let total = seen.len();
+    if total == 0 {
+        return;
+    }
+    // Named groups take the palette from blue on, the same in both themes; Other is muted.
+    let colors: Vec<Color32> = counts
+        .keys()
+        .enumerate()
+        .map(|(at, (other, ..))| {
+            if *other {
+                theme.ui.text_muted
+            } else {
+                crate::ui_kit::color_picker::MAIN_COLORS[(6 + at) % 10]
+            }
+        })
+        .collect();
+    ui.add_space(theme.spacing.sm);
+    let (bar, response) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+    let label = l10n::text(ui.ctx(), name);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
+    let mut left = bar.left();
+    for (count, color) in counts.values().zip(&colors) {
+        let right = left + bar.width() * *count as f32 / total as f32;
+        ui.painter().rect_filled(
+            egui::Rect::from_x_y_ranges(left..=right, bar.y_range()),
+            0.0,
+            *color,
+        );
+        left = right;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (((other, _, label), count), color) in counts.iter().zip(colors) {
+            let (swatch, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            ui.painter().rect_filled(swatch, 2.0, color);
+            let title = l10n::text(ui.ctx(), if *other { "Other" } else { label });
+            // Rounded half away from zero, so the shares may not add up to exactly 100.
+            let percent = (100.0 * *count as f64 / total as f64).round();
+            ui.add(
+                Label::new(
+                    RichText::new(format!("{} {count} ({percent}%)", title.to_uppercase()))
+                        .font(TextStyle::Small.resolve(ui.style()))
+                        .color(theme.ui.text_secondary),
+                )
+                .selectable(false),
+            );
+        }
+    });
+}
+
+/// The place of a group in heading order: named groups ignoring case, then Other, from the
+/// detail `key` with white space trimmed; blank details are Other.
+fn group_slot(key: Option<String>) -> (bool, String, String) {
+    match key
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty())
+    {
+        Some(label) => (false, label.to_lowercase(), label),
+        None => (true, String::new(), String::new()),
+    }
+}
+
 /// Average, median, minimum and maximum of finite values, absent without values.
 fn summarise(mut values: Vec<f64>) -> Option<[f64; 4]> {
     if values.is_empty() {
@@ -2813,12 +2897,8 @@ fn display_rows(
             if !matches!(item, WatchlistItem::Symbol { .. }) {
                 continue;
             }
-            let key = group(symbol(i))
-                .map(|key| key.trim().to_owned())
-                .filter(|key| !key.is_empty());
-            let label = key.as_deref().unwrap_or("");
             groups
-                .entry((key.is_none(), label.to_lowercase(), label.to_owned()))
+                .entry(group_slot(group(symbol(i))))
                 .or_default()
                 .push(i);
         }
@@ -5216,6 +5296,71 @@ mod tests {
             .click();
         h.run();
         assert_eq!(order(&h), ["BBB", "AAA", "CCC"]);
+    }
+
+    /// Grouped by sector or type, the wide view charts the list's mix: each symbol once, also
+    /// under collapsed headings, symbols without the detail under Other, in heading order, and
+    /// following the list; other groupings chart nothing.
+    #[test]
+    fn sector_and_type_compositions_follow_the_list() {
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut panel = WatchlistPanel::new(vec![Watchlist::from_text("List", "AAA,BBB,CCC,DDD")]);
+        for (symbol, sector, kind) in [
+            ("AAA", "Tech", SymbolType::Stock),
+            ("BBB", "Tech", SymbolType::Stock),
+            ("CCC", "Energy", SymbolType::Fund),
+        ] {
+            let mut instrument = Instrument::new(symbol);
+            (instrument.sector, instrument.symbol_type) = (Some(sector.into()), Some(kind));
+            panel.set_instrument(&instrument);
+        }
+        panel.set_grouping(WatchlistGrouping::Sector);
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(vec2(1000.0, 600.0))
+            .build_ui_state(
+                |ui, panel: &mut WatchlistPanel| {
+                    panel.show_wide(ui, &WatchlistDetails::default());
+                },
+                panel,
+            );
+        let legend = |h: &Harness<'_, WatchlistPanel>| {
+            h.output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().ends_with("%)") => {
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        h.run();
+        let sectors = ["ENERGY 1 (25%)", "TECH 2 (50%)", "OTHER 1 (25%)"];
+        assert_eq!(legend(&h), sectors);
+        h.get_by_role_and_label(Role::Image, "Sector composition");
+        h.get_by_role_and_label(Role::Button, "Tech").click();
+        h.run();
+        assert_eq!(legend(&h), sectors, "collapsed symbols still count");
+        h.state_mut()
+            .set_grouping(WatchlistGrouping::InstrumentType);
+        h.run();
+        assert_eq!(
+            legend(&h),
+            ["FUND 1 (25%)", "STOCK 2 (50%)", "OTHER 1 (25%)"]
+        );
+        assert!(h.state_mut().add_symbol("EEE"));
+        h.run();
+        assert_eq!(
+            legend(&h),
+            ["FUND 1 (20%)", "STOCK 2 (40%)", "OTHER 2 (40%)"]
+        );
+        h.state_mut().set_grouping(WatchlistGrouping::Exchange);
+        h.run();
+        assert!(h.query_by_label("Type composition").is_none());
+        assert!(legend(&h).is_empty());
     }
 
     /// The Vol column and its summaries write volumes with the instrument's volume decimals, and
