@@ -920,6 +920,29 @@ fn study_entries_match_hand_placed_crossings_without_lookahead() {
         let mut strategy = configured(case.name, &case.inputs);
         let report = backtest.run(strategy.as_mut(), &bars, &[]);
         assert_eq!(entries(&report), case.expected, "{}", case.name);
+        // The usual entry ids, as the trade list, the chart markers and fill alerts show them.
+        let ids = match case.name {
+            "Bollinger Bands" | "Bollinger Bands Directed" => ["BBandLE", "BBandSE"],
+            "Keltner Channels" => ["KltChLE", "KltChSE"],
+            "MACD" => ["MacdLE", "MacdSE"],
+            "Momentum" => ["MomLE", "MomSE"],
+            "Price/Moving Average Cross" => ["MACrossLE", "MACrossSE"],
+            "Two Moving Average Cross" => ["MA2CrossLE", "MA2CrossSE"],
+            "Parabolic SAR" => ["ParLE", "ParSE"],
+            "RSI" => ["RsiLE", "RsiSE"],
+            "Stochastic Slow" => ["StochLE", "StochSE"],
+            "SuperTrend" => ["My Long Entry Id", "My Short Entry Id"],
+            "Technical Ratings" => ["long", "short"],
+            other => panic!("no entry ids for {other}"),
+        };
+        for trade in &report.trades {
+            let entry = trade
+                .label
+                .as_deref()
+                .and_then(|label| label.split(" / ").next());
+            let side = usize::from(trade.side == OrderSide::Sell);
+            assert_eq!(entry, Some(ids[side]), "{}: {:?}", case.name, trade.label);
+        }
         assert_prefixes(case.name, &case.inputs, &bars, &backtest);
         backtest.settings.recalculate_after_fills = true;
         let rerun = backtest.run(strategy.as_mut(), &bars, &[]);
@@ -1632,9 +1655,9 @@ fn technical_ratings_exits_at_atr_stops() {
             assert_eq!(
                 first.label.as_deref(),
                 Some(if short {
-                    "Short / Short stop"
+                    "short / sl/tp"
                 } else {
-                    "Long / Long stop"
+                    "long / sl/tp"
                 })
             );
             assert!(

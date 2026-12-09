@@ -27,6 +27,25 @@ enum Rule {
     Rating,
 }
 
+impl Rule {
+    /// The usual ids of the long and the short entry.
+    fn entries(self) -> [&'static str; 2] {
+        match self {
+            Self::Bollinger | Self::DirectedBollinger => ["BBandLE", "BBandSE"],
+            Self::Keltner => ["KltChLE", "KltChSE"],
+            Self::Macd => ["MacdLE", "MacdSE"],
+            Self::Momentum => ["MomLE", "MomSE"],
+            Self::Average => ["MACrossLE", "MACrossSE"],
+            Self::TwoAverages => ["MA2CrossLE", "MA2CrossSE"],
+            Self::Sar => ["ParLE", "ParSE"],
+            Self::Rsi => ["RsiLE", "RsiSE"],
+            Self::Stochastic => ["StochLE", "StochSE"],
+            Self::SuperTrend => ["My Long Entry Id", "My Short Entry Id"],
+            Self::Rating => ["long", "short"],
+        }
+    }
+}
+
 pub(super) fn register(factory: &mut StrategyFactory) {
     for (name, rule) in [
         ("Bollinger Bands", Rule::Bollinger),
@@ -560,12 +579,13 @@ impl Strategy for StudyStrategy {
             return;
         }
         let expired = self.expired(signals, context, at);
+        let names = self.rule.entries();
         // Both (index 2) trades as Bollinger Bands does, in the loop below.
         if matches!(self.rule, Rule::DirectedBollinger)
             && let InputValue::Choice(direction @ 0..=1) = self.inputs[0].value
         {
             if signals[1 - direction].is_some() {
-                context.cancel(if direction == 0 { "Long" } else { "Short" });
+                context.cancel(names[direction]);
                 if context.position() != 0. {
                     context.exit("Close", None, None, None);
                 }
@@ -576,14 +596,9 @@ impl Strategy for StudyStrategy {
                 } else {
                     OrderSide::Sell
                 };
-                context.entry(
-                    if direction == 0 { "Long" } else { "Short" },
-                    side,
-                    None,
-                    order,
-                );
+                context.entry(names[direction], side, None, order);
             } else if expired[direction] {
-                context.cancel(if direction == 0 { "Long" } else { "Short" });
+                context.cancel(names[direction]);
             }
             return;
         }
@@ -593,20 +608,26 @@ impl Strategy for StudyStrategy {
                     order =
                         OrderType::Stop(tick_beyond(price, context.price_increment(), index == 0));
                 }
-                context.cancel(if index == 0 { "Short" } else { "Long" });
-                context.entry(if index == 0 { "Long" } else { "Short" }, side, None, order);
+                context.cancel(names[1 - index]);
+                context.entry(names[index], side, None, order);
             } else if expired[index] {
-                context.cancel(if index == 0 { "Long" } else { "Short" });
+                context.cancel(names[index]);
             }
         }
+        // One exit protects the side this bar enters, otherwise the open position.
         if matches!(self.rule, Rule::Rating)
             && let Some(atr) = self.atr.get(at).copied().flatten().filter(|atr| *atr > 0.0)
         {
-            for (id, side) in [
-                ("Long stop", OrderSide::Buy),
-                ("Short stop", OrderSide::Sell),
-            ] {
-                context.exit_trailing(id, side, Some(3.0 * atr), 5.0 * atr, 2.0 * atr);
+            let position = context.position();
+            let side = if signals[0].is_some() || (signals[1].is_none() && position > 0.0) {
+                Some(OrderSide::Buy)
+            } else if signals[1].is_some() || position < 0.0 {
+                Some(OrderSide::Sell)
+            } else {
+                None
+            };
+            if let Some(side) = side {
+                context.exit_trailing("sl/tp", side, Some(3.0 * atr), 5.0 * atr, 2.0 * atr);
             }
         }
     }
