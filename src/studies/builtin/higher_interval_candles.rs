@@ -15,9 +15,9 @@ use std::ops::Range;
 /// staying with the period it opens in, one day on the other charts below one day, one week below
 /// one week, one month below one month, three months below three months and twelve months from
 /// there on, counting months at their average length, so that a 30-day chart groups by calendar
-/// month and a 90-day chart by quarter. Turning it off aggregates into the chosen interval, one
-/// month on a new study, which must be no shorter than the chart's; an interval equal to the
-/// chart's draws a candle per bar.
+/// month and a 90-day chart by quarter. Turning it off aggregates into the chosen interval, any
+/// preset or custom one, one month on a new study, which must be no shorter than the chart's; an
+/// interval equal to the chart's, or the chart interval itself, draws a candle per bar.
 ///
 /// The chart supplies its input interval and instrument metadata. Direct callers set them through
 /// [`Indicator::set_timeframe`] and [`Indicator::set_instrument`] before calculating, and
@@ -38,11 +38,15 @@ use std::ops::Range;
 /// Heikin Ashi continues from them. The study reads the daily history from just before its first
 /// period, and loading older daily bars updates both.
 ///
-/// Calculation draws the high-low range, the open-close range, OHLC (an open-close body with a
-/// high-low wick, the default), or True Range, which extends the high-low range to the previous
-/// period's close. A first True Range period without an earlier daily period spans its high-low
-/// range. Display Heikin Ashi values transforms the periods before choosing their ranges,
-/// direction and output values.
+/// Calculation draws the high-low range (the default), the open-close range, OHLC, or True Range,
+/// which extends the high-low range to the previous period's close. A first True Range period
+/// without an earlier daily period spans its high-low range. OHLC draws two boxes across each
+/// period, its high-low range and its open-close body over it, in the direction's border and fill
+/// colours; [`Indicator::candles`] then holds two candles per period, the range first, as
+/// Bollinger Bars do. Studies saved before keep the body and wick through the hidden Earlier OHLC
+/// candles input. Only the newest 500 boxes are drawn: [`Indicator::candles`] holds the newest
+/// 500 candles, while the outputs keep every period. Display Heikin Ashi values transforms the
+/// periods before choosing their ranges, direction and output values.
 ///
 /// [`Indicator::candles`] exposes period OHLCV and source ranges. The two output columns contain
 /// each period's close on its source bars, in the up or down column; unchanged closes count as up.
@@ -51,10 +55,14 @@ use std::ops::Range;
 /// hours through the Original automatic interval input.
 #[derive(Clone, Debug)]
 pub struct HigherIntervalCandles {
-    interval: Timeframe,
+    /// The chosen interval; `None` is the chart's own.
+    interval: Option<Timeframe>,
     automatic: bool,
     original_calculation: bool,
     period_box: PeriodBox,
+    /// Whether OHLC draws an open-close body with a high-low wick, as studies saved before it
+    /// drew two boxes do.
+    ohlc_wick: bool,
     heikin_ashi: bool,
     daily_based: bool,
     daily_start: Option<chrono::DateTime<chrono::Utc>>,
@@ -86,15 +94,19 @@ const PERIOD_BOXES: [PeriodBox; 4] = [
 ];
 const PERIOD_BOX_LABELS: [&str; 4] = ["High/Low Range", "Open/Close Range", "OHLC", "True Range"];
 
+/// Boxes drawn at most, the newest ones, as many as the usual study keeps.
+const MAX_BOXES: usize = 500;
+
 impl HigherIntervalCandles {
     /// Aggregate into `interval` whatever the chart's. Count intervals cannot be derived from
     /// OHLCV bars.
     pub fn new(interval: Timeframe) -> Self {
         Self {
-            interval,
+            interval: Some(interval),
             automatic: false,
             original_calculation: false,
-            period_box: PeriodBox::Ohlc,
+            period_box: PeriodBox::HighLow,
+            ohlc_wick: false,
             heikin_ashi: false,
             daily_based: false,
             daily_start: None,
@@ -112,13 +124,6 @@ impl HigherIntervalCandles {
         }
     }
 
-    fn intervals(&self) -> Vec<Timeframe> {
-        let mut intervals = Timeframe::all();
-        if !intervals.contains(&self.interval) {
-            intervals.push(self.interval);
-        }
-        intervals
-    }
     /// The period interval, when the chart has a compatible interval to aggregate.
     fn period_interval(&self) -> Option<Timeframe> {
         let source = self.clock.timeframe()?;
@@ -132,13 +137,17 @@ impl HigherIntervalCandles {
                 automatic_interval(source)
             }
         } else {
-            self.interval
+            self.interval.unwrap_or(source)
         };
         // An interval equal to the chart's draws a candle per bar.
         if source.duration_ms() == 0 || length_ms(interval) < length_ms(source) {
             return None;
         }
         Some(interval)
+    }
+    /// Whether each period draws two boxes, its range and its body.
+    fn two_boxes(&self) -> bool {
+        self.period_box == PeriodBox::Ohlc && !self.ohlc_wick
     }
     fn reads_daily(&self, interval: Timeframe) -> bool {
         let day = Timeframe::Day1.duration_ms();
@@ -301,11 +310,16 @@ impl HigherIntervalCandles {
             for &i in &indices[range.clone()] {
                 self.values.set_value(plot, i, bar.close);
             }
-            self.candles.push(StudyCandle {
+            let candle = StudyCandle {
                 bars: indices[range.start]..indices[range.end - 1] + 1,
                 bar,
                 plot,
-            });
+            };
+            // The range, then the body.
+            if self.two_boxes() {
+                self.candles.push(candle.clone());
+            }
+            self.candles.push(candle);
         }
     }
 }
@@ -385,7 +399,6 @@ impl Indicator for HigherIntervalCandles {
         "Higher-interval OHLC candles built from chart bars"
     }
     fn inputs(&self) -> Vec<StudyInput> {
-        let intervals = self.intervals();
         vec![
             StudyInput::new(
                 "original_calculation",
@@ -404,15 +417,10 @@ impl Indicator for HigherIntervalCandles {
             StudyInput::new(
                 "interval",
                 "Candle interval",
-                InputValue::Choice(intervals.iter().position(|t| *t == self.interval).unwrap()),
-                InputKind::Choice(intervals.iter().map(ToString::to_string).collect()),
+                InputValue::Timeframe(self.interval),
+                InputKind::Timeframe,
             )
-            .with_default(InputValue::Choice(
-                intervals
-                    .iter()
-                    .position(|t| *t == Timeframe::Month1)
-                    .unwrap(),
-            )),
+            .with_default(InputValue::Timeframe(Some(Timeframe::Month1))),
             StudyInput::new(
                 "calculation",
                 "Calculation",
@@ -424,7 +432,7 @@ impl Indicator for HigherIntervalCandles {
                 ),
                 InputKind::Choice(PERIOD_BOX_LABELS.map(String::from).to_vec()),
             )
-            .with_default(InputValue::Choice(2)),
+            .with_default(InputValue::Choice(0)),
             StudyInput::new(
                 "heikin_ashi",
                 "Display Heikin Ashi values",
@@ -446,16 +454,20 @@ impl Indicator for HigherIntervalCandles {
                 InputKind::Toggle,
             )
             .with_default(InputValue::Toggle(true)),
+            // Studies saved before OHLC drew two boxes keep the body and wick; never shown.
+            StudyInput::new(
+                "ohlc_wick",
+                "Earlier OHLC candles",
+                InputValue::Toggle(self.ohlc_wick),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("calculation", Vec::new()),
         ]
     }
     fn set_input(&mut self, id: &str, value: InputValue) -> Result<(), crate::studies::StudyError> {
         match (id, value) {
-            ("interval", InputValue::Choice(index)) => {
-                self.interval = *self
-                    .intervals()
-                    .get(index)
-                    .ok_or_else(|| crate::studies::StudyError::invalid_input(id))?
-            }
+            ("interval", InputValue::Timeframe(interval)) => self.interval = interval,
             ("original_calculation", InputValue::Toggle(enabled)) => {
                 self.original_calculation = enabled
             }
@@ -464,6 +476,7 @@ impl Indicator for HigherIntervalCandles {
                     .get(index)
                     .ok_or_else(|| crate::studies::StudyError::invalid_input(id))?;
             }
+            ("ohlc_wick", InputValue::Toggle(enabled)) => self.ohlc_wick = enabled,
             ("heikin_ashi", InputValue::Toggle(enabled)) => self.heikin_ashi = enabled,
             ("daily_based", InputValue::Toggle(enabled)) => self.daily_based = enabled,
             ("auto_interval", InputValue::Toggle(enabled)) => self.automatic = enabled,
@@ -536,14 +549,18 @@ impl Indicator for HigherIntervalCandles {
         (plot < 2).then_some(0)
     }
     fn candle_box(&self, index: usize) -> Option<[f64; 2]> {
-        let bar = &self.candles.get(index)?.bar;
-        let previous = index
+        let at = self.candles.len().saturating_sub(MAX_BOXES) + index;
+        let bar = &self.candles.get(at)?.bar;
+        let previous = at
             .checked_sub(1)
             .map(|at| &self.candles[at].bar)
             .or(self.previous.as_ref())
             .map(|bar| bar.close);
         match self.period_box {
-            PeriodBox::Ohlc => None,
+            PeriodBox::Ohlc if self.ohlc_wick => None,
+            // Pairs start at even indices: the range, then the body painted over it.
+            PeriodBox::Ohlc if at % 2 == 0 => Some([bar.high, bar.low]),
+            PeriodBox::Ohlc => Some([bar.open.max(bar.close), bar.open.min(bar.close)]),
             PeriodBox::HighLow => Some([bar.high, bar.low]),
             PeriodBox::OpenClose => Some([bar.open.max(bar.close), bar.open.min(bar.close)]),
             PeriodBox::TrueRange => Some(previous.map_or([bar.high, bar.low], |close| {
@@ -559,7 +576,7 @@ impl Indicator for HigherIntervalCandles {
         &self.values
     }
     fn candles(&self) -> &[StudyCandle] {
-        &self.candles
+        &self.candles[self.candles.len().saturating_sub(MAX_BOXES)..]
     }
     fn line_names(&self) -> Vec<String> {
         vec!["Up".into(), "Down".into()]
@@ -638,6 +655,10 @@ mod tests {
             study
                 .set_input("calculation", InputValue::Choice(calculation))
                 .unwrap();
+            // OHLC as saved before it drew two boxes: a body and a wick.
+            study
+                .set_input("ohlc_wick", InputValue::Toggle(calculation == 2))
+                .unwrap();
             study
                 .set_input("heikin_ashi", InputValue::Toggle(ha))
                 .unwrap();
@@ -696,6 +717,120 @@ mod tests {
                     .set_input("calculation", InputValue::Choice(4))
                     .is_err()
             );
+        }
+    }
+
+    /// A new study draws each period's high-low range, and OHLC draws two boxes per period, the
+    /// range and then the body, both of the period's direction, through a forming-period update.
+    /// Periods: A bars 0..2 down [14, 7] body [10, 8], B 2..4 up [16, 11] body [15, 11], C 4..5
+    /// up [22, 19] body [21, 20], then C down [22, 17] body [20, 18] after its second bar.
+    #[test]
+    fn ohlc_draws_the_range_and_the_body_as_two_boxes() {
+        let bar =
+            |time: &str, [o, h, l, c]: [f64; 4]| Bar::new(time.parse().unwrap(), o, h, l, c, 1.0);
+        let mut data = vec![
+            bar("2024-03-11T00:00:00Z", [10.0, 14.0, 9.0, 12.0]),
+            bar("2024-03-11T01:00:00Z", [12.0, 13.0, 7.0, 8.0]),
+            bar("2024-03-12T00:00:00Z", [11.0, 15.0, 11.0, 13.0]),
+            bar("2024-03-12T01:00:00Z", [13.0, 16.0, 12.0, 15.0]),
+            bar("2024-03-13T00:00:00Z", [20.0, 22.0, 19.0, 21.0]),
+        ];
+        let boxes = |study: &HigherIntervalCandles| -> Vec<_> {
+            let candles = study.candles().iter().enumerate();
+            candles
+                .map(|(i, c)| (c.bars.clone(), c.plot, study.candle_box(i)))
+                .collect()
+        };
+        let mut study = HigherIntervalCandles::default();
+        study.set_timeframe(Timeframe::Hour1);
+        study.calculate(&data);
+        assert_eq!(
+            boxes(&study),
+            [
+                (0..2, 1, Some([14.0, 7.0])),
+                (2..4, 0, Some([16.0, 11.0])),
+                (4..5, 0, Some([22.0, 19.0])),
+            ]
+        );
+        study
+            .set_input("calculation", InputValue::Choice(2))
+            .unwrap();
+        study.calculate(&data);
+        assert_eq!(
+            boxes(&study),
+            [
+                (0..2, 1, Some([14.0, 7.0])),
+                (0..2, 1, Some([10.0, 8.0])),
+                (2..4, 0, Some([16.0, 11.0])),
+                (2..4, 0, Some([15.0, 11.0])),
+                (4..5, 0, Some([22.0, 19.0])),
+                (4..5, 0, Some([21.0, 20.0])),
+            ]
+        );
+        data.push(bar("2024-03-13T01:00:00Z", [21.0, 21.0, 17.0, 18.0]));
+        study.update(&data, 5);
+        assert_eq!(
+            boxes(&study)[2..],
+            [
+                (2..4, 0, Some([16.0, 11.0])),
+                (2..4, 0, Some([15.0, 11.0])),
+                (4..6, 1, Some([22.0, 17.0])),
+                (4..6, 1, Some([20.0, 18.0])),
+            ]
+        );
+    }
+
+    /// A custom interval groups and restores as chosen, and only the newest 500 boxes draw:
+    /// 700 daily bars, bar i at (i, i + 2, i - 1, i + 1), give periods 200 to 699, or 450 to 699
+    /// with the two OHLC boxes each, while the outputs keep every period.
+    #[test]
+    fn any_interval_restores_and_the_newest_500_boxes_draw() {
+        let start: DateTime<Utc> = "2024-03-11T00:00:00Z".parse().unwrap();
+        let hours: Vec<_> = (0..6)
+            .map(|i| Bar::new(start + TimeDelta::hours(i), 1.0, 2.0, 0.5, 1.5, 1.0))
+            .collect();
+        let three_hours =
+            InputValue::Timeframe(Some(Timeframe::Custom(NonZeroU64::new(10_800).unwrap())));
+        let mut study = HigherIntervalCandles::default();
+        study.set_timeframe(Timeframe::Hour1);
+        study
+            .set_input("auto_interval", InputValue::Toggle(false))
+            .unwrap();
+        study.set_input("interval", three_hours.clone()).unwrap();
+        study.calculate(&hours);
+        let ranges: Vec<_> = study.candles().iter().map(|c| c.bars.clone()).collect();
+        assert_eq!(ranges, [0..3, 3..6]);
+        let restored = crate::studies::StudyTemplate::from_study(&study)
+            .create()
+            .unwrap();
+        let interval = restored.inputs().into_iter().find(|i| i.id == "interval");
+        assert_eq!(interval.map(|i| i.value), Some(three_hours));
+
+        let days: Vec<_> = (0..700)
+            .map(|i| {
+                let price = i as f64;
+                let time =
+                    "2024-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + TimeDelta::days(i);
+                Bar::new(time, price, price + 2.0, price - 1.0, price + 1.0, 1.0)
+            })
+            .collect();
+        for (calculation, first, boxes) in [
+            (0, 200, vec![Some([202.0, 199.0])]),
+            (2, 450, vec![Some([452.0, 449.0]), Some([451.0, 450.0])]),
+        ] {
+            let mut study = HigherIntervalCandles::default();
+            study.set_timeframe(Timeframe::Hour1);
+            study
+                .set_input("calculation", InputValue::Choice(calculation))
+                .unwrap();
+            study.calculate(&days);
+            let candles = study.candles();
+            assert_eq!(candles.len(), 500, "{calculation}");
+            assert_eq!(candles[0].bars, first..first + 1, "{calculation}");
+            assert_eq!(candles[499].bars, 699..700, "{calculation}");
+            let drawn: Vec<_> = (0..boxes.len()).map(|i| study.candle_box(i)).collect();
+            assert_eq!(drawn, boxes, "{calculation}");
+            assert_eq!(study.values().value(0, 0), Some(1.0), "{calculation}");
         }
     }
 
@@ -784,7 +919,9 @@ mod tests {
                 );
                 let inputs = study.inputs();
                 for (id, value) in [
+                    ("interval", InputValue::Timeframe(Some(Timeframe::Day1))),
                     ("calculation", InputValue::Choice(2)),
+                    ("ohlc_wick", InputValue::Toggle(true)),
                     ("heikin_ashi", InputValue::Toggle(false)),
                     ("daily_based", InputValue::Toggle(false)),
                 ] {
@@ -919,17 +1056,8 @@ mod tests {
         study
             .set_input("auto_interval", InputValue::Toggle(false))
             .unwrap();
-        let interval_index = |study: &HigherIntervalCandles, interval: Timeframe| {
-            InputValue::Choice(
-                study
-                    .intervals()
-                    .iter()
-                    .position(|t| *t == interval)
-                    .unwrap(),
-            )
-        };
         study
-            .set_input("interval", interval_index(&study, Timeframe::Week1))
+            .set_input("interval", InputValue::Timeframe(Some(Timeframe::Week1)))
             .unwrap();
         study.update_data(&data, 0, std::slice::from_ref(&source));
         check(&study, &[(0..3, [10.0, 20.0, 6.0, 11.0])]);
@@ -1325,12 +1453,13 @@ mod tests {
                 .into_iter()
                 .find(|input| input.id == "interval")
                 .unwrap();
-            let InputKind::Choice(labels) = &interval.kind else {
-                panic!()
-            };
-            assert_eq!(interval.value, InputValue::Choice(16), "{source}");
+            assert!(matches!(interval.kind, InputKind::Timeframe));
+            assert_eq!(
+                interval.value,
+                InputValue::Timeframe(Some(Timeframe::Month1)),
+                "{source}"
+            );
             assert_eq!(interval.default, interval.value, "{source}");
-            assert_eq!(labels[16], "1M");
             study
                 .set_input("auto_interval", InputValue::Toggle(false))
                 .unwrap();
@@ -1351,20 +1480,19 @@ mod tests {
             }
             let opens: Vec<_> = study.candles().iter().map(|c| c.bar.time).collect();
             assert_eq!(opens, months, "{source}");
-            // The chart's own interval draws a candle per bar.
-            let Some(own) = labels.iter().position(|label| *label == source.to_string()) else {
-                continue;
-            };
-            study
-                .set_input("interval", InputValue::Choice(own))
-                .unwrap();
-            study.calculate(&data);
-            assert_eq!(study.candles().len(), data.len(), "{source}");
-            let ohlc = |bar: &Bar| [bar.open, bar.high, bar.low, bar.close];
-            for (n, (candle, bar)) in study.candles().iter().zip(&data).enumerate() {
-                assert_eq!(candle.bars, n..n + 1, "{source}");
-                assert_eq!(candle.bar.time, bar.time, "{source} period {n}");
-                assert_eq!(ohlc(&candle.bar), ohlc(bar), "{source} period {n}");
+            // The chart's own interval, chosen or followed, draws a candle per bar.
+            for own in [Some(source), None] {
+                study
+                    .set_input("interval", InputValue::Timeframe(own))
+                    .unwrap();
+                study.calculate(&data);
+                assert_eq!(study.candles().len(), data.len(), "{source} {own:?}");
+                let ohlc = |bar: &Bar| [bar.open, bar.high, bar.low, bar.close];
+                for (n, (candle, bar)) in study.candles().iter().zip(&data).enumerate() {
+                    assert_eq!(candle.bars, n..n + 1, "{source}");
+                    assert_eq!(candle.bar.time, bar.time, "{source} period {n}");
+                    assert_eq!(ohlc(&candle.bar), ohlc(bar), "{source} period {n}");
+                }
             }
         }
     }

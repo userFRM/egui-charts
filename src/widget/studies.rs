@@ -2603,7 +2603,7 @@ mod tests {
             ("Vol Profile Session", "24 70 Up / down Trading day"),
             ("Time Weighted Average Price", "Session"),
             ("Trend Strength Index", "14 close"),
-            ("Higher Interval Candles", "1M OHLC"),
+            ("Higher Interval Candles", "1M High/Low Range"),
             ("Accelerator Oscillator", "hl2"),
             ("Rising Wedge", "5 5 2 10 100 5"),
             // Their body average start is left out.

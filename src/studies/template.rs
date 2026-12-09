@@ -653,6 +653,12 @@ impl StudyTemplate {
             }
             _ => None,
         });
+        // A saved interval list position that the study declares but now refuses.
+        let listed_interval = matches!(
+            value("interval"),
+            Some(saved @ InputValue::Choice(_))
+                if own.iter().any(|input| input.id == "interval" && !input.accepts(saved))
+        );
         let mut template = self.clone();
         let mut changed = true;
         match study {
@@ -912,8 +918,16 @@ impl StudyTemplate {
                     .push(("period".to_owned(), InputValue::Choice(0)));
             }
             // Higher-interval candles drew their saved interval before one could follow the
-            // chart's, and chose one day before the manual interval opened at one month.
-            "Higher Interval Candles" if !has("auto_interval") || !has("interval") => {
+            // chart's, chose one day before the manual interval opened at one month, saved the
+            // interval as its place in the interval list before any interval could be chosen, and
+            // drew OHLC, then the default, as a body and wick before it drew two boxes.
+            "Higher Interval Candles"
+                if !has("auto_interval")
+                    || !has("interval")
+                    || listed_interval
+                    || (declares("calculation") && !has("calculation"))
+                    || (declares("ohlc_wick") && !has("ohlc_wick")) =>
+            {
                 if !has("auto_interval") {
                     template
                         .inputs
@@ -924,6 +938,28 @@ impl StudyTemplate {
                     template
                         .inputs
                         .push(("interval".to_owned(), InputValue::Choice(14)));
+                }
+                if declares("interval") {
+                    for (id, value) in &mut template.inputs {
+                        if let ("interval", InputValue::Choice(index)) = (id.as_str(), &*value)
+                            && let Some(interval) = Timeframe::all().get(*index).copied()
+                            && !own
+                                .iter()
+                                .any(|input| input.id == "interval" && input.accepts(value))
+                        {
+                            *value = InputValue::Timeframe(Some(interval));
+                        }
+                    }
+                }
+                if declares("calculation") && !has("calculation") {
+                    template
+                        .inputs
+                        .push(("calculation".to_owned(), InputValue::Choice(2)));
+                }
+                if declares("ohlc_wick") && !has("ohlc_wick") {
+                    template
+                        .inputs
+                        .push(("ohlc_wick".to_owned(), InputValue::Toggle(true)));
                 }
             }
             // A majority rule drew the signed direction before it could report the percentage, and
@@ -4484,16 +4520,41 @@ mod tests {
                 vec![("period", Choice(2))],
                 vec![("period", Choice(2))],
             ),
-            // Saved before the interval could follow the chart's, as new studies do.
+            // Saved before the interval could follow the chart's, as new studies do, before any
+            // interval could be chosen, when it was a place in the interval list, and before OHLC
+            // drew two boxes.
             (
                 "Higher Interval Candles",
                 vec![("interval", Choice(15))],
-                vec![("interval", Choice(15)), ("auto_interval", Toggle(false))],
+                vec![
+                    ("interval", InputValue::Timeframe(Some(Timeframe::Week1))),
+                    ("auto_interval", Toggle(false)),
+                    ("calculation", Choice(2)),
+                    ("ohlc_wick", Toggle(true)),
+                ],
             ),
             (
                 "Higher Interval Candles",
                 vec![("auto_interval", Toggle(true))],
-                vec![("auto_interval", Toggle(true)), ("interval", Choice(14))],
+                vec![
+                    ("auto_interval", Toggle(true)),
+                    ("interval", InputValue::Timeframe(Some(Timeframe::Day1))),
+                    ("calculation", Choice(2)),
+                    ("ohlc_wick", Toggle(true)),
+                ],
+            ),
+            (
+                "Higher Interval Candles",
+                vec![
+                    ("auto_interval", Toggle(true)),
+                    ("interval", Choice(16)),
+                    ("calculation", Choice(2)),
+                ],
+                vec![
+                    ("interval", InputValue::Timeframe(Some(Timeframe::Month1))),
+                    ("calculation", Choice(2)),
+                    ("ohlc_wick", Toggle(true)),
+                ],
             ),
             // Saved before the bars per year could be set, when every volatility used 252.
             (
@@ -5812,6 +5873,13 @@ mod tests {
             let inputs = restored.inputs();
             for (id, value) in &saved.inputs {
                 let input = inputs.iter().find(|input| input.id == *id).unwrap();
+                // The interval list's one day, as the interval itself.
+                let value = match (saved.name.as_str(), id.as_str()) {
+                    ("Higher Interval Candles", "interval") => {
+                        &InputValue::Timeframe(Some(Timeframe::Day1))
+                    }
+                    _ => value,
+                };
                 assert_eq!(&input.value, value, "{} {id}", saved.name);
             }
             assert_eq!(

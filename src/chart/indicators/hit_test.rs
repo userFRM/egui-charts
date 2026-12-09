@@ -555,6 +555,13 @@ mod tests {
                             crate::studies::InputValue::Choice(calculation),
                         )
                         .unwrap();
+                    // OHLC as a body and wick, as studies saved before it drew two boxes.
+                    study
+                        .set_input(
+                            "ohlc_wick",
+                            crate::studies::InputValue::Toggle(calculation == 2),
+                        )
+                        .unwrap();
                     study.calculate(&bars);
                     for visible in [true, false] {
                         let mut settings = study.settings();
