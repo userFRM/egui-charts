@@ -130,10 +130,11 @@ impl Anchor {
 ///
 /// Periods are counted in exchange trading days, as
 /// [`VolumeWeightedAvgPrice`](super::VolumeWeightedAvgPrice) counts them. The chart supplies
-/// its interval for [`AutoAnchor::Auto`] and the instrument's time zone and session; direct
-/// callers set them with [`Indicator::set_timeframe`] (one minute until then) and
-/// [`Indicator::set_instrument`] (UTC until then). The chart supplies corporate events; direct
-/// callers pass them to [`Indicator::set_time_scale_events`]. Overlay indicator.
+/// its interval and the instrument's time zone and session; direct callers set them with
+/// [`Indicator::set_timeframe`] and [`Indicator::set_instrument`] (UTC until then). Below a day
+/// the bars fall in exchange sessions. Until an interval is set, [`AutoAnchor::Auto`] takes one
+/// minute and bars count as daily until two share a UTC date. The chart supplies corporate
+/// events; direct callers pass them to [`Indicator::set_time_scale_events`]. Overlay indicator.
 #[derive(Clone, Debug)]
 pub struct VwapAutoAnchored {
     anchor: Anchor,
@@ -142,7 +143,7 @@ pub struct VwapAutoAnchored {
     source: PriceSource,
     percentage_bands: bool,
     band_multiplier: f64,
-    interval: Timeframe,
+    interval: Option<Timeframe>,
     days: ExchangeDays,
     values: IndicatorValues,
     stepper: Stepper<State>,
@@ -222,7 +223,7 @@ impl VwapAutoAnchored {
             source: PriceSource::HLC3,
             percentage_bands: false,
             band_multiplier: 1.0,
-            interval: Timeframe::Min1,
+            interval: None,
             days: ExchangeDays::default(),
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
@@ -258,13 +259,15 @@ impl VwapAutoAnchored {
     fn period(&self) -> Option<AnchorPeriod> {
         let day = Timeframe::Day1.duration_ms();
         Some(match self.anchor {
-            Anchor::Bars(AutoAnchor::Auto) => match self.interval.duration_ms() {
-                ms if ms < day => AnchorPeriod::Session,
-                ms if ms <= day => AnchorPeriod::Month,
-                ms if ms <= 10 * day => AnchorPeriod::Quarter,
-                ms if ms <= 60 * day => AnchorPeriod::Year,
-                _ => AnchorPeriod::Decade,
-            },
+            Anchor::Bars(AutoAnchor::Auto) => {
+                match self.interval.unwrap_or(Timeframe::Min1).duration_ms() {
+                    ms if ms < day => AnchorPeriod::Session,
+                    ms if ms <= day => AnchorPeriod::Month,
+                    ms if ms <= 10 * day => AnchorPeriod::Quarter,
+                    ms if ms <= 60 * day => AnchorPeriod::Year,
+                    _ => AnchorPeriod::Decade,
+                }
+            }
             Anchor::Bars(AutoAnchor::Session) => AnchorPeriod::Session,
             Anchor::Bars(AutoAnchor::Week) => AnchorPeriod::Week,
             Anchor::Bars(AutoAnchor::Month) => AnchorPeriod::Month,
@@ -318,6 +321,10 @@ impl Indicator for VwapAutoAnchored {
         } else {
             None
         };
+        // Without a chart interval, bars are daily until two share a UTC date.
+        let daily = self
+            .interval
+            .map(|tf| tf.duration_ms() >= Timeframe::Day1.duration_ms());
         let price_source = self.source;
         let (percentage, multiplier) = (self.percentage_bands, self.band_multiplier);
         let usable = |bar: &Bar| {
@@ -369,7 +376,8 @@ impl Indicator for VwapAutoAnchored {
                     let date = bar.time.date_naive();
                     state.intraday |= state.previous_date == Some(date);
                     state.previous_date = Some(date);
-                    let key = Some(period.key(self.days.day(bar, !self.intraday)));
+                    let day = self.days.day(bar, daily.unwrap_or(!self.intraday));
+                    let key = Some(period.key(day));
                     if key != state.period {
                         state.period = key;
                         state.start = source;
@@ -377,7 +385,8 @@ impl Indicator for VwapAutoAnchored {
                     }
                     state.sums.add(price, bar.volume, percentage, multiplier)
                 });
-            if period.is_none() || self.intraday == self.stepper.state().intraday {
+            if period.is_none() || daily.is_some() || self.intraday == self.stepper.state().intraday
+            {
                 break;
             }
             self.intraday = self.stepper.state().intraday;
@@ -437,7 +446,7 @@ impl Indicator for VwapAutoAnchored {
     }
 
     fn set_timeframe(&mut self, timeframe: Timeframe) {
-        self.interval = timeframe;
+        self.interval = Some(timeframe);
     }
 
     fn set_instrument(&mut self, instrument: Option<&Instrument>) -> bool {
@@ -693,6 +702,107 @@ mod tests {
         for line in 1..7 {
             assert_eq!(study.values().value(line, 3), Some(102.0), "line {line}");
         }
+    }
+
+    /// Hourly bars at 10 and 14 straddle UTC midnight in the New York session of 2 March. The
+    /// Auto and Session anchors follow the chart's interval, not the gaps in the loaded bars,
+    /// so the one session gives 10 and 12, as VWAP does. A daily interval keeps the UTC dates.
+    #[cfg(feature = "widget")]
+    #[cfg(feature = "timezones")]
+    #[test]
+    fn chart_interval_puts_sparse_intraday_bars_in_exchange_sessions() {
+        use crate::model::{BarData, Instrument, TimezoneId};
+        use crate::studies::InputValue;
+        use crate::widget::{Chart, SeriesId, test_frames::shapes};
+        use chrono::{TimeZone, Utc};
+        let bar = |hour, price| {
+            let time =
+                Utc.with_ymd_and_hms(2026, 3, 2, 0, 0, 0).unwrap() + chrono::Duration::hours(hour);
+            Bar::new(time, price, price, price, price, 1.0)
+        };
+        let new_york =
+            Instrument::new("NY").with_time_zone(TimezoneId::named("America/New_York").unwrap());
+        let readings = |chart: &Chart| {
+            let values = chart.indicators().next().unwrap().1.values();
+            (0..values.len())
+                .map(|i| values.value(0, i))
+                .collect::<Vec<_>>()
+        };
+        for (choice, label) in [(0, "Auto"), (4, "Session")] {
+            let mut chart = Chart::new(BarData::from_bars(vec![bar(23, 10.0), bar(24, 14.0)]));
+            chart.set_instrument(Some(new_york.clone()));
+            chart.set_timeframe(Timeframe::Hour1);
+            let id = chart.add_indicator(Box::new(VwapAutoAnchored::new()));
+            chart
+                .indicator_mut(id)
+                .unwrap()
+                .set_input("anchor", InputValue::Choice(choice))
+                .unwrap();
+            let mut frame = 0.0;
+            // A changed instrument clears the study on one frame and recalculates it on the next.
+            let mut check = |chart: &mut Chart, want: &[Option<f64>], step: &str| {
+                for _ in 0..2 {
+                    shapes(&egui::Context::default(), chart, frame, Vec::new());
+                    frame += 1.0;
+                }
+                assert_eq!(readings(chart), want, "{label}, {step}");
+            };
+            check(&mut chart, &[Some(10.0), Some(12.0)], "hourly");
+            // Auto takes the month at a day, which holds both UTC dates.
+            chart.set_timeframe(Timeframe::Day1);
+            let daily = if choice == 0 {
+                [Some(10.0), Some(12.0)]
+            } else {
+                [None, Some(14.0)]
+            };
+            check(&mut chart, &daily, "daily");
+            chart.set_timeframe(Timeframe::Hour1);
+            check(&mut chart, &[Some(10.0), Some(12.0)], "hourly again");
+            chart.set_instrument(Some(Instrument::new("UTC")));
+            check(&mut chart, &[None, Some(14.0)], "UTC instrument");
+            chart.set_instrument(Some(new_york.clone()));
+            check(&mut chart, &[Some(10.0), Some(12.0)], "New York instrument");
+            chart.update(SeriesId::MAIN, bar(25, 18.0));
+            check(
+                &mut chart,
+                &[Some(10.0), Some(12.0), Some(14.0)],
+                "appended bar",
+            );
+        }
+    }
+
+    /// Without a chart interval the Session anchor still guesses from the loaded bars: two bars
+    /// on one UTC date make them intraday, so the New York session holds bars on both sides of
+    /// UTC midnight, while bars too sparse to share a UTC date keep their feed dates.
+    #[cfg(feature = "timezones")]
+    #[test]
+    fn without_an_interval_sessions_follow_the_loaded_bars() {
+        use crate::model::{Instrument, TimezoneId};
+        use chrono::{TimeZone, Utc};
+        let new_york =
+            Instrument::new("NY").with_time_zone(TimezoneId::named("America/New_York").unwrap());
+        let readings = |minutes: &[i64]| {
+            let bars: Vec<_> = minutes
+                .iter()
+                .zip([10.0, 12.0, 14.0])
+                .map(|(&minute, price)| {
+                    let time = Utc.with_ymd_and_hms(2026, 3, 2, 0, 0, 0).unwrap()
+                        + chrono::Duration::minutes(minute);
+                    Bar::new(time, price, price, price, price, 1.0)
+                })
+                .collect();
+            let mut study = VwapAutoAnchored::new().with_anchor(AutoAnchor::Session);
+            study.set_instrument(Some(&new_york));
+            study.calculate(&bars);
+            (0..bars.len())
+                .map(|bar| study.values().value(0, bar))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            readings(&[23 * 60, 23 * 60 + 30, 24 * 60]),
+            [Some(10.0), Some(11.0), Some(12.0)],
+        );
+        assert_eq!(readings(&[23 * 60, 24 * 60]), [None, Some(12.0)]);
     }
 
     /// Typical prices 6000 and 6000.0001 at equal volume in one session: the VWAP is
