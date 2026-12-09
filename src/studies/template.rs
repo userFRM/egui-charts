@@ -184,10 +184,7 @@ impl StudyTemplateSet {
         .map(|(length, color)| Box::new(EMA::new(length).with_color(color)) as Box<dyn Indicator>);
         let sets: [(&'static str, Vec<Box<dyn Indicator>>); 6] = [
             ("Bill Williams' 3 Lines", three_lines.into()),
-            (
-                "Displaced EMA",
-                vec![displaced(Box::new(EMA::default()), 5)],
-            ),
+            ("Displaced EMA", vec![displaced(Box::<EMA>::default(), 5)]),
             ("MA Exp Ribbon", ribbon.into()),
             (
                 "Oscillators",
