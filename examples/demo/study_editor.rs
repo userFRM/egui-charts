@@ -16,7 +16,7 @@ use egui_charts::ui::study_editor::{
     Completion, Diagnostic, Severity, StudyEditor, StudyEditorAction,
 };
 use egui_charts::ui::widget_bar::{WidgetBarSection, WidgetBarWidget};
-use egui_charts::widget::{SavedLayout, SeriesId};
+use egui_charts::widget::{ChartLayoutMode, SavedLayout, SeriesId};
 use egui_charts_scripting::{Profile, Reference, Script, TokenClass, line_range};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -687,7 +687,14 @@ impl DemoApp {
                 holders.push(format!("the layout tab {}", tab.name));
             }
         }
-        for extra in &self.extra_charts {
+        // Slots a smaller grid hides keep their charts but show none of them.
+        let mode = self.layout.mode;
+        let shown = if mode == ChartLayoutMode::Tabs {
+            self.extra_charts.len()
+        } else {
+            mode.chart_count().saturating_sub(1)
+        };
+        for extra in self.extra_charts.iter().take(shown) {
             if holds(&extra.chart) {
                 let symbol = extra.chart.symbol();
                 let chart = if symbol.is_empty() {
@@ -1605,11 +1612,11 @@ mod tests {
         assert_eq!(document(&app), edited);
         click(&mut app, &ctx, "Open");
         click(&mut app, &ctx, "Other");
-        click(&mut app, &ctx, "Keep editing");
+        activate(&mut app, &ctx, "Keep editing");
         assert_eq!(document(&app), edited);
         click(&mut app, &ctx, "Open");
         click(&mut app, &ctx, "Other");
-        click(&mut app, &ctx, "Discard changes");
+        activate(&mut app, &ctx, "Discard changes");
         assert_eq!(document(&app), ("Other".into(), LOOKBACK.into(), false));
 
         let draft = format!("{LOOKBACK}\n// draft");
@@ -1744,7 +1751,9 @@ mod tests {
     fn shape_changes_wait_only_for_what_holds_the_study() {
         let ctx = egui::Context::default();
         let mut app = editor_app(&ctx);
-        app.sample_study.editor.open_document("Spread", LOOKBACK);
+        app.sample_study
+            .editor
+            .open_document("Held difference", LOOKBACK);
         click(&mut app, &ctx, "Save");
         let plus = format!("{LOOKBACK}\nplot(\"Close\", close);");
         // Nothing holds the study: its shape changes and changes back.
@@ -1753,12 +1762,12 @@ mod tests {
         assert!(
             drawn(&mut app, &ctx)
                 .iter()
-                .any(|text| text == "Saved locally: Spread")
+                .any(|text| text == "Saved locally: Held difference")
         );
-        assert_eq!(stored(&app, "Spread"), plus);
+        assert_eq!(stored(&app, "Held difference"), plus);
         edit(&mut app, &ctx, &plus, LOOKBACK);
         click(&mut app, &ctx, "Save");
-        assert_eq!(stored(&app, "Spread"), LOOKBACK);
+        assert_eq!(stored(&app, "Held difference"), LOOKBACK);
 
         click(&mut app, &ctx, "Apply");
         calculated(&mut app, &ctx);
@@ -1768,10 +1777,10 @@ mod tests {
             edit(app, &ctx, LOOKBACK, &plus);
             click(app, &ctx, "Save");
             let message = format!(
-                "Not saved: Spread is held by {holders}, and this text changes its plots; saving it under another title keeps both."
+                "Not saved: Held difference is held by {holders}, and this text changes its plots; saving it under another title keeps both."
             );
             assert!(drawn(app, &ctx).contains(&message), "{message}");
-            assert_eq!(stored(app, "Spread"), LOOKBACK);
+            assert_eq!(stored(app, "Held difference"), LOOKBACK);
             click(app, &ctx, "Reload saved");
         };
         refused(&mut app, "the layout Swing");
@@ -1789,7 +1798,9 @@ mod tests {
         }
         assert!(!app.layout_is_saved("Swing"));
         app.ensure_chart_slots(ChartLayoutMode::TwoHorizontal);
-        refused(&mut app, "the chart of STOCKA in this layout");
+        // The new slot copies the active chart, symbol included.
+        let symbol = app.chart.symbol().to_owned();
+        refused(&mut app, &format!("the chart of {symbol} in this layout"));
     }
 
     #[test]
@@ -2352,10 +2363,9 @@ mod tests {
         // Edit the same title to a condition that never holds on positive prices and replace the
         // registration.
         app.sample_study.open = true;
-        app.sample_study.editor.open_document(
-            "Signals",
-            "alert(\"Signal\", close < 0.0);\nplot(\"Close\", close);",
-        );
+        let created = "alert(\"Signal\", close > 0.0);\nplot(\"Close\", close);";
+        app.sample_study.editor.open_document("Signals", created);
+        edit(&mut app, &ctx, created, &created.replace('>', "<"));
         click(&mut app, &ctx, "Apply");
         calculated(&mut app, &ctx);
         assert!(
@@ -2879,7 +2889,8 @@ if bar_index == 6 {
         edit(&mut app, &ctx, &text, &late);
         click(&mut app, &ctx, "Apply");
         calculated(&mut app, &ctx);
-        assert_ne!(study_id(&app.chart, "Close difference"), id);
+        // Applied again, the script updates its study in place.
+        assert_eq!(study_id(&app.chart, "Close difference"), id);
         app.chart
             .update(SeriesId::MAIN, Bar::from_value(next, 104.0));
         calculated(&mut app, &ctx);

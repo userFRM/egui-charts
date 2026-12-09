@@ -1353,7 +1353,8 @@ mod tests {
                 Ask::Request => h.state_mut().0.request_open("two", "second"),
             }
             h.run();
-            assert!(h.query_by_label("Unsaved changes").is_some(), "{row}");
+            let dialog = h.query_by_role_and_label(Role::Dialog, "Unsaved changes");
+            assert!(dialog.is_some(), "{row}");
             assert_eq!(
                 h.query_by_label("Save changes").is_some(),
                 !apply_only,
