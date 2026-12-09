@@ -224,9 +224,10 @@ enum Sent {
 impl Sent {
     /// Why `capabilities` refuse this action, or `None` when they permit it: an order needs its
     /// order type, its operation and every exit it carries; a change to a working order needs
-    /// [`modify`](Capabilities::modify), a changed order type and every exit it adds, while the
-    /// exits the order already carries stay, moved or not. A cancellation needs nothing more
-    /// than a writable account.
+    /// [`modify`](Capabilities::modify) and the flag of each kind of change it makes (quantity,
+    /// prices, time in force, exits), a changed order type and every exit it adds, while the
+    /// exits the order already carries stay, moved or not, when the account changes exits. A
+    /// cancellation needs nothing more than a writable account.
     fn refused(&self, capabilities: &Capabilities) -> Option<&'static str> {
         let (request, kept) = match self {
             Self::Cancel(..) => return None,
@@ -255,6 +256,26 @@ impl Sent {
             Self::Modify(old, request) => {
                 if !capabilities.modify {
                     return Some("the account no longer changes working orders");
+                }
+                if request.quantity != old.quantity && !capabilities.modify_quantity {
+                    return Some("the account no longer changes the quantity of working orders");
+                }
+                if request.order_type != old.order_type && !capabilities.modify_price {
+                    return Some("the account no longer changes the prices of working orders");
+                }
+                if (request.time_in_force != old.time_in_force || request.expires != old.expires)
+                    && !capabilities.modify_validity
+                {
+                    return Some(
+                        "the account no longer changes the time in force of working orders",
+                    );
+                }
+                if (request.take_profit != old.take_profit
+                    || request.take_profit_levels != old.take_profit_levels
+                    || request.stop_loss != old.stop_loss)
+                    && !capabilities.modify_brackets
+                {
+                    return Some("the account no longer changes the exits of working orders");
                 }
                 if std::mem::discriminant(&old.order_type)
                     != std::mem::discriminant(&request.order_type)

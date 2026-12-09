@@ -3125,9 +3125,12 @@ mod tests {
     /// account accepts each exit the change adds, up to the level maximum, and keeps the exits
     /// the order already carries, moved or not. A regression adds a stop loss or take-profit
     /// levels the account no longer accepts, or refuses a change that only moves the order and
-    /// its existing exits or removes an earlier level.
+    /// its existing exits or removes an earlier level. The change is also sent only while the
+    /// account changes the quantity, prices, time in force and exits the change makes. A
+    /// regression sends a change of a kind the account no longer makes, or refuses a change that
+    /// only touches kinds it still makes.
     #[test]
-    fn a_modification_confirmation_rechecks_the_exits_it_adds() {
+    fn a_modification_confirmation_rechecks_the_change_against_the_account() {
         use egui_kittest::{Harness, kittest::Queryable};
         let all = Capabilities {
             limit: true,
@@ -3162,6 +3165,10 @@ mod tests {
         let several = "the account no longer accepts several take profits";
         let level_stops = "the account no longer accepts a stop loss for each take-profit level";
         let too_many = "the order has more take-profit levels than the account accepts";
+        let fixed_quantity = "the account no longer changes the quantity of working orders";
+        let fixed_prices = "the account no longer changes the prices of working orders";
+        let fixed_validity = "the account no longer changes the time in force of working orders";
+        let fixed_exits = "the account no longer changes the exits of working orders";
         // (working order, its change, capability withdrawn before confirmation, refusal reason)
         type Row = (
             OrderRequest,
@@ -3169,7 +3176,7 @@ mod tests {
             fn(&mut Capabilities),
             Option<&'static str>,
         );
-        let rows: [Row; 16] = [
+        let rows: [Row; 25] = [
             (
                 bare.clone(),
                 with(&bare, |r| r.stop_loss = Some(95.0)),
@@ -3276,6 +3283,75 @@ mod tests {
                 }),
                 |c| c.take_profit_level_stops = false,
                 Some(level_stops),
+            ),
+            (
+                bare.clone(),
+                with(&bare, |r| r.quantity = 2.0),
+                |c| c.modify_quantity = false,
+                Some(fixed_quantity),
+            ),
+            (
+                bare.clone(),
+                with(&bare, |r| r.quantity = 2.0),
+                |c| {
+                    c.modify_price = false;
+                    c.modify_validity = false;
+                    c.modify_brackets = false;
+                },
+                None,
+            ),
+            (
+                bare.clone(),
+                with(&bare, |r| r.order_type = OrderType::Limit(98.5)),
+                |c| c.modify_price = false,
+                Some(fixed_prices),
+            ),
+            (
+                bare.clone(),
+                with(&bare, |r| r.order_type = OrderType::Limit(98.5)),
+                |c| {
+                    c.modify_quantity = false;
+                    c.modify_validity = false;
+                    c.modify_brackets = false;
+                },
+                None,
+            ),
+            (
+                bare.clone(),
+                with(&bare, |r| {
+                    r.time_in_force = crate::model::TimeInForce::GoodTillCancelled;
+                }),
+                |c| c.modify_validity = false,
+                Some(fixed_validity),
+            ),
+            (
+                protected.clone(),
+                with(&protected, |r| r.stop_loss = Some(94.0)),
+                |c| c.modify_brackets = false,
+                Some(fixed_exits),
+            ),
+            (
+                // An entry dragged on the chart moves its exits with it.
+                protected.clone(),
+                with(&protected, |r| {
+                    r.order_type = OrderType::Limit(98.5);
+                    r.take_profit = Some(104.5);
+                    r.stop_loss = Some(94.5);
+                }),
+                |c| c.modify_brackets = false,
+                Some(fixed_exits),
+            ),
+            (
+                protected.clone(),
+                with(&protected, |r| r.order_type = OrderType::Limit(98.5)),
+                |c| c.modify_brackets = false,
+                None,
+            ),
+            (
+                bare.clone(),
+                with(&bare, |r| r.stop_loss = Some(95.0)),
+                |c| c.modify_brackets = false,
+                Some(fixed_exits),
             ),
         ];
         for (old, change, withdraw, reason) in rows {

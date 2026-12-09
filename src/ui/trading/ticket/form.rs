@@ -104,69 +104,82 @@ impl OrderTicket {
             Kind::TrailingStop => &[],
         };
         let touch = self.reference(market);
-        for &(label, limit) in prices {
-            let caption = muted(ui, label).id;
-            let in_ticks = self.price_in_ticks && touch.is_some();
-            let price = if limit {
-                &mut self.limit
-            } else {
-                &mut self.price
-            };
-            let mut swapped = false;
-            field(ui, |ui| {
-                match touch.filter(|_| in_ticks) {
-                    Some(touch) => {
-                        let mut ticks = market.grid().steps_between(touch, *price);
-                        if number(ui, (label, "ticks"), &mut ticks, 0)
-                            .labelled_by(caption)
-                            .changed()
-                        {
-                            *price = market.grid().offset(touch, ticks);
+        // A working order keeps what the account does not change.
+        let prices_ok = self.changes(market, |caps| caps.modify_price);
+        let quantity_ok = self.changes(market, |caps| caps.modify_quantity);
+        let exits_ok = self.changes(market, |caps| caps.modify_brackets);
+        let validity_ok = self.changes(market, |caps| caps.modify_validity);
+        ui.add_enabled_ui(prices_ok, |ui| {
+            for &(label, limit) in prices {
+                let caption = muted(ui, label).id;
+                let in_ticks = self.price_in_ticks && touch.is_some();
+                let price = if limit {
+                    &mut self.limit
+                } else {
+                    &mut self.price
+                };
+                let mut swapped = false;
+                field(ui, |ui| {
+                    match touch.filter(|_| in_ticks) {
+                        Some(touch) => {
+                            let mut ticks = market.grid().steps_between(touch, *price);
+                            if number(ui, (label, "ticks"), &mut ticks, 0)
+                                .labelled_by(caption)
+                                .changed()
+                            {
+                                *price = market.grid().offset(touch, ticks);
+                            }
+                        }
+                        None => {
+                            number(ui, label, price, market.decimals).labelled_by(caption);
                         }
                     }
-                    None => {
-                        number(ui, label, price, market.decimals).labelled_by(caption);
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(touch) = touch {
-                        swapped = swap(ui, "Enter the price or its distance in ticks");
-                        let suffix = if in_ticks {
-                            numbers.price(*price)
-                        } else {
-                            let reference = match (self.side, market.ask, market.bid) {
-                                (OrderSide::Buy, Some(_), _) => "Ask",
-                                (OrderSide::Sell, _, Some(_)) => "Bid",
-                                _ => "Last",
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(touch) = touch {
+                            swapped = swap(ui, "Enter the price or its distance in ticks");
+                            let suffix = if in_ticks {
+                                numbers.price(*price)
+                            } else {
+                                let reference = match (self.side, market.ask, market.bid) {
+                                    (OrderSide::Buy, Some(_), _) => "Ask",
+                                    (OrderSide::Sell, _, Some(_)) => "Bid",
+                                    _ => "Last",
+                                };
+                                let ticks = market.grid().steps_between(touch, *price);
+                                let key = match (reference, ticks < 0.0) {
+                                    ("Ask", false) => "Ask + {ticks}",
+                                    ("Ask", true) => "Ask - {ticks}",
+                                    ("Bid", false) => "Bid + {ticks}",
+                                    ("Bid", true) => "Bid - {ticks}",
+                                    (_, false) => "Last + {ticks}",
+                                    (_, true) => "Last - {ticks}",
+                                };
+                                match ticks {
+                                    0.0 => reference.to_owned(),
+                                    ticks => l10n::format_text(
+                                        ui.ctx(),
+                                        key,
+                                        &[("ticks", ticks.abs().to_string())],
+                                    ),
+                                }
                             };
-                            let ticks = market.grid().steps_between(touch, *price);
-                            let key = match (reference, ticks < 0.0) {
-                                ("Ask", false) => "Ask + {ticks}",
-                                ("Ask", true) => "Ask - {ticks}",
-                                ("Bid", false) => "Bid + {ticks}",
-                                ("Bid", true) => "Bid - {ticks}",
-                                (_, false) => "Last + {ticks}",
-                                (_, true) => "Last - {ticks}",
-                            };
-                            match ticks {
-                                0.0 => reference.to_owned(),
-                                ticks => l10n::format_text(
-                                    ui.ctx(),
-                                    key,
-                                    &[("ticks", ticks.abs().to_string())],
-                                ),
-                            }
-                        };
-                        muted(ui, &suffix);
-                    }
+                            muted(ui, &suffix);
+                        }
+                    });
                 });
-            });
-            if swapped {
-                self.price_in_ticks = !self.price_in_ticks;
+                if swapped {
+                    self.price_in_ticks = !self.price_in_ticks;
+                }
             }
-        }
-        if self.kind == Kind::TrailingStop {
-            self.trailing_fields(ui, market, touch);
+            if self.kind == Kind::TrailingStop {
+                self.trailing_fields(ui, market, touch);
+            }
+        });
+        if !prices_ok && (!prices.is_empty() || self.kind == Kind::TrailingStop) {
+            muted(
+                ui,
+                "The account does not change the prices of working orders.",
+            );
         }
 
         // The quantity, and the risk at the stop loss.
@@ -270,73 +283,82 @@ impl OrderTicket {
             }
         };
         if self.brackets(market) && !compact {
-            ui.columns(2, |columns| {
-                let caption = units(self, &mut columns[0]);
-                quantity_field(self, &mut columns[0], caption, false);
-                let ui = &mut columns[1];
-                let money = l10n::text(ui.ctx(), BracketMode::Money.name(currency));
-                let in_money = l10n::format_text(
-                    ui.ctx(),
-                    "Risk, {currency}",
-                    &[("currency", money.as_str())],
-                );
-                let caption = if self.risk_in_money {
-                    in_money.clone()
-                } else {
-                    "Risk, % balance".to_owned()
-                };
-                let response = dropdown(ui, caption);
-                let caption = response.id;
-                let mut risk_in_money = self.risk_in_money;
-                egui::Popup::menu(&response).show(|ui| {
-                    let share = ui.add_enabled(
-                        balance.is_some(),
-                        egui::Button::selectable(
-                            !risk_in_money,
-                            l10n::text(ui.ctx(), "Risk, % balance"),
-                        ),
-                    );
-                    if share.clicked() {
-                        risk_in_money = false;
-                    }
-                    share.on_disabled_hover_text(l10n::text(
+            ui.add_enabled_ui(quantity_ok, |ui| {
+                ui.columns(2, |columns| {
+                    let caption = units(self, &mut columns[0]);
+                    quantity_field(self, &mut columns[0], caption, false);
+                    let ui = &mut columns[1];
+                    let money = l10n::text(ui.ctx(), BracketMode::Money.name(currency));
+                    let in_money = l10n::format_text(
                         ui.ctx(),
-                        "Needs the account's balance",
-                    ));
-                    ui.selectable_value(&mut risk_in_money, true, in_money);
-                });
-                if risk_in_money != self.risk_in_money {
-                    // Only a risk-sized order has an entered risk amount to convert.
-                    if self.sizing == Sizing::Risk {
-                        self.resize(ui.ctx(), market, Sizing::Risk, risk_in_money);
+                        "Risk, {currency}",
+                        &[("currency", money.as_str())],
+                    );
+                    let caption = if self.risk_in_money {
+                        in_money.clone()
                     } else {
-                        self.risk_in_money = risk_in_money;
-                    }
-                }
-                let risk_enabled = self.stop_loss.0 && (self.risk_in_money || balance.is_some());
-                ui.add_enabled_ui(risk_enabled, |ui| {
-                    field(ui, |ui| {
-                        let mut risk = if self.sizing == Sizing::Risk {
-                            self.amount
-                        } else if self.risk_in_money {
-                            risk_money.unwrap_or(0.0)
-                        } else {
-                            (risk_money.zip(balance))
-                                .map_or(0.0, |(risk, balance)| risk / balance * 100.0)
-                        };
-                        if number(ui, "risk", &mut risk, 2)
-                            .labelled_by(caption)
-                            .changed()
-                        {
-                            (self.sizing, self.amount) = (Sizing::Risk, risk);
+                        "Risk, % balance".to_owned()
+                    };
+                    let response = dropdown(ui, caption);
+                    let caption = response.id;
+                    let mut risk_in_money = self.risk_in_money;
+                    egui::Popup::menu(&response).show(|ui| {
+                        let share = ui.add_enabled(
+                            balance.is_some(),
+                            egui::Button::selectable(
+                                !risk_in_money,
+                                l10n::text(ui.ctx(), "Risk, % balance"),
+                            ),
+                        );
+                        if share.clicked() {
+                            risk_in_money = false;
                         }
+                        share.on_disabled_hover_text(l10n::text(
+                            ui.ctx(),
+                            "Needs the account's balance",
+                        ));
+                        ui.selectable_value(&mut risk_in_money, true, in_money);
+                    });
+                    if risk_in_money != self.risk_in_money {
+                        // Only a risk-sized order has an entered risk amount to convert.
+                        if self.sizing == Sizing::Risk {
+                            self.resize(ui.ctx(), market, Sizing::Risk, risk_in_money);
+                        } else {
+                            self.risk_in_money = risk_in_money;
+                        }
+                    }
+                    let risk_enabled =
+                        self.stop_loss.0 && (self.risk_in_money || balance.is_some());
+                    ui.add_enabled_ui(risk_enabled, |ui| {
+                        field(ui, |ui| {
+                            let mut risk = if self.sizing == Sizing::Risk {
+                                self.amount
+                            } else if self.risk_in_money {
+                                risk_money.unwrap_or(0.0)
+                            } else {
+                                (risk_money.zip(balance))
+                                    .map_or(0.0, |(risk, balance)| risk / balance * 100.0)
+                            };
+                            if number(ui, "risk", &mut risk, 2)
+                                .labelled_by(caption)
+                                .changed()
+                            {
+                                (self.sizing, self.amount) = (Sizing::Risk, risk);
+                            }
+                        });
                     });
                 });
             });
+            if !quantity_ok {
+                muted(
+                    ui,
+                    "The account does not change the quantity of working orders.",
+                );
+            }
         } else {
             // A position's exit is sized by its position; it takes no exits either.
             let exit = self.edits_exit();
-            ui.add_enabled_ui(!exit, |ui| {
+            ui.add_enabled_ui(!exit && quantity_ok, |ui| {
                 let caption = units(self, ui);
                 quantity_field(self, ui, caption, true);
             });
@@ -344,6 +366,11 @@ impl OrderTicket {
                 muted(
                     ui,
                     "A position exit keeps its quantity. Cancel it and place a new exit to change it.",
+                );
+            } else if !quantity_ok {
+                muted(
+                    ui,
+                    "The account does not change the quantity of working orders.",
                 );
             }
         }
@@ -363,23 +390,39 @@ impl OrderTicket {
         }
 
         if self.brackets(market) {
-            self.exits(ui, market, request.as_ref().ok(), entry, per_point);
+            ui.add_enabled_ui(exits_ok, |ui| {
+                self.exits(ui, market, request.as_ref().ok(), entry, per_point);
+            });
+            if !exits_ok {
+                muted(
+                    ui,
+                    "The account does not change the exits of working orders.",
+                );
+            }
         }
 
         ui.add_space(8.0);
         title(ui, "Extra settings");
-        muted(ui, "Time in force");
-        time_in_force_menu(ui, "order_ticket_tif", &mut self.time_in_force, rules);
-        if self.time_in_force == TimeInForce::GoodTillDate {
-            muted(ui, "Expiry");
-            field(ui, |ui| {
-                date_time(
-                    ui,
-                    "order_ticket_expiry",
-                    &mut self.expires,
-                    &market.timezone,
-                );
-            });
+        ui.add_enabled_ui(validity_ok, |ui| {
+            muted(ui, "Time in force");
+            time_in_force_menu(ui, "order_ticket_tif", &mut self.time_in_force, rules);
+            if self.time_in_force == TimeInForce::GoodTillDate {
+                muted(ui, "Expiry");
+                field(ui, |ui| {
+                    date_time(
+                        ui,
+                        "order_ticket_expiry",
+                        &mut self.expires,
+                        &market.timezone,
+                    );
+                });
+            }
+        });
+        if !validity_ok {
+            muted(
+                ui,
+                "The account does not change the time in force of working orders.",
+            );
         }
 
         ui.add_space(8.0);

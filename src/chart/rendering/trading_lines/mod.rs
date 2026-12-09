@@ -235,7 +235,11 @@ pub struct TradingLineOptions<'a> {
     /// a Buy or Sell submit button.
     pub submit: bool,
     /// Order and bracket lines can be dragged, and brackets removed. An order's
-    /// [`TradingLineAppearance::modify`] replaces it for that order.
+    /// [`TradingLineAppearance::modify`] replaces it for that order. With [`menu`](Self::menu)
+    /// capabilities, each line also needs the kind of change it makes: an entry
+    /// [`Capabilities::modify_price`], with [`Capabilities::modify_brackets`] when the order has
+    /// exits, a stop-limit's limit line `modify_price`, and take profits and stop losses
+    /// `modify_brackets`.
     pub modify: bool,
     /// Position labels offer a close button, and a reverse button with
     /// [`reverse`](Self::reverse). A position's [`TradingLineAppearance::close`] replaces it for
@@ -255,7 +259,8 @@ pub struct TradingLineOptions<'a> {
     /// The account's capabilities for secondary-click menus on order and position labels.
     /// Unsupported entries are disabled and explain why. `None` offers no menus.
     /// A read-only account suppresses order actions on the lines as well as in their menus,
-    /// including actions an individual line's appearance would otherwise allow.
+    /// including actions an individual line's appearance would otherwise allow. They also
+    /// narrow drags as [`modify`](Self::modify) describes.
     pub menu: Option<Capabilities>,
     /// Individual order appearances, keyed by order id. Unlisted orders keep their defaults.
     pub order_appearance: &'a [(OrderId, TradingLineAppearance)],
@@ -600,6 +605,13 @@ pub fn render_trading_lines<'a>(
             } else {
                 level
             };
+            // The account may change some parts only; without its capabilities `modify` decides.
+            let movable = modify
+                && options.menu.is_none_or(|caps| match level {
+                    Level::Entry => caps.moves_entry(request),
+                    Level::Limit => caps.modify_price,
+                    Level::TakeProfit | Level::StopLoss => caps.modify_brackets,
+                });
             let (name, mut color) = match appearance {
                 Level::Entry | Level::Limit => {
                     (l10n::text(ui.ctx(), kind), side_color(request.side))
@@ -673,7 +685,7 @@ pub fn render_trading_lines<'a>(
             let cancel = if level == Level::Entry {
                 cancellable
             } else {
-                level != Level::Limit && modify
+                level != Level::Limit && movable
             };
             // What an exit dragged out of the entry's label makes if the price reaches it.
             let exit_pnl = |unit, at: f64| {
@@ -685,6 +697,7 @@ pub fn render_trading_lines<'a>(
             let exits = if level == Level::Entry
                 && options.order_exits
                 && modify
+                && options.menu.is_none_or(|caps| caps.modify_brackets)
                 && request.position_bracket.is_none()
                 && initial_entry.is_some()
                 && trailing.is_none()
@@ -725,7 +738,7 @@ pub fn render_trading_lines<'a>(
                     && request.position_bracket.is_none())
                 .then(|| exit_coverage(request)),
                 buttons: if cancel { &[Button::Cancel] } else { &[] },
-                draggable: modify && trailing.is_none(),
+                draggable: movable && trailing.is_none(),
                 submit: (writable && options.submit && level == Level::Entry)
                     .then_some(request.side),
                 exits,
@@ -994,8 +1007,12 @@ fn order_menu(
                 && menu_entry(
                     ui,
                     label,
-                    capabilities.brackets && capabilities.modify && modify,
-                    if capabilities.brackets && capabilities.modify {
+                    capabilities.brackets
+                        && capabilities.modify
+                        && capabilities.modify_brackets
+                        && modify,
+                    if capabilities.brackets && capabilities.modify && capabilities.modify_brackets
+                    {
                         FIXED
                     } else {
                         "The account does not support adding exits to orders"
@@ -2768,11 +2785,12 @@ mod tests {
             position_exits: true,
             ..Capabilities::none()
         };
-        for row in 0..27 {
+        for row in 0..28 {
             let mut capabilities = full;
             match row {
                 5 | 24 => capabilities.modify = false,
                 6 => capabilities.brackets = false,
+                27 => capabilities.modify_brackets = false,
                 11 => capabilities.close = false,
                 12 => capabilities.reverse = false,
                 13 => {
@@ -2936,9 +2954,10 @@ mod tests {
                     Some("The position cannot be closed or reversed on the chart"),
                 ),
                 2 => ("Cancel order", None),
-                3 | 6 | 7 | 15 | 16 | 17 => (
+                3 | 6 | 7 | 15 | 16 | 17 | 27 => (
                     "Add take profit",
-                    (row == 6).then_some("The account does not support adding exits to orders"),
+                    (row == 6 || row == 27)
+                        .then_some("The account does not support adding exits to orders"),
                 ),
                 4 | 18 => ("Add stop loss", None),
                 8 | 11 => (
@@ -3000,75 +3019,165 @@ mod tests {
     }
 
     /// Both stop-limit prices are visible and independent; exits keep following the stop.
-    /// A limit equal to its stop shares its line and moves with it.
+    /// A limit equal to its stop shares its line and moves with it. With account capabilities,
+    /// an entry drags only with price changes, and with exit changes when the order has exits;
+    /// a stop-limit's limit line with price changes; a take profit with exit changes.
     #[test]
-    fn stop_limit_orders_drag_their_stop_and_limit_apart() {
+    fn order_lines_drag_their_parts_as_the_account_allows() {
         // Above 25 prices move in 0.05: a drop at 102.03 rounds to 102.05, and the exits keep
         // their count of ticks from the stop.
         const TIERS: &[(f64, f64)] = &[(10.0, 0.02), (25.0, 0.05)];
+        let stop_limit = |stop, limit| OrderType::StopLimit { stop, limit };
+        // (label dragged, limit, prices drawn, drop price, whether the order has a take profit,
+        // capabilities withdrawn from an account that changes everything, the changed order
+        // type and take profit, tick tiers)
+        type Row = (
+            &'static str,
+            f64,
+            &'static [f64],
+            f64,
+            bool,
+            Option<fn(&mut Capabilities)>,
+            Option<(OrderType, Option<f64>)>,
+            &'static [(f64, f64)],
+        );
+        let rows: [Row; 13] = [
+            (
+                "Limit",
+                101.5,
+                &[101.0, 101.5],
+                102.0,
+                true,
+                None,
+                Some((stop_limit(101.0, 102.0), Some(103.0))),
+                &[],
+            ),
+            (
+                "Stop limit",
+                101.5,
+                &[101.0, 101.5],
+                100.5,
+                true,
+                None,
+                Some((stop_limit(100.5, 101.5), Some(102.5))),
+                &[],
+            ),
+            (
+                "Stop limit",
+                101.0,
+                &[101.0],
+                103.0,
+                true,
+                None,
+                Some((stop_limit(103.0, 103.0), Some(105.0))),
+                &[],
+            ),
+            (
+                "Limit",
+                101.5,
+                &[101.0, 101.5],
+                102.03,
+                true,
+                None,
+                Some((stop_limit(101.0, 102.05), Some(103.0))),
+                TIERS,
+            ),
+            (
+                "Stop limit",
+                101.5,
+                &[101.0, 101.5],
+                100.53,
+                true,
+                None,
+                Some((stop_limit(100.55, 101.5), Some(102.55))),
+                TIERS,
+            ),
+            (
+                "Limit",
+                101.5,
+                &[101.0, 101.5],
+                102.0,
+                true,
+                Some(|c| c.modify_price = false),
+                None,
+                &[],
+            ),
+            (
+                "Limit",
+                101.5,
+                &[101.0, 101.5],
+                102.0,
+                true,
+                Some(|c| c.modify_brackets = false),
+                Some((stop_limit(101.0, 102.0), Some(103.0))),
+                &[],
+            ),
+            (
+                "Stop limit",
+                101.5,
+                &[101.0, 101.5],
+                100.5,
+                true,
+                Some(|c| c.modify_price = false),
+                None,
+                &[],
+            ),
+            (
+                "Stop limit",
+                101.5,
+                &[101.0, 101.5],
+                100.5,
+                true,
+                Some(|c| c.modify_brackets = false),
+                None,
+                &[],
+            ),
+            (
+                "Stop limit",
+                101.5,
+                &[101.0, 101.5],
+                100.5,
+                true,
+                Some(|c| {
+                    c.modify_quantity = false;
+                    c.modify_validity = false;
+                }),
+                Some((stop_limit(100.5, 101.5), Some(102.5))),
+                &[],
+            ),
+            (
+                "Stop limit",
+                101.5,
+                &[101.0, 101.5],
+                100.5,
+                false,
+                Some(|c| c.modify_brackets = false),
+                Some((stop_limit(100.5, 101.5), None)),
+                &[],
+            ),
+            (
+                "TP",
+                101.5,
+                &[101.0, 101.5],
+                104.0,
+                true,
+                Some(|c| c.modify_price = false),
+                Some((stop_limit(101.0, 101.5), Some(104.0))),
+                &[],
+            ),
+            (
+                "TP",
+                101.5,
+                &[101.0, 101.5],
+                104.0,
+                true,
+                Some(|c| c.modify_brackets = false),
+                None,
+                &[],
+            ),
+        ];
         for theme in [Theme::light(), Theme::dark()] {
-            for (label, limit, drawn, target, expected, take_profit, tiers) in [
-                (
-                    "Limit",
-                    101.5,
-                    &[101.0, 101.5][..],
-                    102.0,
-                    OrderType::StopLimit {
-                        stop: 101.0,
-                        limit: 102.0,
-                    },
-                    103.0,
-                    &[][..],
-                ),
-                (
-                    "Stop limit",
-                    101.5,
-                    &[101.0, 101.5],
-                    100.5,
-                    OrderType::StopLimit {
-                        stop: 100.5,
-                        limit: 101.5,
-                    },
-                    102.5,
-                    &[],
-                ),
-                (
-                    "Stop limit",
-                    101.0,
-                    &[101.0],
-                    103.0,
-                    OrderType::StopLimit {
-                        stop: 103.0,
-                        limit: 103.0,
-                    },
-                    105.0,
-                    &[],
-                ),
-                (
-                    "Limit",
-                    101.5,
-                    &[101.0, 101.5],
-                    102.03,
-                    OrderType::StopLimit {
-                        stop: 101.0,
-                        limit: 102.05,
-                    },
-                    103.0,
-                    TIERS,
-                ),
-                (
-                    "Stop limit",
-                    101.5,
-                    &[101.0, 101.5],
-                    100.53,
-                    OrderType::StopLimit {
-                        stop: 100.55,
-                        limit: 101.5,
-                    },
-                    102.55,
-                    TIERS,
-                ),
-            ] {
+            for (label, limit, drawn, target, exits, withdraw, expected, tiers) in rows {
                 let ctx = egui::Context::default();
                 crate::theme::apply_to_egui(&ctx, &theme);
                 let mut chart = crate::widget::test_frames::chart(&[90.0], &[110.0]);
@@ -3078,11 +3187,21 @@ mod tests {
                     1.0,
                     OrderType::StopLimit { stop: 101.0, limit },
                 );
-                request.take_profit = Some(103.0);
+                request.take_profit = exits.then_some(103.0);
                 let order = Order::new(OrderId::new("S"), request, OrderStatus::Working);
                 let mut options = TradingLineOptions::new("USD", 0.01);
                 options.modify = true;
                 options.tick_tiers = tiers;
+                options.menu = withdraw.map(|withdraw| {
+                    let mut caps = Capabilities {
+                        stop_limit: true,
+                        modify: true,
+                        brackets: true,
+                        ..Capabilities::none()
+                    };
+                    withdraw(&mut caps);
+                    caps
+                });
                 let mut start = Pos2::ZERO;
                 let mut end = Pos2::ZERO;
                 let mut action = None;
@@ -3122,7 +3241,7 @@ mod tests {
                                     drawn
                                         .iter()
                                         .map(|&price| (price, buy))
-                                        .chain([(103.0, theme.ui.take_profit)])
+                                        .chain(exits.then_some((103.0, theme.ui.take_profit)))
                                         .collect::<Vec<_>>(),
                                     "{label} {limit}"
                                 );
@@ -3150,14 +3269,13 @@ mod tests {
                     }
                     output.drop_without_applying_deltas();
                 }
-                let mut changed = order.request.clone();
-                changed.order_type = expected;
-                changed.take_profit = Some(take_profit);
-                assert_eq!(
-                    action,
-                    Some(TradingLineAction::Modify(order, changed)),
-                    "{label} {limit}"
-                );
+                let expected = expected.map(|(order_type, take_profit)| {
+                    let mut changed = order.request.clone();
+                    changed.order_type = order_type;
+                    changed.take_profit = take_profit;
+                    TradingLineAction::Modify(order, changed)
+                });
+                assert_eq!(action, expected, "{label} {limit} {target}");
             }
         }
     }

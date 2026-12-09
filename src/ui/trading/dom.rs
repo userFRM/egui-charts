@@ -1281,8 +1281,15 @@ impl Ladder {
                                 working.clone(),
                             ))));
                         }
+                        // A stop-limit's own limit tag moves its limit only; any other tag moves
+                        // the order's exits with it.
                         if tag_response.drag_stopped()
                             && market.capabilities.modify
+                            && if limit_leg {
+                                market.capabilities.modify_price
+                            } else {
+                                market.capabilities.moves_entry(&working.request)
+                            }
                             && let Some(pos) = pointer
                         {
                             // Whole rows: the order keeps its place within its row.

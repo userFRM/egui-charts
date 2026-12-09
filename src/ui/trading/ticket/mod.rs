@@ -794,6 +794,12 @@ impl OrderTicket {
         (self.editing.as_ref()).is_some_and(|order| order.request.position_bracket.is_some())
     }
 
+    /// Whether the working order the ticket modifies may change in the way `allowed` reads from
+    /// the account's capabilities; a new order may set anything.
+    fn changes(&self, market: &Market<'_>, allowed: fn(&Capabilities) -> bool) -> bool {
+        self.editing.is_none() || allowed(&market.capabilities)
+    }
+
     /// The ask for a buy and the bid for a sell, if the market quotes them.
     fn touch(&self, market: &Market<'_>) -> Option<f64> {
         match self.side {

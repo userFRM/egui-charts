@@ -556,12 +556,20 @@ impl OrderTicket {
             if exit && request.quantity != order.request.quantity {
                 return Err("A position exit keeps its quantity".into());
             }
-            changed.quantity = request.quantity;
-            changed.order_type = request.order_type;
-            changed.time_in_force = request.time_in_force;
-            changed.expires = request.expires;
-            // An account without bracket support keeps the working order's own exits.
-            if market.capabilities.brackets && !exit {
+            // What the account does not change keeps the working order's own value.
+            if market.capabilities.modify_quantity {
+                changed.quantity = request.quantity;
+            }
+            if market.capabilities.modify_price {
+                changed.order_type = request.order_type;
+            }
+            if market.capabilities.modify_validity {
+                changed.time_in_force = request.time_in_force;
+                changed.expires = request.expires;
+            }
+            // An account without bracket support, or one that does not change exits, keeps the
+            // working order's own exits.
+            if market.capabilities.brackets && market.capabilities.modify_brackets && !exit {
                 changed.take_profit = request.take_profit;
                 changed.take_profit_levels = request.take_profit_levels;
                 changed.stop_loss = request.stop_loss;
@@ -2478,5 +2486,180 @@ mod tests {
             );
         harness.run();
         harness.get_by_label("Enter more than the filled quantity of 1.5");
+    }
+
+    /// Guards the Modify order dialog against an account that changes only some parts of a
+    /// working order: the fields of each part it does not change are disabled with a note, and
+    /// the change keeps the order's own value for that part, not the ticket's snapped price or
+    /// exits or its default time in force. A regression offers a field the account refuses, or
+    /// sends a change the account rejects although the user never touched that part.
+    #[test]
+    fn modify_mode_changes_only_what_the_account_changes() {
+        use egui::Role;
+        let rules = TradingRules::new("ES");
+        let mut request = OrderRequest::new("ES", OrderSide::Buy, 3.0, OrderType::Limit(99.6));
+        request.take_profit = Some(101.1);
+        request.stop_loss = Some(98.1);
+        request.time_in_force = TimeInForce::GoodTillCancelled;
+        let order = Order::new(
+            OrderId::new("7"),
+            request,
+            crate::model::OrderStatus::Working,
+        );
+        let orders = vec![order.clone()];
+        let quantity_note = "The account does not change the quantity of working orders.";
+        let price_note = "The account does not change the prices of working orders.";
+        let validity_note = "The account does not change the time in force of working orders.";
+        let exits_note = "The account does not change the exits of working orders.";
+        // (capability withdrawn, the user's change, the note shown, the change sent)
+        type Row = (
+            fn(&mut Capabilities),
+            fn(&mut OrderTicket),
+            Option<&'static str>,
+            fn(&mut OrderRequest),
+        );
+        let rows: [Row; 5] = [
+            // Every part changes: the ticket snaps the price and exits to the tick and offers
+            // the symbol's only time in force.
+            (
+                |_| {},
+                |ticket| ticket.quantity = 4.0,
+                None,
+                |r| {
+                    r.quantity = 4.0;
+                    r.order_type = OrderType::Limit(99.5);
+                    r.time_in_force = TimeInForce::Day;
+                    r.take_profit = Some(101.0);
+                    r.stop_loss = Some(98.0);
+                },
+            ),
+            (
+                |c| c.modify_quantity = false,
+                |ticket| ticket.price = 99.75,
+                Some(quantity_note),
+                |r| {
+                    r.order_type = OrderType::Limit(99.75);
+                    r.time_in_force = TimeInForce::Day;
+                    r.take_profit = Some(101.0);
+                    r.stop_loss = Some(98.0);
+                },
+            ),
+            (
+                |c| c.modify_price = false,
+                |ticket| ticket.quantity = 4.0,
+                Some(price_note),
+                |r| {
+                    r.quantity = 4.0;
+                    r.time_in_force = TimeInForce::Day;
+                    r.take_profit = Some(101.0);
+                    r.stop_loss = Some(98.0);
+                },
+            ),
+            (
+                |c| c.modify_validity = false,
+                |ticket| ticket.quantity = 4.0,
+                Some(validity_note),
+                |r| {
+                    r.quantity = 4.0;
+                    r.order_type = OrderType::Limit(99.5);
+                    r.take_profit = Some(101.0);
+                    r.stop_loss = Some(98.0);
+                },
+            ),
+            (
+                |c| c.modify_brackets = false,
+                |ticket| ticket.quantity = 4.0,
+                Some(exits_note),
+                |r| {
+                    r.quantity = 4.0;
+                    r.order_type = OrderType::Limit(99.5);
+                    r.time_in_force = TimeInForce::Day;
+                },
+            ),
+        ];
+        for (withdraw, change, note, expected) in rows {
+            let mut ticket = OrderTicket::default();
+            ticket.edit(&order);
+            ticket.exits_open = true;
+            change(&mut ticket);
+            let mut harness = egui_kittest::Harness::builder()
+                .with_context_setup(egui_extras::install_image_loaders)
+                .with_size(vec2(340.0, 1400.0))
+                .with_accessibility_check(false)
+                .build_ui_state(
+                    |ui, (ticket, action): &mut (OrderTicket, Option<Action>)| {
+                        let mut market = super::super::tests::market(&rules);
+                        market.capabilities.modify = true;
+                        withdraw(&mut market.capabilities);
+                        market.orders = &orders;
+                        if let Some(sent) = ticket.show(
+                            ui,
+                            &market,
+                            &mut BTreeMap::new(),
+                            &mut false,
+                            &mut false,
+                            &mut false,
+                        ) {
+                            *action = Some(sent);
+                        }
+                    },
+                    (ticket, None),
+                );
+            harness.run();
+            for text in [quantity_note, price_note, validity_note, exits_note] {
+                assert_eq!(
+                    harness.query_by_label(text).is_some(),
+                    note == Some(text),
+                    "{note:?}: {text}"
+                );
+            }
+            let disabled = |name: &str| {
+                harness
+                    .get_by_role_and_label(Role::TextInput, name)
+                    .accesskit_node()
+                    .is_disabled()
+            };
+            assert_eq!(disabled("Units"), note == Some(quantity_note), "{note:?}");
+            assert_eq!(disabled("Price"), note == Some(price_note), "{note:?}");
+            let exits: Vec<_> = harness
+                .query_all_by_role(Role::TextInput)
+                .filter(|node| {
+                    let label = node.accesskit_node().label().unwrap_or_default();
+                    label.starts_with("Take profit") || label.starts_with("Stop loss")
+                })
+                .map(|node| node.accesskit_node().is_disabled())
+                .collect();
+            assert!(!exits.is_empty(), "{note:?}");
+            assert!(
+                exits.iter().all(|&off| off == (note == Some(exits_note))),
+                "{note:?}: {exits:?}"
+            );
+            assert_eq!(
+                harness
+                    .get_by_role_and_label(Role::ComboBox, "Time in force")
+                    .accesskit_node()
+                    .is_disabled(),
+                note == Some(validity_note),
+                "{note:?}"
+            );
+            harness
+                .query_all_by_role(Role::Button)
+                .find(|node| {
+                    (node.accesskit_node().label())
+                        .is_some_and(|label| label.starts_with("Modify order"))
+                })
+                .expect("Modify order button")
+                .click();
+            harness.run();
+            let mut changed = order.request.clone();
+            expected(&mut changed);
+            assert_eq!(
+                harness.state().1,
+                Some(Action::Confirm(Box::new(
+                    crate::chart::TradingLineAction::Modify(order.clone(), changed)
+                ))),
+                "{note:?}"
+            );
+        }
     }
 }

@@ -710,15 +710,18 @@ impl JournalEntry {
     }
 }
 
-/// The order types the account accepts. The terminal hides the controls for the others. By
-/// default the account accepts market, limit and stop orders and nothing else; set the other
-/// fields it accepts, or start from [`none`](Self::none) and turn each on:
+/// The order types and changes the account accepts. The terminal hides the controls for the
+/// others. By default the account accepts market, limit and stop orders and nothing else; set the
+/// other fields it accepts, or start from [`none`](Self::none) and turn each on:
 ///
 /// ```
 /// use egui_charts::model::{Capabilities, OrderType};
 ///
 /// let mut capabilities = Capabilities::default();
 /// capabilities.stop_limit = true;
+/// capabilities.modify = true;
+/// // Working orders keep their quantity.
+/// capabilities.modify_quantity = false;
 ///
 /// let mut limits_only = Capabilities::none();
 /// limits_only.limit = true;
@@ -775,12 +778,30 @@ pub struct Capabilities {
     pub preview: bool,
     /// Changes working orders through [`Broker::modify`](crate::services::Broker::modify), so
     /// their lines on the chart can be dragged, and with [`brackets`](Self::brackets) exits
-    /// added to them.
+    /// added to them. Each kind of change also needs its own flag:
+    /// [`modify_quantity`](Self::modify_quantity), [`modify_price`](Self::modify_price),
+    /// [`modify_brackets`](Self::modify_brackets) and [`modify_validity`](Self::modify_validity),
+    /// all on by default.
     pub modify: bool,
+    /// With [`modify`](Self::modify), changes the quantity of a working order. On by default.
+    pub modify_quantity: bool,
+    /// With [`modify`](Self::modify), changes the prices of a working order: its limit or stop
+    /// price, both prices of a stop-limit order, and a trailing stop's distance and activation.
+    /// On by default.
+    pub modify_price: bool,
+    /// With [`modify`](Self::modify), adds, moves and removes the take profits and stop losses
+    /// of a working order; adding them also needs [`brackets`](Self::brackets). On by default.
+    /// Without it the entry of an order with exits cannot be dragged on the chart or the depth
+    /// ladder, since its exits keep their distance.
+    pub modify_brackets: bool,
+    /// With [`modify`](Self::modify), changes the time in force and expiry of a working order.
+    /// On by default.
+    pub modify_validity: bool,
 }
 
 impl Default for Capabilities {
-    /// Accepts market, limit and stop orders.
+    /// Accepts market, limit and stop orders, and every kind of change once
+    /// [`modify`](Self::modify) is on.
     fn default() -> Self {
         Self {
             market: true,
@@ -793,7 +814,8 @@ impl Default for Capabilities {
 
 impl Capabilities {
     /// Accepts no order type and permits no operation: the capabilities of a controller with no
-    /// account.
+    /// account. The kinds of change stay on, so [`modify`](Self::modify) alone permits every
+    /// change to a working order.
     pub fn none() -> Self {
         Self {
             read_only: false,
@@ -812,7 +834,21 @@ impl Capabilities {
             position_exits: false,
             preview: false,
             modify: false,
+            modify_quantity: true,
+            modify_price: true,
+            modify_brackets: true,
+            modify_validity: true,
         }
+    }
+
+    /// Whether the entry of the working order `request` may be dragged: the drag changes its
+    /// price and, keeping their distance, the prices of its exits. Callers check
+    /// [`modify`](Self::modify) and [`read_only`](Self::read_only) themselves.
+    pub(crate) fn moves_entry(&self, request: &OrderRequest) -> bool {
+        let exits = request.take_profit.is_some()
+            || !request.take_profit_levels.is_empty()
+            || request.stop_loss.is_some();
+        self.modify_price && (self.modify_brackets || !exits)
     }
 
     /// Whether the account accepts orders of this type.

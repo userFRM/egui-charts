@@ -1127,6 +1127,7 @@ impl State {
                 position_exits: true,
                 preview: false,
                 modify: true,
+                ..Capabilities::default()
             },
         );
         let (equity, margin) = self.equity_and_margin();
