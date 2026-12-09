@@ -41,12 +41,20 @@
 //! the longest impulse that satisfies the rules up to the wave reached, else for a correction. From
 //! wave 3 on an impulse is developing; it is invalidated when the close breaks the end of wave 1
 //! (`P1`), where wave 4 would overlap wave 1, or when a later pivot breaks a rule. An impulse that
-//! reaches `P5` is confirmed on the bar that confirms `P5`, and a correction, which never
-//! develops, on the bar that confirms `Q3`. Either consumes its pivots, except the last, so the
-//! next construction needs new pivots. Confirmed constructions never change. Only constructions
-//! whose start lies within the latest 600 bars are found, listed and drawn; older ones age out,
-//! while the values they left on their bars remain. A study saved before this limit keeps
-//! constructions of any age.
+//! reaches `P5` is confirmed on the bar that confirms `P5`, and a correction on the bar that
+//! confirms `Q3`. Either consumes its pivots, except the last, so the next construction needs new
+//! pivots. Confirmed constructions never change. Only constructions whose start lies within the
+//! latest 600 bars are found, listed and drawn; older ones age out, while the values they left on
+//! their bars remain. A study saved before this limit keeps constructions of any age.
+//!
+//! With Show developing wave on, the developing construction shown ends at the current extreme:
+//! the bars after the newest pivot are read as one more swing, a price beyond that pivot on its own
+//! side moving it there and the most extreme price on the other side after it ending the next
+//! wave, and the pivots are checked as above. The construction found, an impulse at wave 3 to 5 or
+//! a correction at wave c, follows new highs and lows; when the extreme breaks a rule it is
+//! withdrawn and the construction developing on the confirmed pivots, if any, is shown. The
+//! outputs and alerts follow the confirmed pivots only. A study saved before keeps ending the
+//! developing wave at its last confirmed pivot until Show developing wave is turned off.
 //!
 //! The outputs are the price of the latest developing anchor, the price of the last anchor of a
 //! confirmed bullish and of a confirmed bearish construction, and the signed wave number, positive
@@ -63,11 +71,12 @@
 //! drawings each is drawn as an Elliott impulse wave drawing of Minor degree instead, its waves
 //! labelled 1 to 5, or an Elliott correction wave drawing, its waves labelled A to C.
 //! Hiding the developing wave removes the developing construction, its value and its table row.
-//! Projections extend the developing construction by its next wave, dashed: wave 4 retraces 38.2%
-//! of wave 3 but stops at the end of wave 1, and wave 5 is as long as the shorter of waves 1 and 3.
-//! It ends as many bars after the latest anchor as wave 2, or wave 1, took. The legs and drawings
-//! need the `drawings` feature. Without it, Place as drawings also hides the anchor labels;
-//! projection numbers remain available.
+//! Projections extend the developing construction, dashed: an impulse at wave 3 or 4 by its next
+//! wave from its latest anchor, wave 4 retracing 38.2% of wave 3 but stopping at the end of wave 1
+//! and wave 5 as long as the shorter of waves 1 and 3, and a correction by wave c from the end of
+//! wave b, as long as wave a. The projected leg ends as many bars after its start as wave 2, wave 1
+//! or wave a took. The legs and drawings need the `drawings` feature. Without it, Place as drawings
+//! also hides the anchor labels; projection numbers remain available.
 //!
 //! # Main waves
 //!
@@ -86,10 +95,11 @@
 //! # Alerts
 //!
 //! The alert conditions hold on the bar of their event alone, at either wave level. New pattern:
-//! a construction is shown that was not shown before, on its first developing bar, or on its
-//! confirming bar when it never developed or the developing wave is hidden. Potential wave: the
-//! developing construction gains or moves its latest anchor, the bar of its Developing Anchor
-//! value; never while the developing wave is hidden. Formed wave: a construction is confirmed.
+//! a construction is found on confirmed pivots that was not before, on its first developing bar,
+//! or on its confirming bar when it never developed or the developing wave is hidden. Potential
+//! wave: the construction developing on confirmed pivots gains or moves its latest anchor, the bar
+//! of its Developing Anchor value; never while the developing wave is hidden. Formed wave: a
+//! construction is confirmed.
 
 use super::swings::{Swing, Swings};
 use crate::model::Bar;
@@ -138,6 +148,9 @@ pub struct ElliottWave {
     /// With swings sized by percent, compare wave lengths in price, as studies saved before
     /// percentage wave lengths did.
     price_lengths: bool,
+    /// End the developing wave at its last confirmed pivot, as studies saved before it followed
+    /// the current extreme did.
+    confirmed_ends: bool,
     swing_mode: SwingMode,
     left: usize,
     right: usize,
@@ -148,6 +161,9 @@ pub struct ElliottWave {
     as_drawings: bool,
     /// Also search main waves, on swings `MAIN_SCALE` times as large.
     main_waves: bool,
+    /// Per level, the developing construction shown: ending at the current extreme, else at its
+    /// last confirmed pivot.
+    shown: [Option<Construction>; 2],
     values: IndicatorValues,
     /// Per bar, whether a new pattern, a potential wave and a formed wave appeared on it, in the
     /// order of `alert_conditions`.
@@ -221,6 +237,16 @@ struct Level {
 }
 
 impl Level {
+    /// The earliest time-axis index a construction may start at: constructions starting before
+    /// the latest `MAX_AGE` bars age out unless `keep_aged`.
+    fn oldest(&self, keep_aged: bool) -> usize {
+        if keep_aged {
+            0
+        } else {
+            (self.swings.position + self.swings.skipped).saturating_sub(MAX_AGE)
+        }
+    }
+
     /// Find, confirm or invalidate this level's constructions on `bar`, after its swings
     /// `changed` or not, keeping the last `history` confirmed ones and ageing out old ones, and
     /// raise the `events` of `alert_conditions` that happen. Returns the row of values.
@@ -231,13 +257,8 @@ impl Level {
         search: Search,
         events: &mut [bool; 3],
     ) -> [f64; 4] {
-        // Constructions starting before the latest MAX_AGE bars age out; confirmed ones start in
-        // order, the oldest at the back.
-        let oldest = if search.keep_aged {
-            0
-        } else {
-            (self.swings.position + self.swings.skipped).saturating_sub(MAX_AGE)
-        };
+        // Confirmed constructions start in order, the oldest at the back.
+        let oldest = self.oldest(search.keep_aged);
         while self
             .confirmed
             .back()
@@ -374,27 +395,93 @@ fn construct(
     })
 }
 
-/// The next anchor of a developing construction, in its own direction: wave 4 retraces 38.2% of
-/// wave 3 but stops at the end of wave 1, and wave 5 is as long as the shorter of waves 1 and 3.
-/// It lies as many bars after the latest anchor as wave 2, or wave 1, took. `None` when the price
-/// is not finite.
-fn projection(construction: &Construction) -> Option<(usize, f64)> {
+/// Whether a bar takes part: bars with a non-finite high, low or close are skipped.
+fn usable(bar: &Bar) -> bool {
+    [bar.high, bar.low, bar.close].iter().all(|v| v.is_finite())
+}
+
+/// The construction `construct` finds when the bars of `data` after the newest pivot are read as
+/// one more swing: a price beyond that pivot on its own side moves it there, as a more extreme
+/// pivot of one kind replaces the other, and the most extreme price on the other side after it,
+/// the first of equal ones, ends the next wave. `None` without pivots or when no construction
+/// ends there.
+fn provisional(
+    pivots: &VecDeque<Swing>,
+    data: &[Bar],
+    rising: Option<bool>,
+    percent: bool,
+    oldest: usize,
+) -> Option<Construction> {
+    let mut newest = *pivots.back()?;
+    let mut end: Option<Swing> = None;
+    // Whether `price` lies beyond `from` on the side of highs, or of lows.
+    let beyond = |price: f64, from: f64, high: bool| {
+        if high { price > from } else { price < from }
+    };
+    let mut position = newest.position;
+    for (index, bar) in data.iter().enumerate().skip(newest.index + 1) {
+        if !usable(bar) {
+            continue;
+        }
+        position += 1;
+        let (own, other) = if newest.high {
+            (bar.high, bar.low)
+        } else {
+            (bar.low, bar.high)
+        };
+        let swing = |price: f64, high: bool| Swing {
+            position,
+            index,
+            time: bar.time,
+            price,
+            high,
+        };
+        // A bar that moves the pivot cannot also end the next wave: the order of its high and
+        // low is unknown.
+        if beyond(own, newest.price, newest.high) {
+            newest = swing(own, newest.high);
+            end = None;
+        } else if beyond(
+            other,
+            end.map_or(newest.price, |end| end.price),
+            !newest.high,
+        ) {
+            end = Some(swing(other, !newest.high));
+        }
+    }
+    let mut pivots = pivots.clone();
+    *pivots.back_mut()? = newest;
+    pivots.extend(end);
+    construct(&pivots, rising, percent, oldest)
+}
+
+/// The projected leg of a developing construction, as the anchor it starts from, its bar and its
+/// price, in the construction's own direction. An impulse at wave 3 or 4 projects its next wave
+/// from its latest anchor: wave 4 retraces 38.2% of wave 3 but stops at the end of wave 1, and
+/// wave 5 is as long as the shorter of waves 1 and 3. A correction projects wave c from the end of
+/// wave b, as long as wave a. The leg ends as many bars after its start as wave 2, wave 1 or wave
+/// a took. `None` for an impulse at wave 5 or when the price is not finite.
+fn projection(construction: &Construction) -> Option<(usize, usize, f64)> {
     let anchors = &construction.anchors;
     let sign = if construction.bullish() { 1.0 } else { -1.0 };
     let p = |n: usize| sign * anchors[n].price;
     let i = |n: usize| anchors[n].index;
-    let (target, bar) = if construction.wave() == 3 {
-        let target = p(3) - 0.382 * (p(3) - p(2));
-        // Checked first, as `max` would turn a NaN into the end of wave 1.
-        (
-            target.is_finite().then(|| target.max(p(1)))?,
-            i(3) + (i(2) - i(1)),
-        )
-    } else {
-        let target = p(4) + (p(1) - p(0)).min(p(3) - p(2));
-        (target.is_finite().then_some(target)?, i(4) + (i(1) - i(0)))
+    let (from, target, bar) = match (construction.correction, construction.wave()) {
+        (true, _) => (2, p(2) + (p(1) - p(0)), i(2) + (i(1) - i(0))),
+        (false, 3) => {
+            let target = p(3) - 0.382 * (p(3) - p(2));
+            // Checked first, as `max` would turn a NaN into the end of wave 1.
+            let target = target.is_finite().then(|| target.max(p(1)))?;
+            (3, target, i(3) + (i(2) - i(1)))
+        }
+        (false, 4) => (
+            4,
+            p(4) + (p(1) - p(0)).min(p(3) - p(2)),
+            i(4) + (i(1) - i(0)),
+        ),
+        _ => return None,
     };
-    Some((bar, sign * target))
+    target.is_finite().then_some((from, bar, sign * target))
 }
 
 /// The label of wave `k` of a construction: (1) to (5) and (a) to (c) for main waves, 1 to 5 and
@@ -419,6 +506,7 @@ impl ElliottWave {
             legacy_impulses: false,
             keep_aged: false,
             price_lengths: false,
+            confirmed_ends: false,
             swing_mode: SwingMode::Bars,
             left: left.max(1),
             right: right.max(1),
@@ -428,6 +516,7 @@ impl ElliottWave {
             projections: false,
             as_drawings: false,
             main_waves: true,
+            shown: [None, None],
             values: IndicatorValues::new(),
             events: Vec::new(),
             usable_indices: Vec::new(),
@@ -508,7 +597,7 @@ impl ElliottWave {
             } else {
                 crate::drawings::ElliottDegree::Minor
             };
-            let developing = level.developing.as_ref().filter(|_| self.show_developing);
+            let developing = self.shown[n].as_ref();
             let shown = level
                 .confirmed
                 .iter()
@@ -553,15 +642,15 @@ impl ElliottWave {
             }
             if self.projections
                 && let Some(construction) = developing
-                && let Some((bar, price)) = projection(construction)
+                && let Some((from, bar, price)) = projection(construction)
             {
-                let last = construction.anchors[construction.wave()];
-                let next = wave_label(main, construction.correction, construction.wave() + 1);
-                labels.push(label(bar, price, next, !last.high, 0));
+                let start = construction.anchors[from];
+                let next = wave_label(main, construction.correction, from + 1);
+                labels.push(label(bar, price, next, !start.high, 0));
                 #[cfg(feature = "drawings")]
                 drawing(
                     crate::drawings::DrawingToolType::TrendLine,
-                    &[(last.index, last.price), (bar, price)],
+                    &[(start.index, start.price), (bar, price)],
                     0,
                     degree,
                 );
@@ -606,6 +695,7 @@ impl Indicator for ElliottWave {
         legacy_impulses: toggle("Impulses in both directions") if swing_mode in Vec::new(),
         keep_aged: toggle("Keep constructions of any age") if swing_mode in Vec::new(),
         price_lengths: toggle("Wave lengths in price") if swing_mode in Vec::new(),
+        confirmed_ends: toggle("Developing wave ends at a pivot") if swing_mode in Vec::new(),
         invert: toggle("Invert pattern"),
         swing_mode: choice("Swing size", [SwingMode::Bars, SwingMode::Price, SwingMode::Percent]),
         left: length("Pivot bars left", 1, usize::MAX) if swing_mode in [0],
@@ -630,6 +720,13 @@ impl Indicator for ElliottWave {
         if changed == "swing_mode" && self.swing_mode != SwingMode::Percent {
             self.price_lengths = false;
         }
+        // Hiding the developing wave lets a study saved before it followed the current extreme
+        // follow it once shown again. The flag is listed before Show developing wave and acts
+        // only while the wave is shown, so Cancel and undo, which restore it before showing the
+        // wave again, keep it.
+        if changed == "show_developing" && !self.show_developing {
+            self.confirmed_ends = false;
+        }
     });
 
     fn name(&self) -> &str {
@@ -645,7 +742,6 @@ impl Indicator for ElliottWave {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
-        let usable = |bar: &Bar| [bar.high, bar.low, bar.close].iter().all(|v| v.is_finite());
         let start = from.min(self.values.len()).min(data.len());
         self.usable_indices
             .truncate(self.usable_indices.partition_point(|&index| index < start));
@@ -712,6 +808,19 @@ impl Indicator for ElliottWave {
         events.truncate(values.len());
         self.events = events;
         let state = stepper.state();
+        // Each level's developing construction ends at the current extreme, unless that breaks
+        // a rule or the study keeps the ends it was saved with.
+        self.shown = std::array::from_fn(|n| {
+            let level = &state.levels[n];
+            if n >= levels || !self.show_developing {
+                return None;
+            }
+            let (pivots, oldest) = (&level.swings.pivots, level.oldest(search.keep_aged));
+            (!self.confirmed_ends)
+                .then(|| provisional(pivots, data, search.rising, search.percent, oldest))
+                .flatten()
+                .or_else(|| level.developing.clone())
+        });
         let time = |time: DateTime<Utc>| time.format("%Y-%m-%d %H:%M").to_string();
         let describe = |main: bool, construction: &Construction| {
             let label = |k: usize| wave_label(main, construction.correction, k);
@@ -749,8 +858,8 @@ impl Indicator for ElliottWave {
             .enumerate()
             .rev()
             .flat_map(|(n, level)| {
-                let developing = level.developing.iter().filter(|_| self.show_developing);
-                developing
+                self.shown[n]
+                    .iter()
                     .chain(&level.confirmed)
                     .map(move |construction| describe(n == 1, construction))
             })
@@ -982,6 +1091,47 @@ mod tests {
         }
     }
 
+    /// Labels as (bar, price, text, above, plot) and table rows as (pattern, confirmed, anchors)
+    /// given for the rising case, as the study shows them on prices times `sign`: a negative sign
+    /// negates the prices and swaps above and below, the confirmed plots, and bullish and bearish.
+    fn expected(
+        sign: f64,
+        labels: &[(usize, f64, &str, bool, usize)],
+        rows: &[(&str, &str, &str)],
+    ) -> (Vec<StudyLabel>, Vec<Vec<StudyCell>>) {
+        let mirrored = sign < 0.0;
+        let labels = labels
+            .iter()
+            .map(|&(bar, price, text, above, plot)| StudyLabel {
+                bar,
+                price: sign * price,
+                text: text.to_owned(),
+                placement: if above != mirrored {
+                    LabelPlacement::Above
+                } else {
+                    LabelPlacement::Below
+                },
+                plot: if mirrored { [0, 2, 1][plot] } else { plot },
+            })
+            .collect();
+        let rows = rows
+            .iter()
+            .map(|&(pattern, confirmed, anchors)| {
+                let (pattern, anchors) = if mirrored {
+                    let swapped = pattern
+                        .replace("Bullish", "Rising")
+                        .replace("Bearish", "Bullish")
+                        .replace("Rising", "Bearish");
+                    (swapped, anchors.replace(':', ":-"))
+                } else {
+                    (pattern.to_owned(), anchors.to_owned())
+                };
+                Vec::from([pattern, confirmed.to_owned(), anchors].map(StudyCell::Text))
+            })
+            .collect();
+        (labels, rows)
+    }
+
     /// Pivots by hand with one bar on each side: low 100 (bar 1), high 110 (3), low 104 (5), high 125
     /// (7), low 115 (9) and high 130 (11), confirmed one bar later. Waves 1, 3 and 5 are 10, 21 and 15
     /// long, wave 2 stays over 100 and wave 4 over 110. Wave 3 is developing on bar 8 and wave 4 on
@@ -1040,10 +1190,174 @@ mod tests {
         }
     }
 
+    /// The developing wave ends at the current extreme, here with projections on. On `IMPULSE`
+    /// up to bar 7, the pivots 100, 110 and 104 and the high at 125 develop wave 3, and wave 4 is
+    /// projected to 125 - 0.382 * 21 = 116.978, two bars (as wave 2 took) after bar 7. Up to bar
+    /// 9, the low at 115 ends wave 4, projected to 115 + min(10, 21) = 125 two bars (as wave 1
+    /// took) later. On bars 10 and 11 the highs at 122 and 130 end wave 5, which projects nothing,
+    /// and on bar 12 the impulse is confirmed and nothing develops. After the high at 125 is
+    /// confirmed on bar 8, a bar 9 high at 127 passes it and ends wave 3 there, projecting wave 4
+    /// to 127 - 0.382 * 23 = 118.214, while a bar 9 low at 108, under the end of wave 1, is no
+    /// wave 4 and leaves wave 3 at its pivot. Negated prices with Invert pattern give the mirrored
+    /// results, and a live feed the same as a calculation on its bars.
+    #[test]
+    fn developing_wave_follows_the_current_extreme() {
+        type Labels = &'static [(usize, f64, &'static str, bool, usize)];
+        type Table = &'static [(&'static str, &'static str, &'static str)];
+        // Bars as (high, low, close), and for the rising case the labels as (bar, price, text,
+        // above, plot) and the table rows as (pattern, confirmed, anchors).
+        type Row = (Vec<(f64, f64, f64)>, Labels, Table);
+        let flat = |end: usize| -> Vec<(f64, f64, f64)> {
+            IMPULSE[..end]
+                .iter()
+                .map(|&close| (close, close, close))
+                .collect()
+        };
+        // `IMPULSE` up to bar 8, then `last`.
+        let after = |last: (f64, f64, f64)| [flat(9), vec![last]].concat();
+        let rows: [Row; 7] = [
+            (
+                flat(8),
+                &[
+                    (3, 110.0, "1", true, 0),
+                    (5, 104.0, "2", false, 0),
+                    (7, 125.0, "3", true, 0),
+                    (9, 116.978, "4", false, 0),
+                ],
+                &[(
+                    "Sub-waves: Bullish, wave 3",
+                    "-",
+                    "Start:100.00 1:110.00 2:104.00 3:125.00",
+                )],
+            ),
+            (
+                flat(10),
+                &[
+                    (3, 110.0, "1", true, 0),
+                    (5, 104.0, "2", false, 0),
+                    (7, 125.0, "3", true, 0),
+                    (9, 115.0, "4", false, 0),
+                    (11, 125.0, "5", true, 0),
+                ],
+                &[(
+                    "Sub-waves: Bullish, wave 4",
+                    "-",
+                    "Start:100.00 1:110.00 2:104.00 3:125.00 4:115.00",
+                )],
+            ),
+            (
+                flat(11),
+                &[
+                    (3, 110.0, "1", true, 0),
+                    (5, 104.0, "2", false, 0),
+                    (7, 125.0, "3", true, 0),
+                    (9, 115.0, "4", false, 0),
+                    (10, 122.0, "5", true, 0),
+                ],
+                &[(
+                    "Sub-waves: Bullish, wave 5",
+                    "-",
+                    "Start:100.00 1:110.00 2:104.00 3:125.00 4:115.00 5:122.00",
+                )],
+            ),
+            (
+                flat(12),
+                &[
+                    (3, 110.0, "1", true, 0),
+                    (5, 104.0, "2", false, 0),
+                    (7, 125.0, "3", true, 0),
+                    (9, 115.0, "4", false, 0),
+                    (11, 130.0, "5", true, 0),
+                ],
+                &[(
+                    "Sub-waves: Bullish, wave 5",
+                    "-",
+                    "Start:100.00 1:110.00 2:104.00 3:125.00 4:115.00 5:130.00",
+                )],
+            ),
+            (
+                flat(13),
+                &[
+                    (3, 110.0, "1", true, 1),
+                    (5, 104.0, "2", false, 1),
+                    (7, 125.0, "3", true, 1),
+                    (9, 115.0, "4", false, 1),
+                    (11, 130.0, "5", true, 1),
+                ],
+                &[(
+                    "Sub-waves: Bullish, wave 5",
+                    "1970-01-13 00:00",
+                    "Start:100.00 1:110.00 2:104.00 3:125.00 4:115.00 5:130.00",
+                )],
+            ),
+            (
+                after((127.0, 119.0, 126.0)),
+                &[
+                    (3, 110.0, "1", true, 0),
+                    (5, 104.0, "2", false, 0),
+                    (9, 127.0, "3", true, 0),
+                    (11, 118.214, "4", false, 0),
+                ],
+                &[(
+                    "Sub-waves: Bullish, wave 3",
+                    "-",
+                    "Start:100.00 1:110.00 2:104.00 3:127.00",
+                )],
+            ),
+            (
+                after((120.0, 108.0, 115.0)),
+                &[
+                    (3, 110.0, "1", true, 0),
+                    (5, 104.0, "2", false, 0),
+                    (7, 125.0, "3", true, 0),
+                    (9, 116.978, "4", false, 0),
+                ],
+                &[(
+                    "Sub-waves: Bullish, wave 3",
+                    "-",
+                    "Start:100.00 1:110.00 2:104.00 3:125.00",
+                )],
+            ),
+        ];
+        for (row, (hlc, labels, table)) in rows.iter().enumerate() {
+            for sign in [1.0, -1.0] {
+                let case = format!("row {row} sign {sign}");
+                let signed: Vec<_> = hlc
+                    .iter()
+                    .map(|&(high, low, close)| {
+                        if sign > 0.0 {
+                            (high, low, close)
+                        } else {
+                            (-low, -high, -close)
+                        }
+                    })
+                    .collect();
+                let bars = super::super::hlc_bars(&signed);
+                let mut study = ElliottWave::new(1, 1, 5);
+                for (id, on) in [("invert", sign < 0.0), ("projections", true)] {
+                    study.set_input(id, InputValue::Toggle(on)).unwrap();
+                }
+                study.calculate(&bars);
+                super::super::assert_replay_matches_batch(&study, &bars);
+                let (labels, table) = expected(sign, labels, table);
+                assert_eq!(study.labels(), labels, "{case}");
+                assert_eq!(study.table().unwrap().rows, table, "{case}");
+                let mut streamed = study.clone();
+                stream(&mut streamed, &bars, |streamed, end| {
+                    let mut fresh = study.clone();
+                    fresh.calculate(&bars[..end]);
+                    assert_eq!(streamed.labels(), fresh.labels(), "{case} streamed {end}");
+                    assert_eq!(streamed.table(), fresh.table(), "{case} streamed {end}");
+                });
+            }
+        }
+    }
+
     /// Pivots by hand with one bar on each side. After the high at 150 (bar 1), the low at 135,
     /// the high at 145 and the low at 125 (bars 2 to 4) are a falling zigzag: wave b, 10 long, is
     /// shorter than wave a, 15 long, and wave c ends under 135, so it is confirmed on bar 5. With
-    /// Invert pattern the same pivots are a falling impulse developing at wave 3. After `IMPULSE`,
+    /// Invert pattern the same pivots are a falling impulse developing to wave 4 at the last
+    /// close. After `IMPULSE`,
     /// the swings 120, 126 and 110 from its end at 130 are a correction confirmed on bar 18. A
     /// wave b back to 150, or a wave c ending at 135, is none. Negated prices with Invert pattern
     /// the other way give the mirrored results.
@@ -1085,7 +1399,12 @@ mod tests {
                 zigzag,
                 true,
                 &[(0, 5, 125.0), (3, 5, -3.0)],
-                &[(false, "3", "-", "Start:150.00 1:135.00 2:145.00 3:125.00")],
+                &[(
+                    false,
+                    "4",
+                    "-",
+                    "Start:150.00 1:135.00 2:145.00 3:125.00 4:130.00",
+                )],
             ),
             (
                 corrected,
@@ -1235,6 +1554,109 @@ mod tests {
         }
     }
 
+    /// After the impulse of `CORRECTED` ends at 130 on bar 11, the lows at 120 and 110 and the
+    /// high at 126 between them are a falling zigzag. Before the low at 110 is confirmed as a
+    /// pivot, the correction develops at wave c there, and wave c is projected as long as wave a
+    /// from the end of wave b, to 126 - (130 - 120) = 116 two bars (as wave a took) after bar 15.
+    /// Up to bar 16 the low at 120 only reaches the end of wave a, so nothing develops, and on bar
+    /// 18 the confirmed correction takes the place of the developing one. Negated prices with
+    /// Invert pattern give the mirrored results.
+    #[test]
+    fn developing_corrections_end_at_the_current_extreme_with_wave_c_projected() {
+        type Labels = &'static [(usize, f64, &'static str, bool, usize)];
+        type Table = &'static [(&'static str, &'static str, &'static str)];
+        let impulse: Labels = &[
+            (3, 110.0, "1", true, 1),
+            (5, 104.0, "2", false, 1),
+            (7, 125.0, "3", true, 1),
+            (9, 115.0, "4", false, 1),
+            (11, 130.0, "5", true, 1),
+        ];
+        let impulse_row: Table = &[(
+            "Sub-waves: Bullish, wave 5",
+            "1970-01-13 00:00",
+            "Start:100.00 1:110.00 2:104.00 3:125.00 4:115.00 5:130.00",
+        )];
+        // The bars, and for the rising case the labels after the impulse's as (bar, price, text,
+        // above, plot) and the table rows before the impulse's as (pattern, confirmed, anchors).
+        let rows: [(usize, Labels, Table); 3] = [
+            (17, &[], &[]),
+            (
+                18,
+                &[
+                    (13, 120.0, "a", false, 0),
+                    (15, 126.0, "b", true, 0),
+                    (17, 110.0, "c", false, 0),
+                    (17, 116.0, "c", false, 0),
+                ],
+                &[(
+                    "Sub-waves: Bearish, wave c",
+                    "-",
+                    "Start:130.00 a:120.00 b:126.00 c:110.00",
+                )],
+            ),
+            (
+                19,
+                &[
+                    (13, 120.0, "a", false, 2),
+                    (15, 126.0, "b", true, 2),
+                    (17, 110.0, "c", false, 2),
+                ],
+                &[(
+                    "Sub-waves: Bearish, wave c",
+                    "1970-01-19 00:00",
+                    "Start:130.00 a:120.00 b:126.00 c:110.00",
+                )],
+            ),
+        ];
+        for (end, labels, table) in rows {
+            for sign in [1.0, -1.0] {
+                let case = format!("end {end} sign {sign}");
+                let signed: Vec<_> = CORRECTED[..end].iter().map(|c| sign * c).collect();
+                let (bars, mut study) = run_with(&signed, sign < 0.0);
+                study
+                    .set_input("projections", InputValue::Toggle(true))
+                    .unwrap();
+                study.calculate(&bars);
+                let (labels, table) = expected(
+                    sign,
+                    &[impulse, labels].concat(),
+                    &[table, impulse_row].concat(),
+                );
+                assert_eq!(study.labels(), labels, "{case}");
+                assert_eq!(study.table().unwrap().rows, table, "{case}");
+                // The legs in the Developing Anchor style, the projected one last.
+                #[cfg(feature = "drawings")]
+                {
+                    let legs: &[[(f32, f64); 2]] = match end {
+                        18 => &[
+                            [(11.0, 130.0), (13.0, 120.0)],
+                            [(13.0, 120.0), (15.0, 126.0)],
+                            [(15.0, 126.0), (17.0, 110.0)],
+                            [(15.0, 126.0), (17.0, 116.0)],
+                        ],
+                        _ => &[],
+                    };
+                    let legs: Vec<_> = legs
+                        .iter()
+                        .map(|leg| leg.map(|(bar, price)| (bar, sign * price)).to_vec())
+                        .collect();
+                    let drawn: Vec<Vec<_>> = study
+                        .drawings()
+                        .iter()
+                        .enumerate()
+                        .filter(|&(index, _)| study.drawing_plot(index) == Some(0))
+                        .map(|(_, drawing)| {
+                            let points = drawing.chart_points.iter();
+                            points.map(|point| (point.bar_idx, point.price)).collect()
+                        })
+                        .collect();
+                    assert_eq!(drawn, legs, "{case} legs");
+                }
+            }
+        }
+    }
+
     /// A study saved before Invert pattern, here as the release before it saved one with one bar
     /// on each side of a pivot, restores its search: after the top at 150 it finds a falling
     /// impulse at wave 3 rather than a correction, under the heading and names it had, and saved
@@ -1294,6 +1716,55 @@ mod tests {
             ("Pattern".to_owned(), None, Some(125.0)),
             "inverted, then not"
         );
+    }
+
+    /// A study saved before the developing wave followed the current extreme, here as the release
+    /// before it saved one with one bar on each side of a pivot, keeps ending it at its last
+    /// confirmed pivot: on `IMPULSE` up to bar 11 it ends wave 4 at 115 on bar 9, where a new
+    /// study ends wave 5 at 130 on bar 11. Settings applied with the wave hidden and the hidden
+    /// flag as it stood, then cancelled, keep that; hiding the wave and showing it again in a later
+    /// edit follows the current extreme.
+    #[test]
+    fn saves_before_the_current_extreme_end_the_developing_wave_at_a_pivot() {
+        use crate::studies::StudyTemplate;
+        // Saved on origin/main at 2da2b960a.
+        let saved: StudyTemplate = serde_json::from_str(r#"{"name":"Elliott Wave","inputs":[["legacy_impulses",{"Toggle":false}],["keep_aged",{"Toggle":false}],["price_lengths",{"Toggle":false}],["invert",{"Toggle":false}],["swing_mode",{"Choice":0}],["left",{"Length":1}],["right",{"Length":1}],["swing_move",{"Number":5.0}],["history",{"Length":5}],["show_developing",{"Toggle":true}],["projections",{"Toggle":false}],["as_drawings",{"Toggle":false}],["main_waves",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ElliottWave.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Dashed","plot_type":"Circles","visible":true},{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleUp","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"TriangleDown","visible":false}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let (bars, new) = run(&IMPULSE[..12]);
+        // The last label and the developing row's pattern.
+        fn end(study: &dyn Indicator) -> (usize, f64, String, StudyCell) {
+            let label = study.labels().last().unwrap();
+            let pattern = study.table().unwrap().rows[0][0].clone();
+            (label.bar, label.price, label.text.clone(), pattern)
+        }
+        let wave = |wave: &str| StudyCell::Text(format!("Sub-waves: Bullish, wave {wave}"));
+        let followed = (11, 130.0, "5".to_owned(), wave("5"));
+        let pinned = (9, 115.0, "4".to_owned(), wave("4"));
+        assert_eq!(end(&new), followed);
+        let mut study = saved.create().unwrap();
+        study.calculate(&bars);
+        assert_eq!(end(study.as_ref()), pinned, "restored");
+        // Settings apply every input, the hidden flag as it stood first.
+        let shown = |study: &dyn Indicator, on: bool| -> Vec<(String, InputValue)> {
+            let inputs = study.inputs().into_iter();
+            inputs
+                .map(|input| match input.id.as_str() {
+                    "show_developing" => (input.id, InputValue::Toggle(on)),
+                    _ => (input.id, input.value),
+                })
+                .collect()
+        };
+        let before = study.snapshot_settings();
+        let settings = study.settings();
+        let hidden = shown(study.as_ref(), false);
+        study.apply_settings(&hidden, settings.clone()).unwrap();
+        study.restore_settings(&before).unwrap();
+        study.calculate(&bars);
+        assert_eq!(end(study.as_ref()), pinned, "cancelled");
+        study.apply_settings(&hidden, settings.clone()).unwrap();
+        let again = shown(study.as_ref(), true);
+        study.apply_settings(&again, settings).unwrap();
+        study.calculate(&bars);
+        assert_eq!(end(study.as_ref()), followed, "hidden, then shown");
     }
 
     /// Wave 3 shorter than waves 1 and 5 breaks the rule: with P3 = 112, P4 = 111 and P5 = 130
@@ -1636,24 +2107,35 @@ mod tests {
                     assert!(fresh.drawings().is_empty());
                 }
                 _ => {
-                    assert_eq!(patterns(&fresh), ["Sub-waves: Bullish, wave 3"], "{end}");
+                    assert_eq!(patterns(&fresh), ["Sub-waves: Bullish, wave 4"], "{end}");
                     assert_eq!(
                         shown_labels(&fresh),
-                        [(7, 175.0, "1", 0), (8, 150.0, "2", 0), (9, 190.0, "3", 0)],
+                        [
+                            (7, 175.0, "1", 0),
+                            (8, 150.0, "2", 0),
+                            (9, 190.0, "3", 0),
+                            (10, 180.0, "4", 0)
+                        ],
                         "{end}"
                     );
                     #[cfg(feature = "drawings")]
-                    assert_eq!(fresh.drawings().len(), 3, "{end}");
+                    assert_eq!(fresh.drawings().len(), 4, "{end}");
                 }
             }
             assert_eq!(fresh.values().value(1, 6), Some(130.0));
             assert_eq!(fresh.values().value(0, 10), Some(190.0));
         });
+        // Saved before the limit, it also ends the developing wave at its last confirmed pivot.
         let saved: StudyTemplate = serde_json::from_str(SAVED_PERCENT).unwrap();
         let mut restored = saved.create().unwrap();
         restored.calculate(&bars);
-        assert_eq!(restored.table(), first.table(), "saved before the limit");
-        assert_eq!(restored.labels(), first.labels(), "saved before the limit");
+        let mut pinned = study.clone();
+        pinned
+            .set_input("confirmed_ends", InputValue::Toggle(true))
+            .unwrap();
+        pinned.calculate(&bars[..11]);
+        assert_eq!(restored.table(), pinned.table(), "saved before the limit");
+        assert_eq!(restored.labels(), pinned.labels(), "saved before the limit");
         // Pivots staying unconsumed past 600 bars must not construct a pattern when a new pivot
         // arrives: L100 (bar 0), H110 (1), L106 (2) and H122 (603), confirmed on bar 604 (oldest
         // 5). Invert pattern turns the same pivots from a developing impulse into a correction.
@@ -1664,14 +2146,19 @@ mod tests {
             (
                 false,
                 0,
-                "Sub-waves: Bullish, wave 3",
-                [(1, 110.0, "1", 0), (2, 106.0, "2", 0), (603, 122.0, "3", 0)],
+                "Sub-waves: Bullish, wave 4",
+                &[
+                    (1, 110.0, "1", 0),
+                    (2, 106.0, "2", 0),
+                    (603, 122.0, "3", 0),
+                    (604, 118.0, "4", 0),
+                ][..],
             ),
             (
                 true,
                 1,
                 "Sub-waves: Bullish, wave c",
-                [(1, 110.0, "a", 1), (2, 106.0, "b", 1), (603, 122.0, "c", 1)],
+                &[(1, 110.0, "a", 1), (2, 106.0, "b", 1), (603, 122.0, "c", 1)],
             ),
         ] {
             let (bars, mut study) = run_with(&late, invert);
@@ -1720,12 +2207,13 @@ mod tests {
         }
     }
 
-    /// Events by hand. `IMPULSE`: wave 3 develops on bar 8 and wave 4 on bar 10, and the impulse
-    /// is confirmed on bar 12; with the developing wave hidden it is first shown when confirmed.
-    /// `CORRECTED` adds a correction, which never develops, confirmed on bar 18. `IMPULSES` sized
-    /// by a price move of 2: sub-waves develop on bars 4 and 5, are confirmed on bar 6 and develop
-    /// again from bar 10; main waves, by a move of 6, develop on bars 8 and 9 and are confirmed on
-    /// bar 10. Negated prices with Invert pattern raise the same events, and so does a live feed.
+    /// Events by hand, on confirmed pivots. `IMPULSE`: wave 3 develops on bar 8 and wave 4 on bar
+    /// 10, and the impulse is confirmed on bar 12; with the developing wave hidden it is first
+    /// shown when confirmed. `CORRECTED` adds a correction, which never develops on confirmed
+    /// pivots, confirmed on bar 18. `IMPULSES` sized by a price move of 2: sub-waves develop on
+    /// bars 4 and 5, are confirmed on bar 6 and develop again from bar 10; main waves, by a move of
+    /// 6, develop on bars 8 and 9 and are confirmed on bar 10. Negated prices with Invert pattern
+    /// raise the same events, and so does a live feed.
     #[test]
     fn alert_conditions_mark_new_potential_and_formed_waves() {
         use InputValue::{Choice, Number, Toggle};
@@ -1803,11 +2291,11 @@ mod tests {
     }
 
     /// Hand geometry with one bar on each side. The confirmed impulse is numbered 1 to 5 at its
-    /// pivots, its start unlabelled; up to bar 10 the same anchors to wave 4 are developing.
-    /// Projected wave 5 is 115 + min(10, 21) = 125, two bars (as wave 1 took) after bar 9. Up to
-    /// bar 8, wave 4 is 125 - 0.382 * 21 = 116.978, two bars (as wave 2 took) after bar 7. In the
-    /// last row the 38.2% retracement of the 100 to 112 wave would pass the end of wave 1, so it
-    /// stops at 110.
+    /// pivots, its start unlabelled; up to bar 9 the same anchors to wave 4 are developing, the
+    /// last at the current low. Projected wave 5 is 115 + min(10, 21) = 125, two bars (as wave 1
+    /// took) after bar 9. Up to bar 7, wave 4 is 125 - 0.382 * 21 = 116.978, two bars (as wave 2
+    /// took) after the current high on bar 7. In the last row the 38.2% retracement of the 100 to
+    /// 112 wave would pass the end of wave 1, so it stops at 110.
     /// The correction from the impulse's end is named a to c on the Confirmed Bearish Correction
     /// plot, or drawn as an Elliott correction wave drawing.
     #[cfg(feature = "drawings")]
@@ -1903,20 +2391,20 @@ mod tests {
             (&IMPULSE, [true, false, false], numbered(6, 1), legs(6, 1)),
             (&IMPULSE, [false, false, false], numbered(6, 1), legs(6, 1)),
             (
-                &IMPULSE[..11],
+                &IMPULSE[..10],
                 [true, false, false],
                 numbered(5, 0),
                 legs(5, 0),
             ),
             (&IMPULSE[..11], [false, true, true], vec![], vec![]),
             (
-                &IMPULSE[..11],
+                &IMPULSE[..10],
                 [true, true, false],
                 with_label(numbered(5, 0), (11, 125.0, "5", 0)),
                 with(legs(5, 0), vec![leg((9.0, 115.0), (11.0, 125.0))]),
             ),
             (
-                &IMPULSE[..11],
+                &IMPULSE[..10],
                 [true, true, true],
                 vec![(11, 125.0, "5", 0)],
                 vec![
@@ -1925,13 +2413,13 @@ mod tests {
                 ],
             ),
             (
-                &IMPULSE[..9],
+                &IMPULSE[..8],
                 [true, true, false],
                 with_label(numbered(4, 0), (9, 116.978, "4", 0)),
                 with(legs(4, 0), vec![leg((7.0, 125.0), (9.0, 116.978))]),
             ),
             (
-                &[105.0, 95.0, 105.0, 110.0, 105.0, 100.0, 106.0, 112.0, 111.0],
+                &[105.0, 95.0, 105.0, 110.0, 105.0, 100.0, 106.0, 112.0],
                 [true, true, false],
                 vec![
                     (3, 110.0, "1", 0),
@@ -2126,11 +2614,12 @@ mod tests {
 
     /// Pivots by hand, sized by a price move of 2 for sub-waves and 6 for main waves, or by 1.5%
     /// and 4.5%, which find the same pivots here. Sub-waves: the impulse 100, 110, 106, 122, 118,
-    /// 130 is confirmed on bar 6, then 115, 175, 150, 190 develops wave 3. Main waves: the
-    /// pullbacks of 4 are too short, so 100, 130, 115, 175, 150, 190 is an impulse confirmed on
-    /// bar 10. A pivot ending waves of both levels shows one label, the main wave's outside. After
-    /// the top at 150, the swings 135, 145 and 125 are a correction on both levels. Negated prices
-    /// with Invert pattern give the mirrored results; a swing move of 0 searches sub-waves alone.
+    /// 130 is confirmed on bar 6, then 115, 175, 150, 190 and the current low at 180 develop wave
+    /// 4. Main waves: the pullbacks of 4 are too short, so 100, 130, 115, 175, 150, 190 is an
+    /// impulse confirmed on bar 10. A pivot ending waves of both levels shows one label, the main
+    /// wave's outside. After the top at 150, the swings 135, 145 and 125 are a correction on both
+    /// levels. Negated prices with Invert pattern give the mirrored results; a swing move of 0
+    /// searches sub-waves alone.
     #[test]
     fn main_waves_label_in_parentheses_over_sub_waves() {
         use crate::studies::StudyTemplate;
@@ -2155,6 +2644,7 @@ mod tests {
                     (7, 175.0, "(3)\n1", true, 1),
                     (8, 150.0, "2\n(4)", false, 1),
                     (9, 190.0, "(5)\n3", true, 1),
+                    (10, 180.0, "4", false, 0),
                 ],
                 &[
                     (
@@ -2163,9 +2653,9 @@ mod tests {
                         "Start:100.00 (1):130.00 (2):115.00 (3):175.00 (4):150.00 (5):190.00",
                     ),
                     (
-                        "Sub-waves: Bullish, wave 3",
+                        "Sub-waves: Bullish, wave 4",
                         "-",
-                        "Start:115.00 1:175.00 2:150.00 3:190.00",
+                        "Start:115.00 1:175.00 2:150.00 3:190.00 4:180.00",
                     ),
                     (
                         "Sub-waves: Bullish, wave 5",
@@ -2208,12 +2698,13 @@ mod tests {
                     (7, 175.0, "1", true, 0),
                     (8, 150.0, "2", false, 0),
                     (9, 190.0, "3", true, 0),
+                    (10, 180.0, "4", false, 0),
                 ],
                 &[
                     (
-                        "Bullish, wave 3",
+                        "Bullish, wave 4",
                         "-",
-                        "Start:115.00 1:175.00 2:150.00 3:190.00",
+                        "Start:115.00 1:175.00 2:150.00 3:190.00 4:180.00",
                     ),
                     (
                         "Bullish, wave 5",
@@ -2341,8 +2832,11 @@ mod tests {
                         } else {
                             Vec::new()
                         };
-                        let sub =
-                            [legs(&[0, 1, 2, 3, 4, 5], confirmed), legs(&[6, 7, 8, 9], 0)].concat();
+                        let sub = [
+                            legs(&[0, 1, 2, 3, 4, 5], confirmed),
+                            legs(&[6, 7, 8, 9, 10], 0),
+                        ]
+                        .concat();
                         assert_eq!(drawn(&study), [main, sub].concat(), "{case} legs");
                         let mut placed = study.clone();
                         placed
@@ -2356,7 +2850,7 @@ mod tests {
                             .map(|drawing| (drawing.elliott_degree, drawing.chart_points.len()))
                             .collect();
                         let main = [(Intermediate, 6)].into_iter().filter(|_| row == 0);
-                        let expected: Vec<_> = main.chain([(Minor, 6), (Minor, 4)]).collect();
+                        let expected: Vec<_> = main.chain([(Minor, 6), (Minor, 5)]).collect();
                         assert_eq!(degrees, expected, "{case} placed");
                         assert!(
                             drawn(&placed)

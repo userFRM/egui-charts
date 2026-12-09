@@ -1150,12 +1150,14 @@ impl StudyTemplate {
             // Invert pattern found impulses in both directions and no corrections, and one saved
             // before main waves drew its sub-waves alone. One saved before the age limit lists
             // constructions of any age, and one saved with Percent swings before percentage wave
-            // lengths compares them in price.
+            // lengths compares them in price. One saved with the developing wave shown before it
+            // followed the current extreme ends it at its last confirmed pivot.
             "Elliott Wave"
                 if !has("swing_mode")
                     || (declares("invert") && !has("invert"))
                     || (declares("main_waves") && !has("main_waves"))
-                    || (declares("keep_aged") && !has("keep_aged")) =>
+                    || (declares("keep_aged") && !has("keep_aged"))
+                    || (declares("confirmed_ends") && !has("confirmed_ends")) =>
             {
                 let mut added = vec![
                     ("swing_mode", InputValue::Choice(0)),
@@ -1179,6 +1181,13 @@ impl StudyTemplate {
                     .any(|(id, value)| id == "swing_mode" && *value == InputValue::Choice(2));
                 if declares("price_lengths") && percent {
                     added.push(("price_lengths", InputValue::Toggle(true)));
+                }
+                let developing = !has("show_developing")
+                    || self.inputs.iter().any(|(id, value)| {
+                        id == "show_developing" && *value == InputValue::Toggle(true)
+                    });
+                if declares("confirmed_ends") && developing {
+                    added.push(("confirmed_ends", InputValue::Toggle(true)));
                 }
                 for (id, value) in added {
                     if !has(id) {
@@ -4614,9 +4623,11 @@ mod tests {
                     ("main_waves", Toggle(false)),
                     ("keep_aged", Toggle(true)),
                     ("price_lengths", Toggle(false)),
+                    ("confirmed_ends", Toggle(true)),
                 ],
             ),
-            // Saved before corrections.
+            // Saved before corrections with the developing wave hidden, which follows the current
+            // extreme once shown.
             (
                 "Elliott Wave",
                 vec![
@@ -4639,6 +4650,7 @@ mod tests {
                     ("main_waves", Toggle(false)),
                     ("keep_aged", Toggle(true)),
                     ("price_lengths", Toggle(true)),
+                    ("confirmed_ends", Toggle(false)),
                 ],
             ),
             // Saved before main waves, which draws its sub-waves alone.
@@ -4733,6 +4745,7 @@ mod tests {
                     ("main_waves", Toggle(true)),
                     ("keep_aged", Toggle(true)),
                     ("price_lengths", Toggle(true)),
+                    ("confirmed_ends", Toggle(true)),
                 ],
             ),
             // Saved without a source while the study read the close: restored on the close.
