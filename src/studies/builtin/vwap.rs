@@ -351,10 +351,6 @@ impl Indicator for VolumeWeightedAvgPrice {
         ))
     }
 
-    fn offset_range(&self) -> std::ops::RangeInclusive<i32> {
-        0..=i32::MAX
-    }
-
     fn inputs(&self) -> Vec<crate::studies::StudyInput> {
         use crate::studies::{InputKind, InputValue, StudyInput};
         let mut inputs = vec![
@@ -1756,5 +1752,59 @@ mod tests {
         });
         study.update(&data, 6);
         assert_eq!(study.table(), None);
+    }
+
+    #[test]
+    fn offset_minus_one_moves_every_line_and_fill_left() {
+        use crate::studies::{ConfiguredStudy, FillBoundary, InputKind};
+        let bars: Vec<_> = [(10.0, 1.0), (14.0, 1.0), (12.0, 2.0), (16.0, 1.0)]
+            .into_iter()
+            .zip(0..)
+            .map(|((close, volume), minute)| {
+                let time = Utc.with_ymd_and_hms(2026, 3, 2, 10, minute, 0).unwrap();
+                Bar::new(time, close, close + 1.0, close - 1.0, close, volume)
+            })
+            .collect();
+        let study = VolumeWeightedAvgPrice::default();
+        let band = study
+            .inputs()
+            .into_iter()
+            .find(|input| input.id == "band_0");
+        assert_eq!(band.unwrap().step, Some(0.5));
+        let mut study = ConfiguredStudy::new(Box::new(study));
+        study.set_timeframe(Timeframe::Min1);
+        study.calculate(&bars);
+        let read = |study: &ConfiguredStudy| {
+            (0..3)
+                .map(|line| (0..4).map(|bar| study.plot_value(line, bar)).collect())
+                .collect::<Vec<Vec<_>>>()
+        };
+        let before = read(&study);
+        study
+            .set_input("plot_offset", InputValue::Integer(-1))
+            .unwrap();
+        study.calculate(&bars);
+        let after = read(&study);
+        for line in 0..3 {
+            assert!(before[line].iter().all(Option::is_some), "{line}");
+            assert_eq!(after[line][..3], before[line][1..], "{line}");
+            assert_eq!(after[line][3], None, "{line}");
+        }
+        let fills = study.fills();
+        assert_eq!(fills.len(), 1);
+        assert!(matches!(
+            (fills[0].first, fills[0].second),
+            (FillBoundary::Plot(1), FillBoundary::Plot(2))
+        ));
+        assert_eq!((study.plot_offset(1), study.plot_offset(2)), (-1, -1));
+        let offset = study
+            .inputs()
+            .into_iter()
+            .rev()
+            .find(|input| input.id == "plot_offset");
+        assert!(matches!(
+            offset.unwrap().kind,
+            InputKind::Integer(i32::MIN, i32::MAX)
+        ));
     }
 }

@@ -713,7 +713,7 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             "plot_offset",
             "Offset",
             vec![
-                (Integer(-1), false),
+                (Integer(-1), true),
                 (Integer(0), true),
                 (Integer(500), true),
             ],
@@ -816,7 +816,7 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
     }
     // Saved templates and factory defaults can return a study already configured for a chart.
     for (name, min, max, rejected) in [
-        ("VWAP", 0, i32::MAX, vec![-1]),
+        ("VWAP", i32::MIN, i32::MAX, vec![]),
         ("VWMA", -500, 500, vec![-501, 501]),
         ("SMA", -500, 500, vec![-501, 501]),
         ("EMA", -500, 500, vec![-501, 501]),
