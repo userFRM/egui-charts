@@ -413,6 +413,7 @@ impl Indicator for VolumeWeightedAvgPrice {
                 InputValue::Number(*k),
                 InputKind::Number(0.0, f64::MAX),
             )
+            .with_step(0.5)
             .with_default(InputValue::Number((i + 1) as f64))
         }));
         inputs.extend([
@@ -693,10 +694,11 @@ impl Indicator for VolumeWeightedAvgPrice {
 
     fn line_names(&self) -> Vec<String> {
         std::iter::once("VWAP".to_string())
-            .chain(self.bands.iter().flat_map(|k| {
-                let unit = if self.percentage_bands { "%" } else { "σ" };
-                [format!("Upper {k}{unit}"), format!("Lower {k}{unit}")]
-            }))
+            .chain(
+                (1..=self.bands.len()).flat_map(|band| {
+                    [format!("Upper Band #{band}"), format!("Lower Band #{band}")]
+                }),
+            )
             .collect()
     }
 }
@@ -1168,9 +1170,9 @@ mod tests {
             let names = study.line_names();
             assert_eq!(names.len(), lines, "{}", case.name);
             assert_eq!(names[0], "VWAP");
-            for (band, multiplier) in case.bands.iter().enumerate() {
-                assert_eq!(names[1 + band * 2], format!("Upper {multiplier}σ"));
-                assert_eq!(names[2 + band * 2], format!("Lower {multiplier}σ"));
+            for band in 0..case.bands.len() {
+                assert_eq!(names[1 + band * 2], format!("Upper Band #{}", band + 1));
+                assert_eq!(names[2 + band * 2], format!("Lower Band #{}", band + 1));
             }
             assert_eq!(study.colors().len(), lines, "{}", case.name);
             assert_eq!(study.values().len(), case.want.len(), "{}", case.name);
@@ -1268,7 +1270,10 @@ mod tests {
                 study = study.with_event_anchors([event, event, times[0]]);
             }
             study = study.with_percentage_bands([1.0]);
-            assert_eq!(study.line_names(), ["VWAP", "Upper 1%", "Lower 1%"]);
+            assert_eq!(
+                study.line_names(),
+                ["VWAP", "Upper Band #1", "Lower Band #1"]
+            );
             let bars: Vec<_> = times
                 .into_iter()
                 .zip([10.0, 14.0, 18.0])
