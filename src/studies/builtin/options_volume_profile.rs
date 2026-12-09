@@ -4040,7 +4040,7 @@ mod tests {
     /// volume or open interest, Gamma exposure and Zero gamma for gamma exposure, and the expected
     /// move and the current price while they are on. Every output offered holds a value, and
     /// every one left out holds none.
-    #[cfg(feature = "widget")]
+    #[cfg(feature = "drawings")]
     #[test]
     fn alert_sources_offer_only_outputs_that_can_hold_values() {
         use crate::model::{AlertSource, BarData};
