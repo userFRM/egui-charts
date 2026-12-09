@@ -7,6 +7,7 @@ use crate::localization as l10n;
 use crate::scales::TimezoneMode;
 use crate::styles::focus::draw_focus_ring;
 use crate::theme::ThemeExt;
+use crate::tokens::DESIGN_TOKENS;
 use crate::ui_kit::buttons::{Button, ButtonSize, IconButton};
 use crate::ui_kit::dialog::DialogFooter;
 use crate::ui_kit::modal::Modal;
@@ -212,7 +213,14 @@ impl DatePicker {
         let mut time = Ok(None);
         let mut end_time = Ok(None);
 
-        ui.scope(|ui| {
+        let body = egui::ScrollArea::vertical()
+            .max_height(
+                (ui.available_height() - DESIGN_TOKENS.sizing.settings_dialog.footer_height)
+                    .max(0.0),
+            )
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true]);
+        body.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = theme.spacing.lg;
             let row = Vec2::new(ui.available_width(), row_height);
 
@@ -618,6 +626,95 @@ mod tests {
                 expected,
                 "{zone:?}"
             );
+        }
+    }
+
+    #[test]
+    fn short_picker_keeps_actions_in_view_while_the_calendar_scrolls() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let day = |d| NaiveDate::from_ymd_opt(2000, 1, d).unwrap();
+        for custom_range in [false, true] {
+            for cancel in [false, true] {
+                let mut picker = DatePicker::new();
+                picker.open_in(TimezoneMode::Utc, true);
+                picker.pick(day(1));
+                let mut h = Harness::builder()
+                    .allow_missing_glyphs()
+                    .with_size(viewport.size())
+                    .with_context_setup(|ctx| {
+                        crate::theme::apply_to_egui(ctx, &crate::theme::Theme::light())
+                    })
+                    .build_ui_state(
+                        |ui, (picker, action): &mut (DatePicker, DatePickerAction)| {
+                            if picker.is_open {
+                                *action = picker.show(ui.ctx());
+                            }
+                        },
+                        (picker, DatePickerAction::None),
+                    );
+                h.run();
+                if custom_range {
+                    h.get_by_role_and_label(Role::CheckBox, "Custom range")
+                        .click();
+                    h.run();
+                }
+
+                let chrome = [
+                    (Role::Label, "Go to date"),
+                    (Role::Button, "Go"),
+                    (Role::Button, "Cancel"),
+                ];
+                let before =
+                    chrome.map(|(role, label)| h.get_by_role_and_label(role, label).rect());
+                assert!(
+                    before.iter().all(|rect| viewport.contains_rect(*rect)),
+                    "{before:?}"
+                );
+                h.get_by_role_and_label(Role::TextInput, "Date").hover();
+                h.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
+                    delta: Vec2::new(0.0, -600.0),
+                    modifiers: Modifiers::NONE,
+                });
+                h.run();
+                assert_eq!(
+                    before,
+                    chrome.map(|(role, label)| h.get_by_role_and_label(role, label).rect())
+                );
+                if custom_range {
+                    h.get_by_role_and_label(Role::Button, "Sunday 30 January 2000")
+                        .click();
+                    h.run();
+                }
+                h.get_by_role_and_label(Role::Button, "Monday 31 January 2000")
+                    .click();
+                h.run();
+                assert_eq!(h.state().0.sel_date, day(31));
+                h.get_by_role_and_label(Role::Button, if cancel { "Cancel" } else { "Go" })
+                    .click();
+                h.run();
+                let expected = if cancel {
+                    DatePickerAction::Cancel
+                } else if custom_range {
+                    DatePickerAction::SetRange {
+                        start: day(30),
+                        start_time: None,
+                        end: day(31),
+                        end_time: None,
+                    }
+                } else {
+                    DatePickerAction::GoToDate {
+                        date: day(31),
+                        time: None,
+                    }
+                };
+                assert_eq!(h.state().1, expected);
+                assert!(!h.state().0.is_open);
+            }
         }
     }
 
