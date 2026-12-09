@@ -579,6 +579,8 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             vec![(Length(1), false), (Length(2), true)],
         ),
         ("BB", "period", "Length", vec![]),
+        ("SMA", "period", "Length", vec![]),
+        ("EMA", "period", "Length", vec![]),
         ("SuperTrend", "atr_period", "ATR Length", vec![]),
         ("KAMA", "period", "ER length", vec![]),
         ("KAMA", "fast_period", "Fast length", vec![]),
@@ -761,7 +763,7 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
         (
             "SMA",
             "smoothing_deviation",
-            "Band deviation",
+            "BB StdDev",
             vec![
                 (Number(0.0), false),
                 (Number(0.001), true),
@@ -772,7 +774,7 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
         (
             "EMA",
             "smoothing_deviation",
-            "Band deviation",
+            "BB StdDev",
             vec![
                 (Number(0.0), false),
                 (Number(0.001), true),
