@@ -2205,7 +2205,9 @@ mod tests {
         let small: Vec<Bar> = (0..14)
             .map(|_| candle((16.5, 16.52, 16.49, 16.51)))
             .collect();
-        let cases: [(&str, &str, &[Bar], &[Ohlc], bool); 5] = [
+        // (label, abbreviation, bars before, formation, marked)
+        type Row<'a> = (&'a str, &'a str, &'a [Bar], &'a [Ohlc], bool);
+        let cases: [Row; 5] = [
             // Upper shadow 0.17, exactly 34% of the 0.50 range.
             (
                 "Spinning Top Black",
