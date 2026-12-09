@@ -774,7 +774,22 @@ impl IndicatorSettingsDialog {
                                                     .map_or("Plot", String::as_str),
                                             ),
                                         );
-                                        ui.color_edit_button_srgba(&mut plot.color);
+                                        let before = plot.color;
+                                        if ui.color_edit_button_srgba(&mut plot.color).changed() {
+                                            // A state drawn in the plot's colour keeps the
+                                            // plot one colour.
+                                            for variant in edit
+                                                .settings
+                                                .plot_variants
+                                                .get_mut(line)
+                                                .into_iter()
+                                                .flatten()
+                                            {
+                                                if variant.color == before {
+                                                    variant.color = plot.color;
+                                                }
+                                            }
+                                        }
                                         if !color_only {
                                             width_picker(ui, &mut plot.width);
                                         }
@@ -2837,6 +2852,64 @@ mod tests {
             loaded.apply_settings(&[], hidden).unwrap();
             assert!(!loaded.pane().fill_between_levels);
             assert_eq!(loaded.level_fill_color(), edited.level_fill_color);
+        }
+    }
+
+    /// Recolouring a CMF line in the Style tab recolours its Below zero state while that
+    /// state still shows the line colour, and keeps a Below zero colour of its own.
+    #[test]
+    fn style_tab_line_colour_carries_matching_variant() {
+        use crate::studies::IndicatorFactory;
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let own = egui::Color32::from_rgb(200, 10, 10);
+        for preset in [None, Some(own)] {
+            let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+            let id = chart.add_indicator(IndicatorFactory::new().create("CMF").unwrap());
+            if let Some(color) = preset {
+                let study = chart.indicator_mut(id).unwrap();
+                let mut settings = study.settings();
+                settings.plot_variants[0][0].color = color;
+                study.apply_settings(&[], settings).unwrap();
+            }
+            let mut dialog = IndicatorSettingsDialog::default();
+            assert!(dialog.open_for_chart(&chart, id));
+            dialog.tab = Tab::Style;
+            let mut edit = None;
+            let mut harness = Harness::builder()
+                .with_context_setup(egui_extras::install_image_loaders)
+                .with_size(egui::vec2(1440.0, 900.0))
+                // egui's colour popup labels its copy button with an emoji.
+                .allow_missing_glyphs()
+                .build_ui(|ui| {
+                    if let Some(applied) = dialog.show(ui.ctx(), &Theme::dark()) {
+                        edit = Some(applied);
+                    }
+                });
+            harness.run();
+            // The line's well comes first; its Below zero well follows.
+            harness
+                .query_all_by_role(Role::ColorWell)
+                .next()
+                .unwrap()
+                .click();
+            harness.run();
+            harness.get_by_label("R").set_value_accesskit(10.0);
+            harness.run();
+            harness.get_by_label("Apply").click();
+            harness.run();
+            drop(harness);
+            let edit = edit.unwrap();
+            let line = edit.settings.plots[0].color;
+            assert_eq!(line.r(), 10, "{preset:?}");
+            let study = chart.indicator_mut(id).unwrap();
+            study.apply_settings(&edit.inputs, edit.settings).unwrap();
+            assert_eq!(
+                study.settings().plot_variants[0][0].color,
+                preset.unwrap_or(line),
+                "{preset:?}"
+            );
         }
     }
 
