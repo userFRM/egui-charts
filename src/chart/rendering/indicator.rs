@@ -2940,6 +2940,82 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// Relative Volume at Time columns grow from 1 in paint and selection, up for a ratio above
+    /// it and down for one below, and its values take the symbol's decimals. Ratios 0.5, 1 and 2
+    /// over 0 to 4 at 75 points a unit: y 225 to 262.5, nothing, and 150 to 225.
+    #[test]
+    fn relative_volume_columns_grow_from_one() {
+        use crate::chart::indicators::hit_test_pane_indicator;
+        use crate::studies::{ConfiguredStudy, RelativeVolumeAtTime, palette};
+        let bars: Vec<Bar> = [100.0, 50.0, 50.0, 100.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, volume)| {
+                let time = Utc.with_ymd_and_hms(2024, 1, 8, 0, 0, 0).unwrap()
+                    + chrono::Duration::days(i as i64);
+                Bar::new(time, 1.0, 1.0, 1.0, 1.0, volume)
+            })
+            .collect();
+        let mut study = ConfiguredStudy::new(Box::new(
+            RelativeVolumeAtTime::new(1).with_anchor_interval(None),
+        ));
+        study.calculate(&bars);
+        assert_eq!(study.value_format(), crate::scales::StudyFormat::Price);
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 300.0));
+        let price = PriceMap::new(
+            PriceTransform::default(),
+            PriceRange::new(0.0, 4.0),
+            0.0,
+            300.0,
+            false,
+        );
+        let coords = ChartMapping::new(rect, 15.0, 0, 20, 0.0, price);
+        let output = Context::default().run_ui(RawInput::default(), |ui| {
+            IndicatorRenderer::render_study(
+                &RenderContext::new(ui.painter(), rect),
+                &study,
+                &bars,
+                0,
+                &price,
+                &coords,
+            );
+        });
+        let (below, above) = (
+            palette::DOWN.gamma_multiply_u8(77),
+            palette::GREEN.gamma_multiply_u8(77),
+        );
+        let mut columns: Vec<(usize, Color32, f32, f32)> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(r) if r.fill == below || r.fill == above => {
+                    let bar = (0..bars.len())
+                        .find(|&i| (coords.idx_to_x(i) - r.rect.center().x).abs() < 0.5)?;
+                    (r.rect.height() > 0.0).then_some((bar, r.fill, r.rect.top(), r.rect.bottom()))
+                }
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        columns.sort_by_key(|column| column.0);
+        assert_eq!(
+            columns,
+            [(1, below, 225.0, 262.5), (3, above, 150.0, 225.0)]
+        );
+        let hit = |y: f32| {
+            hit_test_pane_indicator(
+                Pos2::new(coords.idx_to_x(1), y),
+                &study,
+                0,
+                0..bars.len(),
+                rect,
+                &coords,
+            )
+            .map(|hit| hit.bar_idx)
+        };
+        assert_eq!((hit(240.0), hit(285.0)), (Some(1), None));
+    }
+
     /// Boundaries follow their direction or developing plot in paint, selection and autoscale.
     #[cfg(feature = "drawings")]
     #[test]

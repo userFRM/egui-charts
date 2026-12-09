@@ -28,6 +28,10 @@
 //! the average of the previous `n` bars. There is no value before `n` previous periods, or when
 //! their average is zero.
 //!
+//! With Adjust Unconfirmed, on by default, the open last bar's volume is scaled to a whole bar by
+//! the share of its interval elapsed, so the latest reading compares like with like while the bar
+//! forms. Closed bars and charts without a known time interval are not scaled.
+//!
 //! # Example
 //! ```
 //! use chrono::{TimeZone, Utc};
@@ -98,12 +102,18 @@ impl RelativeVolumeMode {
 /// instrument's time zone and session through [`Indicator::set_instrument`] and its interval
 /// and clock for intraday anchors through [`Indicator::set_bar_clock`]. Without them trading
 /// days are UTC days, and direct
-/// callers on daily bars stamped away from UTC midnight pass a daily clock.
+/// callers on daily bars stamped away from UTC midnight pass a daily clock. While no loaded bar
+/// has volume, the pane shows a notice that the symbol's data has no volume.
 #[derive(Clone, Debug)]
 pub struct RelativeVolumeAtTime {
     length: usize,
     anchor: Option<Timeframe>,
     mode: RelativeVolumeMode,
+    adjust_unconfirmed: bool,
+    /// Whether the last computed bar was scaled as an open bar.
+    adjusted: bool,
+    /// Shown while no loaded bar has volume.
+    volume: super::lower_interval::NoVolume,
     instrument: Option<(TimezoneId, Option<Session>)>,
     clock: Option<BarClock>,
     values: IndicatorValues,
@@ -137,6 +147,9 @@ impl RelativeVolumeAtTime {
             length: length.max(1),
             anchor: Some(Timeframe::Day1),
             mode: RelativeVolumeMode::Cumulative,
+            adjust_unconfirmed: true,
+            adjusted: false,
+            volume: Default::default(),
             instrument: None,
             clock: None,
             values: IndicatorValues::new(),
@@ -174,6 +187,14 @@ impl RelativeVolumeAtTime {
         self.mode = mode;
         self
     }
+
+    /// Scales the volume of the open last bar to a whole bar by the share of its interval
+    /// elapsed, as of the system clock, in both calculation modes; on by default. A closed bar,
+    /// and every bar without a known chart interval, counts its volume as traded.
+    pub fn with_adjust_unconfirmed(mut self, adjust: bool) -> Self {
+        self.adjust_unconfirmed = adjust;
+        self
+    }
 }
 
 impl Default for RelativeVolumeAtTime {
@@ -184,9 +205,10 @@ impl Default for RelativeVolumeAtTime {
 
 impl Indicator for RelativeVolumeAtTime {
     crate::studies::inputs::study_inputs!(self;
-        anchor: timeframe("Anchor"),
+        anchor: timeframe("Anchor Timeframe"),
         length: length("Length", 1, usize::MAX),
-        mode: choice("Calculation mode", [RelativeVolumeMode::Cumulative, RelativeVolumeMode::Regular])
+        mode: choice("Calculation mode", [RelativeVolumeMode::Cumulative, RelativeVolumeMode::Regular]),
+        adjust_unconfirmed: toggle("Adjust Unconfirmed")
     ; {});
 
     fn name(&self) -> &str {
@@ -211,9 +233,32 @@ impl Indicator for RelativeVolumeAtTime {
         true
     }
 
-    fn plot_color(&self, _line: usize, bar: usize) -> Option<Color32> {
-        let value = self.values.value(0, bar)?;
-        Some(self.colors[usize::from(value <= 1.0)])
+    fn plot_variants(&self, _line: usize) -> Vec<crate::studies::PlotVariant> {
+        vec![crate::studies::PlotVariant::new(
+            "At or below 1",
+            self.colors[1],
+        )]
+    }
+
+    fn plot_variant(&self, _line: usize, bar: usize) -> Option<usize> {
+        (self.values.value(0, bar)? <= 1.0).then_some(0)
+    }
+
+    fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
+        self.values.value(0, bar)?;
+        Some(self.colors[usize::from(self.plot_variant(line, bar).is_some())])
+    }
+
+    fn plot_baseline(&self, _line: usize) -> f64 {
+        1.0
+    }
+
+    fn value_format(&self) -> crate::scales::StudyFormat {
+        crate::scales::StudyFormat::Price
+    }
+
+    fn table(&self) -> Option<&crate::studies::StudyTable> {
+        self.volume.notice()
     }
 
     fn pane(&self) -> crate::studies::StudyPane {
@@ -228,10 +273,18 @@ impl Indicator for RelativeVolumeAtTime {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
+        self.volume.update("Relative Volume at Time", data, from);
         let len = self.values.len();
         if len > 0 && from == len && data.len() == len {
             return;
         }
+        // A bar scaled while open is read again once it is not the last.
+        let from = if self.adjusted && len > 0 && from >= len {
+            len - 1
+        } else {
+            from
+        };
+        self.adjusted = false;
         let start = if len > 0 && from >= len - 1 && data.len() >= len {
             from.min(len)
         } else {
@@ -271,6 +324,10 @@ impl Indicator for RelativeVolumeAtTime {
                     .for_timeframe(anchor)
             }
         });
+        // shortcut: the bar length is the interval's, so a session's shortened last bar is
+        // scaled as a whole one; take the clock's bar close if such sessions show it.
+        let length_ms = chart.map_or(0, |chart| chart.duration_ms());
+        let now = chrono::Utc::now();
         let provider = (calendar && !daily).then(|| {
             let (zone, session) = self
                 .instrument
@@ -332,11 +389,20 @@ impl Indicator for RelativeVolumeAtTime {
                     }
                 }
                 state.cumulative += bar.volume;
-                let current = match self.mode {
+                let stored = match self.mode {
                     RelativeVolumeMode::Cumulative => state.cumulative,
                     RelativeVolumeMode::Regular => bar.volume,
                 };
-                self.periods.back_mut().unwrap().push((offset, current));
+                // Past periods keep the volume traded; only the open bar's reading is scaled.
+                let elapsed = (now - bar.time).num_milliseconds();
+                let current =
+                    if self.adjust_unconfirmed && last && 0 < elapsed && elapsed < length_ms {
+                        self.adjusted = true;
+                        stored + bar.volume * (length_ms as f64 / elapsed as f64 - 1.0)
+                    } else {
+                        stored
+                    };
+                self.periods.back_mut().unwrap().push((offset, stored));
                 if last {
                     self.undo.appended = true;
                 }
@@ -415,5 +481,84 @@ impl Indicator for RelativeVolumeAtTime {
 
     fn line_names(&self) -> Vec<String> {
         vec![format!("RVOL({})", self.length)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studies::{InputValue, StudyCell};
+    use chrono::{Duration, TimeZone, Utc};
+
+    /// While no loaded bar has volume the pane says so, and one bar with volume removes the
+    /// notice.
+    #[test]
+    fn history_without_volume_shows_a_notice() {
+        let bar = |hour: i64, volume: f64| {
+            Bar::new(
+                Utc.timestamp_opt(hour * 3_600, 0).unwrap(),
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                volume,
+            )
+        };
+        let mut data: Vec<Bar> = (0..80).map(|hour| bar(hour, 0.0)).collect();
+        let mut study = RelativeVolumeAtTime::default();
+        study.calculate(&data);
+        let table = study.table().unwrap();
+        assert_eq!(table.title, "Relative Volume at Time");
+        assert_eq!(
+            table.rows,
+            [vec![StudyCell::Text(
+                "This symbol's data has no volume".into()
+            )]]
+        );
+        assert!((0..80).all(|i| study.values().value(0, i).is_none()));
+        data.push(bar(80, 100.0));
+        study.update(&data, 80);
+        assert_eq!(study.table(), None);
+    }
+
+    /// With Adjust Unconfirmed the open last bar's volume is scaled to a whole bar by the share
+    /// of its hour elapsed, in both modes: 50 traded in the first half of the hour reads as 100,
+    /// level with the previous bar. Once a later bar arrives it reads as traded again.
+    #[test]
+    fn adjust_unconfirmed_scales_only_the_open_bar() {
+        let now = Utc::now();
+        let bar = |ago: i64, volume: f64| {
+            Bar::new(now - Duration::minutes(ago), 1.0, 1.0, 1.0, 1.0, volume)
+        };
+        let mut bars = vec![bar(90, 100.0), bar(30, 50.0)];
+        for mode in [RelativeVolumeMode::Cumulative, RelativeVolumeMode::Regular] {
+            for (adjust, expected) in [(true, 1.0), (false, 0.5)] {
+                let mut study = RelativeVolumeAtTime::new(1)
+                    .with_anchor_interval(None)
+                    .with_mode(mode)
+                    .with_adjust_unconfirmed(adjust);
+                study.set_bar_clock(&BarClock::new(Timeframe::Hour1));
+                study.calculate(&bars);
+                let value = study.values().value(0, 1).unwrap();
+                assert!(
+                    (value - expected).abs() < 0.01,
+                    "{mode:?} {adjust}: {value}"
+                );
+            }
+        }
+        let mut study = RelativeVolumeAtTime::new(1).with_anchor_interval(None);
+        study.set_bar_clock(&BarClock::new(Timeframe::Hour1));
+        study.calculate(&bars);
+        bars.push(bar(1, 1.0));
+        study.update(&bars, 2);
+        assert_eq!(study.values().value(0, 1), Some(0.5));
+        let inputs = study.inputs();
+        let input = |id: &str| inputs.iter().find(|input| input.id == id).unwrap();
+        assert_eq!(input("anchor").label, "Anchor Timeframe");
+        assert_eq!(input("adjust_unconfirmed").label, "Adjust Unconfirmed");
+        assert_eq!(
+            input("adjust_unconfirmed").default,
+            InputValue::Toggle(true)
+        );
     }
 }

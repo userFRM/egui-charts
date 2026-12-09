@@ -7515,7 +7515,8 @@ mod tests {
         assert_eq!(app.alert_host.engine().triggers().len(), fired + 1);
     }
 
-    /// Interval anchors and both optional volume averages are reachable through study settings.
+    /// Interval anchors, the open-bar adjustment and both optional volume averages are reachable
+    /// through study settings.
     #[test]
     fn volume_studies_offer_anchor_intervals_and_smoothed_averages() {
         use egui::accesskit::{Action, ActionRequest, TreeId};
@@ -7540,8 +7541,11 @@ mod tests {
         for (name, clicks, expected) in [
             (
                 "Relative Volume at Time",
-                vec!["Anchor", "4h", "Apply"],
-                vec![("anchor", InputValue::Timeframe(Some(Timeframe::Hour4)))],
+                vec!["Anchor Timeframe", "4h", "Adjust Unconfirmed", "Apply"],
+                vec![
+                    ("anchor", InputValue::Timeframe(Some(Timeframe::Hour4))),
+                    ("adjust_unconfirmed", InputValue::Toggle(false)),
+                ],
             ),
             (
                 "Volume",

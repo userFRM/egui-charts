@@ -1518,6 +1518,17 @@ impl StudyTemplate {
             }
             _ => changed = false,
         }
+        // Saved before Adjust Unconfirmed, Relative Volume at Time read the open bar as traded.
+        if builtin_source
+            && study == "Relative Volume at Time"
+            && declares("adjust_unconfirmed")
+            && !has("adjust_unconfirmed")
+        {
+            template
+                .inputs
+                .push(("adjust_unconfirmed".to_owned(), InputValue::Toggle(false)));
+            changed = true;
+        }
         // Saved trend lines keep adjacent pivots until all pairs are enabled.
         if study == "Auto Trend Line" && declares("all_pivot_pairs") && !has("all_pivot_pairs") {
             template
@@ -5573,14 +5584,41 @@ mod tests {
         }
         let saved: StudyTemplate = serde_json::from_str(r#"{"name":"Relative Volume at Time","inputs":[["anchor",{"Choice":0}],["length",{"Length":10}],["mode",{"Choice":0}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.RelativeVolumeAtTime.html","plots":[{"color":[23,53,24,77],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[60,62,67,128],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[1,3,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#).unwrap();
         let restored = saved.create().unwrap();
-        assert_eq!(restored.settings(), saved.settings);
-        assert_eq!(
-            restored
+        // The colour at or below 1, never saved then, restores as it drew; the open bar is read
+        // as traded, as it was.
+        let mut expected = saved.settings.clone();
+        expected.plot_variants = vec![vec![crate::studies::PlotVariant::new(
+            "At or below 1",
+            palette::DOWN.gamma_multiply_u8(77),
+        )]];
+        assert_eq!(restored.settings(), expected);
+        let input = |study: &dyn Indicator, id: &str| {
+            study
                 .inputs()
-                .iter()
-                .find(|input| input.id == "anchor")
-                .map(|input| &input.value),
-            Some(&InputValue::Timeframe(Some(Timeframe::Day1)))
+                .into_iter()
+                .find(|input| input.id == id)
+                .map(|input| input.value)
+        };
+        assert_eq!(
+            input(restored.as_ref(), "anchor"),
+            Some(InputValue::Timeframe(Some(Timeframe::Day1)))
+        );
+        assert_eq!(
+            input(restored.as_ref(), "adjust_unconfirmed"),
+            Some(InputValue::Toggle(false))
+        );
+        // A chosen colour at or below 1 is saved and drawn.
+        let mut restored = restored;
+        let mut settings = restored.settings();
+        settings.plot_variants[0][0].color = Color32::from_rgb(0x12, 0x34, 0x56);
+        restored.apply_settings(&[], settings.clone()).unwrap();
+        let again = StudyTemplate::from_study(restored.as_ref())
+            .create()
+            .unwrap();
+        assert_eq!(again.settings(), settings);
+        assert_eq!(
+            again.plot_variants(0)[0].color,
+            Color32::from_rgb(0x12, 0x34, 0x56)
         );
 
         for anchors in [
