@@ -351,8 +351,9 @@ impl Chart {
     }
 
     /// Turns the targets setting on when the study added last is an Analyst price forecast, and
-    /// gives that study the colours the others have where it holds the catalogue's defaults, so
-    /// that a study saved with its own colours keeps them.
+    /// gives that study the colours the others have where it holds the catalogue's defaults or
+    /// the former 20% fills of the catalogue's or the chart theme's colours, so that a study
+    /// saved with its own colours keeps them.
     #[cfg(feature = "studies")]
     pub(super) fn adopt_price_target_study(&mut self) {
         let Some(study) = self.studies.indicators_mut().last_mut() else {
@@ -362,16 +363,20 @@ impl Chart {
             return;
         }
         self.show_price_targets = true;
-        let Some(memo) = self.price_target_colors else {
+        let (Some(memo), Some(theme)) = (self.price_target_colors, &self.inherited_theme) else {
             return;
         };
         let defaults = crate::studies::AnalystPriceForecast::default().colors();
-        // Studies saved before the default fill moved to 10% hold the former 20% defaults.
-        let former = [crate::studies::palette::UP, crate::studies::palette::DOWN]
-            .map(|color| crate::model::HlcAreaStyle::fill_tint(color, 51));
+        // Studies saved before the default fill moved to 10% hold the former 20% defaults, or the
+        // theme's 20% fills where the chart they were saved on followed this theme.
+        let former = [
+            [crate::studies::palette::UP, theme.chart.candle_up],
+            [crate::studies::palette::DOWN, theme.chart.candle_down],
+        ]
+        .map(|colors| colors.map(|color| crate::model::HlcAreaStyle::fill_tint(color, 51)));
         for (side, default) in defaults.into_iter().enumerate() {
             let color = study.plot_style(side).color;
-            if color == default || color == former[side] {
+            if color == default || former[side].contains(&color) {
                 study.set_color(side, memo[side]);
             }
         }
@@ -1199,7 +1204,7 @@ mod tests {
     #[test]
     fn forecast_study_and_targets_setting_stay_in_step() {
         use crate::model::LogicalRange;
-        use crate::studies::{AnalystPriceForecast, IndicatorFactory};
+        use crate::studies::{AnalystPriceForecast, IndicatorFactory, StudyTemplate};
         use crate::theme::Theme;
         use crate::widget::settings::ChartSettingsState;
         use egui::Color32;
@@ -1222,6 +1227,36 @@ mod tests {
         );
         chart.set_timeframe(crate::model::Timeframe::Day1);
         chart.set_feed_paused(true);
+        // A template saved from a high contrast chart before new forecasts filled at 10% holds
+        // that theme's 20% fills; restored there, it takes the chart's colours and the setting
+        // keeps following the theme.
+        chart.set_theme(&ctx, &Theme::high_contrast());
+        test_frames::frame(&ctx, &mut chart, 0.0, vec![]);
+        let saved = r#"{"name":"Analyst price forecast","inputs":[],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.AnalystPriceForecast.html","plots":[{"color":[0,44,26,51],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[51,19,19,51],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[0,2,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        let study = serde_json::from_str::<StudyTemplate>(saved)
+            .unwrap()
+            .create()
+            .unwrap();
+        let id = chart
+            .user_action(|chart| chart.try_add_indicator(study))
+            .unwrap();
+        let config = chart.config();
+        assert_eq!(
+            [
+                config.price_target_positive_color,
+                config.price_target_negative_color
+            ],
+            [Color32::PLACEHOLDER; 2]
+        );
+        let (_, restored) = chart.indicators().find(|(study, _)| *study == id).unwrap();
+        assert_eq!(
+            restored.colors(),
+            [
+                Color32::from_rgba_premultiplied(0, 22, 13, 26),
+                Color32::from_rgba_premultiplied(26, 10, 10, 26),
+            ]
+        );
+        chart.user_action(|chart| chart.remove_series(id));
         let theme = Theme::dark();
         chart.set_theme(&ctx, &theme);
         // A colour chosen while the targets are off is the colour of the study added later.
