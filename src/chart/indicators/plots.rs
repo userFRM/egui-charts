@@ -1078,7 +1078,7 @@ mod tests {
         outlined.push(segment(524.0, 49.0, 584.0, 49.0));
         for (original, expected) in [(false, outlined), (true, box_edges[..2].to_vec())] {
             let mut gaps = Gaps::default().with_partial_closing(true);
-            gaps.set_input("original_calculation", InputValue::Toggle(original))
+            gaps.set_input("original_zones", InputValue::Toggle(original))
                 .unwrap();
             let mut study = ConfiguredStudy::new(Box::new(gaps));
             study.calculate(&bars);

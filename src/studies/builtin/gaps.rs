@@ -23,6 +23,8 @@
 //! checked on every bar from the one after the gap, a bar that enters the gap included; a
 //! limit of 1 therefore ends a gap on the bar after it, as 2 does. With both, a gap that
 //! reaches its limit drops the zone still open and keeps those its partial fills closed.
+//! Studies saved before this rule keep the earlier one through the hidden
+//! `original_calculation` input.
 //!
 //! Only the latest `max_gaps` gaps are shown, open or closed, each as one [`StudyZone`] per
 //! extent it has held, the next starting on the bar where the previous ends. Zones of up gaps
@@ -38,8 +40,10 @@
 //!
 //! While bars are loaded and no gap meets the settings, the study shows a notice in its pane.
 //!
-//! Studies saved before these rules keep the earlier ones, with zones edged at their top and
-//! bottom only, through the hidden `original_calculation` input.
+//! Studies saved before early gaps, the far-edge piece and outlines keep the earlier rules
+//! through the hidden `original_zones` input: no gap counts before the average range exists, a
+//! bar that reaches the far edge closes the gap, and zones are edged at their top and bottom
+//! only.
 //!
 //! # Example
 //!
@@ -93,6 +97,7 @@ pub struct Gaps {
     limit_trail: bool,
     trail_length: usize,
     original_calculation: bool,
+    original_zones: bool,
     values: IndicatorValues,
     stepper: Stepper<State>,
     closed: Vec<(usize, StudyZone)>,
@@ -156,6 +161,7 @@ impl Gaps {
             limit_trail: false,
             trail_length: 300,
             original_calculation: false,
+            original_zones: false,
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
             closed: Vec::new(),
@@ -202,7 +208,8 @@ impl Indicator for Gaps {
         deviation: number("Minimal deviation (%)", 1.0, 100.0),
         limit_trail: toggle("Limit max gap trail length"),
         trail_length: length("Max gap trail length (bars)", 1, usize::MAX) active_when(limit_trail, [1]),
-        original_calculation: toggle("Original calculation") if original_calculation in Vec::new()
+        original_calculation: toggle("Original trail limit") if original_calculation in Vec::new(),
+        original_zones: toggle("Original zones") if original_zones in Vec::new()
     ; {});
 
     fn name(&self) -> &str {
@@ -254,7 +261,6 @@ impl Indicator for Gaps {
         for events in [&mut self.appeared, &mut self.closes] {
             events.truncate(events.partition_point(|&bar| bar < start));
         }
-        let original = self.original_calculation;
         let mut retained = self.zones.len();
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
@@ -275,7 +281,7 @@ impl Indicator for Gaps {
                 if state.ranges.len() > RANGE_LENGTH {
                     state.ranges.pop_front();
                 }
-                let average = if state.ranges.len() < RANGE_LENGTH && !original {
+                let average = if state.ranges.len() < RANGE_LENGTH && !self.original_zones {
                     // The minimal deviation is 0 until the average range exists.
                     0.0
                 } else if state.ranges.len() == RANGE_LENGTH
@@ -290,12 +296,12 @@ impl Indicator for Gaps {
                     let (entered, covered) = if gap.up {
                         (
                             bar.low < gap.near,
-                            bar.low < gap.far || (original && bar.low == gap.far),
+                            bar.low < gap.far || (self.original_zones && bar.low == gap.far),
                         )
                     } else {
                         (
                             bar.high > gap.near,
-                            bar.high > gap.far || (original && bar.high == gap.far),
+                            bar.high > gap.far || (self.original_zones && bar.high == gap.far),
                         )
                     };
                     // The limit counts from the current zone's left edge and is checked on every
@@ -303,7 +309,10 @@ impl Indicator for Gaps {
                     let expired = self.limit_trail && i - gap.left >= self.trail_length;
                     if entered {
                         self.closed.push(gap.zone(source));
-                        if covered || !self.close_partially || (expired && !original) {
+                        if covered
+                            || !self.close_partially
+                            || (expired && !self.original_calculation)
+                        {
                             mark(&mut self.closes, source);
                             return false;
                         }
@@ -312,7 +321,7 @@ impl Indicator for Gaps {
                         gap.source_left = source;
                     } else if expired {
                         // With partial closing, a gap that reaches its limit drops its open zone.
-                        if !self.close_partially || original {
+                        if !self.close_partially || self.original_calculation {
                             self.closed.push(gap.zone(source));
                         }
                         mark(&mut self.closes, source);
@@ -344,7 +353,7 @@ impl Indicator for Gaps {
                 };
                 state.found += 1;
                 self.appeared.push(source);
-                if self.limit_trail && self.trail_length == 1 && original {
+                if self.limit_trail && self.trail_length == 1 && self.original_calculation {
                     self.closed.push(gap.zone(source));
                     mark(&mut self.closes, source);
                 } else {
@@ -433,7 +442,7 @@ impl Indicator for Gaps {
 
     // Older saves keep zones edged at their top and bottom only.
     fn zones_outlined(&self) -> bool {
-        !self.original_calculation
+        !self.original_zones
     }
 
     fn alert_conditions(&self) -> Vec<String> {
@@ -879,7 +888,7 @@ mod tests {
                 })
                 .collect();
             let mut gaps = Gaps::default().with_partial_closing(partial);
-            gaps.set_input("original_calculation", InputValue::Toggle(original))
+            gaps.set_input("original_zones", InputValue::Toggle(original))
                 .unwrap();
             gaps.calculate(&bars);
             assert_eq!(gaps.zones(), expected, "case {case}");

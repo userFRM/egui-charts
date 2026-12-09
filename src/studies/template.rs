@@ -662,11 +662,13 @@ impl StudyTemplate {
                     .inputs
                     .push(("original_values".to_owned(), InputValue::Toggle(true)));
             }
-            // Gaps saved before the usual trail limit, alerts and outlines keep the zones they drew.
+            // Gaps saved with a trail limit before the limit followed the usual rule keep their
+            // zones.
             "Gaps"
                 if builtin_source
                     && declares("original_calculation")
-                    && !has("original_calculation") =>
+                    && !has("original_calculation")
+                    && value("limit_trail") == Some(&InputValue::Toggle(true)) =>
             {
                 template
                     .inputs
@@ -1511,6 +1513,14 @@ impl StudyTemplate {
                 template.name = now.to_owned();
             }
             _ => changed = false,
+        }
+        // Gaps saved before early gaps, the far-edge piece and outlines keep the zones they drew.
+        if builtin_source && study == "Gaps" && declares("original_zones") && !has("original_zones")
+        {
+            template
+                .inputs
+                .push(("original_zones".to_owned(), InputValue::Toggle(true)));
+            changed = true;
         }
         // Saved trend lines keep adjacent pivots until all pairs are enabled.
         if study == "Auto Trend Line" && declares("all_pivot_pairs") && !has("all_pivot_pairs") {
@@ -4081,12 +4091,16 @@ mod tests {
                 vec![
                     ("trail_length", Length(3)),
                     ("original_calculation", Toggle(true)),
+                    ("original_zones", Toggle(true)),
                 ],
             ),
             (
                 "Gaps",
                 vec![("close_partially", Toggle(true))],
-                vec![("original_calculation", Toggle(true))],
+                vec![
+                    ("original_calculation", Toggle(false)),
+                    ("original_zones", Toggle(true)),
+                ],
             ),
             (
                 "BB",
@@ -5041,21 +5055,29 @@ mod tests {
             assert_eq!(Some(restored.scale()), saved.scale);
         }
 
-        // Saved on origin/main cb4b12f34 before Gaps' Fill state, trail limit rule, early gaps and
-        // outlines changed, with the trail limit on and off: restores with the hidden
-        // original_calculation flag on and its fills at 15% of the saved borders.
+        // Saved on origin/main cb4b12f34 before Gaps' Fill state and trail limit rule changed, with
+        // the trail limit on and off, and a new study saved on origin/main 14d943a31, which holds
+        // the hidden original_calculation flag off. Each restores with the hidden original_zones
+        // flag on and draws the zones it drew, edged at their top and bottom only; only the
+        // limited save keeps the earlier trail limit rule.
         let limited = r#"{"name":"Gaps","inputs":[["close_partially",{"Toggle":true}],["max_gaps",{"Length":15}],["deviation",{"Number":30.0}],["limit_trail",{"Toggle":true}],["trail_length",{"Length":3}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Gaps.html","plots":[{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[5,11,5,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
         let unlimited = limited.replace(
             r#"["limit_trail",{"Toggle":true}]"#,
             r#"["limit_trail",{"Toggle":false}]"#,
         );
-        for text in [limited, unlimited.as_str()] {
+        let current = r#"{"name":"Gaps","inputs":[["close_partially",{"Toggle":false}],["max_gaps",{"Length":15}],["deviation",{"Number":30.0}],["limit_trail",{"Toggle":false}],["trail_length",{"Length":300}],["original_calculation",{"Toggle":false}],["calculation_symbol",{"Symbol":""}],["calculation_timeframe",{"Timeframe":null}],["wait_for_close",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.Gaps.html","plots":[{"color":[76,175,80,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[5,11,5,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Fill","color":[11,26,12,38],"width":1.0}],[{"name":"Fill","color":[36,8,10,38],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#;
+        for (case, text, trail_length, original_calculation) in [
+            ("limited", limited, 3, true),
+            ("unlimited", unlimited.as_str(), 3, false),
+            ("current", current, 300, false),
+        ] {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
             let restored = saved.create().unwrap();
             let inputs = restored.inputs();
             for (id, value) in [
-                ("trail_length", Length(3)),
-                ("original_calculation", Toggle(true)),
+                ("trail_length", Length(trail_length)),
+                ("original_calculation", Toggle(original_calculation)),
+                ("original_zones", Toggle(true)),
             ] {
                 assert_eq!(
                     inputs
@@ -5063,9 +5085,10 @@ mod tests {
                         .find(|input| input.id == id)
                         .map(|input| &input.value),
                     Some(&value),
-                    "Gaps {id}"
+                    "Gaps {case} {id}"
                 );
             }
+            assert!(!restored.zones_outlined(), "Gaps {case} outlined");
             assert_eq!(Some(restored.scale()), saved.scale);
         }
 
