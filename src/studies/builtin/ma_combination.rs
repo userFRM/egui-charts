@@ -251,6 +251,8 @@ impl MACombination {
 
     pub(super) fn with_shared_method(mut self) -> Self {
         self.shared_method = true;
+        // Presets with a shared Method start a weighted average one bar later.
+        self.weighted_delay = true;
         self
     }
 
@@ -459,7 +461,7 @@ impl Indicator for MACombination {
                     InputValue::Toggle(self.weighted_delay),
                     InputKind::Toggle,
                 )
-                .with_default(InputValue::Toggle(false))
+                .with_default(InputValue::Toggle(true))
                 .shown_when("method", vec![2]),
             ]);
         }
@@ -1344,15 +1346,6 @@ mod tests {
                 })
                 .collect();
             for (line, &period) in periods.iter().enumerate() {
-                assert!(study.values().value(line, period - 1).is_some());
-            }
-            if name == "Double MA" {
-                assert_eq!(study.values().value(0, 0), Some(0.));
-                assert_eq!(study.values().value(1, 13), Some(910. / 105.));
-            }
-            study.set_input("weighted_delay", Toggle(true)).unwrap();
-            study.calculate(&bars);
-            for (line, &period) in periods.iter().enumerate() {
                 let mut wma = WMA::new(period);
                 wma.calculate(&bars);
                 assert_eq!(study.values().value(line, period - 1), None);
@@ -1365,6 +1358,15 @@ mod tests {
             if name == "Double MA" {
                 assert_eq!(study.values().value(0, 1), Some(1.));
                 assert_eq!(study.values().value(1, 14), Some(1015. / 105.));
+            }
+            study.set_input("weighted_delay", Toggle(false)).unwrap();
+            study.calculate(&bars);
+            for (line, &period) in periods.iter().enumerate() {
+                assert!(study.values().value(line, period - 1).is_some());
+            }
+            if name == "Double MA" {
+                assert_eq!(study.values().value(0, 0), Some(0.));
+                assert_eq!(study.values().value(1, 13), Some(910. / 105.));
             }
             study
                 .set_input("calculation_symbol", InputValue::Symbol("EXAMPLE".into()))

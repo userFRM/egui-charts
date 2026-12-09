@@ -7820,10 +7820,7 @@ mod tests {
         for (name, edits) in [
             ("MA Ribbon", vec![]),
             ("EMA Cross", vec!["Mark touches"]),
-            (
-                "Double MA",
-                vec!["Method", "Weighted", "Weighted starts one bar later"],
-            ),
+            ("Double MA", vec!["Method", "Weighted"]),
             ("SMA", vec!["Smoothing", "SMA + Bollinger Bands"]),
         ] {
             let id = app

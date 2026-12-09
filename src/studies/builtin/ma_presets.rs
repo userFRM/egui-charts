@@ -41,6 +41,8 @@ pub struct TripleMA {
 }
 impl TripleMA {
     /// Three lengths, each clamped to at least one. Marks no crossings until a pair is chosen.
+    /// With Method Weighted, each average starts one bar later unless Weighted starts one bar
+    /// later is turned off.
     ///
     ///     let _ = egui_charts::studies::TripleMA::new(14, 21, 35);
     pub fn new(fast: usize, middle: usize, slow: usize) -> Self {
@@ -68,7 +70,9 @@ impl Default for TripleMA {
 impl_ma_preset!(TripleMA, "Triple MA", "Three simple moving averages");
 
 /// Two simple averages with independently chosen lengths, without crossing markers until a
-/// pair is chosen. [`MACross`](super::MACross) marks the crossings of two averages.
+/// pair is chosen. [`MACross`](super::MACross) marks the crossings of two averages. With Method
+/// Weighted, each average starts one bar later unless Weighted starts one bar later is turned
+/// off.
 #[derive(Clone, Debug)]
 pub struct DoubleMA {
     inner: MACombination,
