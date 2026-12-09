@@ -1083,7 +1083,7 @@ mod tests {
         // Intervals that are not whole days cannot be made of daily bars.
         let hours = Timeframe::Custom(NonZeroU64::new(36 * 3600).unwrap());
         for interval in [Timeframe::Hour4, hours] {
-            study.interval = interval;
+            study.interval = Some(interval);
             assert!(study.data_requests().is_empty());
             study.update_data(&data, 0, &[]);
             check(
