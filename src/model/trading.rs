@@ -844,6 +844,7 @@ impl Capabilities {
     /// Whether the entry of the working order `request` may be dragged: the drag changes its
     /// price and, keeping their distance, the prices of its exits. Callers check
     /// [`modify`](Self::modify) and [`read_only`](Self::read_only) themselves.
+    #[cfg(feature = "widget")]
     pub(crate) fn moves_entry(&self, request: &OrderRequest) -> bool {
         let exits = request.take_profit.is_some()
             || !request.take_profit_levels.is_empty()
