@@ -48,10 +48,19 @@ impl LayoutTab {
         }
     }
 
-    /// The charts of the tab's parked workspace, none while it is the open tab.
+    /// The charts the tab's parked workspace shows, none while it is the open tab.
     pub(super) fn charts(&self) -> impl Iterator<Item = &Chart> {
-        let workspace = self.workspace.iter();
-        workspace.flat_map(|w| std::iter::once(&*w.chart).chain(w.extra.iter().map(|c| &*c.chart)))
+        self.workspace.iter().flat_map(|w| {
+            // A smaller grid keeps the charts of the slots it hides.
+            let mode = w.layout.mode;
+            let shown = if mode == ChartLayoutMode::Tabs {
+                w.extra.len()
+            } else {
+                mode.chart_count().saturating_sub(1)
+            };
+            let extra = w.extra.iter().take(shown).map(|c| &*c.chart);
+            std::iter::once(&*w.chart).chain(extra)
+        })
     }
 }
 
