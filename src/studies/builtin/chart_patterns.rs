@@ -365,9 +365,9 @@ struct Config {
     held_boundaries: bool,
     /// Whether flags and pennants pull back at most `rollback` until their breakout, flag lines are
     /// parallel, double tops and bottoms and cups fail before their breakout at their second
-    /// extreme, handle limit or handle duration, cups may hold further pivots and triangles take
-    /// five points; studies saved before restore with it off, and the original calculation never
-    /// applies it.
+    /// extreme, handle limit or handle duration, cups may hold further pivots, triangles take five
+    /// points and formations of one kind may share pivots; studies saved before restore with it
+    /// off, and the original calculation never applies it.
     refined_rules: bool,
     /// Whether flags, pennants and triples follow the rules of studies saved before the inputs
     /// above, the preceding trend, cup rollback and Second top rules are skipped, nothing is in
@@ -646,6 +646,71 @@ impl Candidate {
             target: None,
             resolved_at: None,
         }
+    }
+}
+
+/// How far a formation's points lie from its ideal shape, in parts of its height: the spread of a
+/// double's or triple's extremes, the difference between a head and shoulders' shoulders or a
+/// cup's rims, or the largest distance of a point from the nearer boundary for the others; lower
+/// is better, and a formation without a positive, finite height ranks last.
+#[cfg(feature = "drawings")]
+fn shape_error(f: &Formation) -> f64 {
+    use FormationKind::*;
+    let a: Vec<f64> = f.anchors.iter().map(|&(_, price)| price).collect();
+    let highest = |values: &[f64]| values.iter().copied().fold(f64::MIN, f64::max);
+    let lowest = |values: &[f64]| values.iter().copied().fold(f64::MAX, f64::min);
+    let (miss, height) = match f.kind {
+        DoubleTop | TripleTop | DoubleBottom | TripleBottom => {
+            let extremes: Vec<f64> = a.iter().copied().step_by(2).collect();
+            let valleys: Vec<f64> = a.iter().copied().skip(1).step_by(2).collect();
+            let height = if matches!(f.kind, DoubleTop | TripleTop) {
+                highest(&extremes) - lowest(&valleys)
+            } else {
+                highest(&valleys) - lowest(&extremes)
+            };
+            (highest(&extremes) - lowest(&extremes), height)
+        }
+        HeadAndShoulders | InverseHeadAndShoulders => {
+            let (first, head, second) = (f.anchors[1], f.anchors[2], f.anchors[3]);
+            let share = (head.0 - first.0) as f64 / (second.0 - first.0) as f64;
+            let neck = first.1 + (second.1 - first.1) * share;
+            ((a[0] - a[4]).abs(), (a[2] - neck).abs())
+        }
+        CupAndHandle | InvertedCupAndHandle => (
+            (a[0] - a[2]).abs(),
+            (a[0] - a[1]).abs().max((a[2] - a[1]).abs()),
+        ),
+        _ => {
+            let at = |segment: [(usize, f64); 2], index: usize| {
+                let [(i0, p0), (i1, p1)] = segment;
+                if i1 == i0 {
+                    p0
+                } else {
+                    p0 + (p1 - p0) * (index as f64 - i0 as f64) / (i1 as f64 - i0 as f64)
+                }
+            };
+            let (Some(&upper), Some(&lower)) = (f.boundaries.first(), f.boundaries.get(1)) else {
+                return f64::INFINITY;
+            };
+            let start = upper[0].0;
+            let miss = f
+                .anchors
+                .iter()
+                .filter(|&&(index, _)| index >= start)
+                .map(|&(index, price)| {
+                    (price - at(upper, index))
+                        .abs()
+                        .min((price - at(lower, index)).abs())
+                })
+                .fold(0.0, f64::max);
+            (miss, at(upper, start) - at(lower, start))
+        }
+    };
+    let error = miss / height;
+    if height > 0.0 && error.is_finite() {
+        error
+    } else {
+        f64::INFINITY
     }
 }
 
@@ -1706,7 +1771,8 @@ impl State {
                 candidate.anchors[0].position,
                 candidate.anchors.last().unwrap().position,
             );
-            if self.used[slot].is_some_and(|used| first <= used)
+            // The refined rules let formations of one kind share pivots.
+            if (!rules.kinds[slot].refined() && self.used[slot].is_some_and(|used| first <= used))
                 || (rules.swing.recent && candidate.anchors[0].index < cutoff)
             {
                 continue;
@@ -1780,7 +1846,8 @@ impl State {
                     || config.original_calculation
                     || kind.expected() != Some(direction)
                     || !enabled[slot]
-                    || self.used[slot].is_some_and(|used| points[0].position <= used)
+                    || (!config.refined()
+                        && self.used[slot].is_some_and(|used| points[0].position <= used))
                     || (rules.swing.recent && points[0].index < cutoff)
                 {
                     continue;
@@ -1842,7 +1909,9 @@ impl State {
                     if candidate.kind.has_pole()
                         || !config.in_progress
                         || config.original_calculation
-                        || self.used[slot].is_some_and(|used| candidate.anchors[0].position <= used)
+                        || (!config.refined()
+                            && self.used[slot]
+                                .is_some_and(|used| candidate.anchors[0].position <= used))
                         || (rules.swing.recent && candidate.anchors[0].index < cutoff)
                     {
                         continue;
@@ -1936,7 +2005,7 @@ impl State {
 /// rectangle and a symmetrical triangle confirm in the direction of the break. A pennant's
 /// pivots also form a symmetrical triangle, and a narrowing flag's a wedge; neither is
 /// then reported. A triple top or bottom follows the double top or bottom of its first two tops.
-/// Each pivot belongs to at most one formation of a kind. At most 16 pivots, 8 developing
+/// Formations of one kind may share pivots. At most 16 pivots, 8 developing
 /// formations, 64 that broke out and 64 that failed before breakout are kept, twice as many
 /// for every formation at once, unless Latest 600 bars only is on, which keeps every formation
 /// whose first anchor lies among the latest 600 source bars and drops the rest with their marks.
@@ -1984,8 +2053,9 @@ impl State {
 /// `original_calculation` on, flag lines run through their pivots and may change width by a
 /// quarter, a flag's or pennant's pullback is read up to its last pivot only, cups take exactly
 /// four pivots and fail below their low, which their handle line expires on reaching, doubles
-/// fail beyond their outer top by more than `tolerance` percent of their height, and triangles
-/// take `2 * touches` pivots.
+/// fail beyond their outer top by more than `tolerance` percent of their height, triangles take
+/// `2 * touches` pivots, each pivot belongs to at most one formation of a kind and equal
+/// formations are not ranked by shape.
 ///
 /// # Outputs
 ///
@@ -2003,8 +2073,10 @@ impl State {
 /// and Second top choose the formations and targets drawn. Of two
 /// formations of one kind sharing a bar between their first pivot and their breakout, failure or
 /// last bar, one Developing or Awaiting is drawn over one Reached or Failed, and either over an
-/// Indefinable one; formations of equal standing are both drawn. Formations in progress take no
-/// part, and studies with `original_calculation` on draw every formation. Alerts
+/// Indefinable one; of two of equal standing the one whose points lie closer to its ideal shape,
+/// relative to its height, is drawn, and formations that fit equally are both drawn. Formations
+/// in progress take no part, and studies with `original_calculation` on draw every formation.
+/// Alerts
 /// report New pattern when its last pivot becomes known, Pattern failed and Target reached
 /// when their outcomes are known, and Pattern breakout when a close confirms a formation either
 /// way; an Indefinable outcome raises neither Pattern failed nor Target reached. Display filters
@@ -2713,7 +2785,8 @@ impl Indicator for ChartPatterns {
                 .max_by_key(|(_, f)| f.anchors[0].0)
                 .map(|(i, _)| i);
             // Of two intersecting formations of one kind, one developing or awaiting is drawn over
-            // one reached or failed, and either over an indefinable one; equals both stay. Previews
+            // one reached or failed, and either over an indefinable one; of equals the one closer to
+            // its shape is drawn with the refined rules, and equals both stay otherwise. Previews
             // take no part, and the original calculation draws every formation.
             let rank = |f: &Formation| match f.status {
                 Developing | Awaiting => Some(0),
@@ -2726,11 +2799,16 @@ impl Indicator for ChartPatterns {
                 let (Some(own), (start, end)) = (rank(f), span(f)) else {
                     return false;
                 };
+                let slot = scope.kinds().iter().position(|&k| k == f.kind).unwrap();
+                let refined = rules.kinds[slot].refined();
                 !original
                     && formations.iter().any(|g| {
                         let (other_start, other_end) = span(g);
                         g.kind == f.kind
-                            && rank(g).is_some_and(|other| other < own)
+                            && rank(g).is_some_and(|other| {
+                                other < own
+                                    || (refined && other == own && shape_error(g) < shape_error(f))
+                            })
                             && other_start <= end
                             && start <= other_end
                     })
@@ -4101,6 +4179,19 @@ mod tests {
             shared_targets,
             [target("116.00", "Reached"), target("122.30", "Awaiting")]
         );
+
+        // Two reached double tops sharing a top: the one with the more equal tops is drawn.
+        let mut tops = ChartPatterns::only(FormationKind::DoubleTop);
+        tops.set_input("strength", InputValue::Length(3)).unwrap();
+        tops.set_input("trend_height", InputValue::Number(0.0))
+            .unwrap();
+        tops.calculate(&path(&[100.0, 120.0, 105.0, 119.0, 106.0, 118.9, 60.0]));
+        let necklines: Vec<_> = drawn(&tops)
+            .into_iter()
+            .filter(|(plot, _, _)| *plot == 1)
+            .map(|(_, _, points)| points)
+            .collect();
+        assert_eq!(necklines, [vec![(15.0, 106.0), (28.0, 106.0)]]);
     }
 
     fn reversal_cases() -> Vec<Case> {
@@ -5208,6 +5299,16 @@ mod tests {
             Vec<(PatternDirection, usize)>,
         );
         let rows: Vec<Row> = vec![
+            (
+                "flags sharing a pivot",
+                ChartPatterns::only(BullFlag),
+                vec![
+                    105.0, 100.0, 130.0, 122.0, 127.0, 119.0, 160.0, 150.0, 155.0, 145.0, 170.0,
+                ],
+                vec![],
+                BullFlag,
+                vec![(Bullish, 30), (Bullish, 50)],
+            ),
             (
                 "rounded cup with two lows",
                 ChartPatterns::only(CupAndHandle),
