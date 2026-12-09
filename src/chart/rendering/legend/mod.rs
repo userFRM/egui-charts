@@ -156,6 +156,9 @@ pub struct Legend<'a> {
     /// studies' rows: its name and the value its row reports. A hidden series keeps its row
     /// without a value, so it can be shown again. The chart sets it.
     pub(crate) series_rows: &'a [(crate::chart::selection::SeriesId, Box<dyn Indicator>)],
+    /// The rows of anchored VWAP drawings after the added series' rows: each list's study name
+    /// and the value of each of its lines. The chart sets it.
+    pub(crate) drawing_rows: &'a [Vec<crate::chart::rendering::StudyValue>],
     /// Global index of `bar` in each study's values.
     pub bar_index: usize,
     /// Whether this series has volume.
@@ -265,6 +268,7 @@ impl<'a> Legend<'a> {
             study_formatters: &[],
             study_ids: &[],
             series_rows: &[],
+            drawing_rows: &[],
             bar_index: 0,
             show_volume: true,
             show_title: true,
@@ -756,9 +760,16 @@ impl<'a> Legend<'a> {
                 |indices| indices.contains(&index),
             )
         };
+        // A drawing's row has no controls, so it shows only with its title or values.
+        let drawing_rows = if self.show_indicator_titles || self.show_indicator_values {
+            self.drawing_rows
+        } else {
+            &[]
+        };
         let has_rows = self.show_volume
             || (0..self.studies.len()).any(on_pane)
-            || !self.series_rows.is_empty();
+            || !self.series_rows.is_empty()
+            || !drawing_rows.is_empty();
         if !collapsed {
             if self.show_volume
                 && !self
@@ -998,6 +1009,30 @@ impl<'a> Legend<'a> {
                         }
                     }
                 }
+            }
+            for rows in drawing_rows {
+                if self.show_indicator_titles
+                    && let Some(row) = rows.first()
+                {
+                    layout.text(
+                        l10n::text(ui.ctx(), &row.study),
+                        theme.text.ohlc,
+                        colors.text,
+                        bounds.width(),
+                    );
+                }
+                if self.show_indicator_values {
+                    for value in rows {
+                        layout.text(
+                            value.formatted_value(),
+                            theme.text.ohlc,
+                            value.color,
+                            bounds.width(),
+                        );
+                    }
+                }
+                layout.new_row();
+                layout.pos.y += 4.0;
             }
         }
         if has_rows {

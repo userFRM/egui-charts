@@ -109,7 +109,7 @@ pub struct IndicatorDialog {
 /// A study chosen in the browser that waits for its confirmed inputs.
 struct Pending {
     study: Box<dyn Indicator>,
-    /// The study's confirmed inputs, as edited in the prompt.
+    /// The study's inputs, the confirmed ones as edited in the prompt.
     inputs: Vec<StudyInput>,
     /// The dialog opened for the prompt and closes when it ends.
     close: bool,
@@ -1067,6 +1067,8 @@ impl IndicatorDialog {
     /// unknown. A study with [confirmed](StudyInput::confirmed) inputs is not returned yet: the
     /// dialog opens on a prompt for them, and [`show`](Self::show) returns the study as
     /// [`IndicatorDialogAction::AddIndicator`] once they are confirmed. Cancelling adds nothing.
+    /// The prompt asks only for the inputs that their [condition](StudyInput::shown_when) shows,
+    /// and a study whose confirmed inputs are all hidden is returned at once.
     pub fn add(&mut self, id: &str) -> Option<IndicatorDialogAction> {
         self.source_error = None;
         if self.full {
@@ -1082,12 +1084,8 @@ impl IndicatorDialog {
                 return None;
             }
         }
-        let inputs: Vec<_> = study
-            .inputs()
-            .into_iter()
-            .filter(|input| input.confirm)
-            .collect();
-        if !inputs.is_empty() {
+        let inputs = study.inputs();
+        if inputs.iter().any(|input| is_asked(input, &inputs)) {
             self.pending = Some(Pending {
                 study,
                 inputs,
@@ -1110,7 +1108,7 @@ impl IndicatorDialog {
 
     /// The prompt for the chosen study's confirmed inputs, in place of the list. Add is offered
     /// once every confirmed symbol input that is left empty can read the chart, that is once one
-    /// of them names a symbol.
+    /// of them names a symbol, and while the study accepts every text shown.
     fn draw_prompt(&mut self, ui: &mut Ui, theme: &Theme) -> IndicatorDialogAction {
         let Some(pending) = &mut self.pending else {
             return IndicatorDialogAction::None;
@@ -1119,34 +1117,49 @@ impl IndicatorDialog {
         ui.add_space(theme.spacing.lg);
         let zones = crate::ui::timeframe_toolbar::default_time_zones();
         FormGrid::new("confirm_inputs").show(ui, |ui| {
-            for input in &mut pending.inputs {
-                crate::ui::strategy_report::inputs::show_input(ui, input, &[], &zones, None);
+            for at in 0..pending.inputs.len() {
+                // As in the settings dialog, an input its condition hides keeps its value.
+                if is_asked(&pending.inputs[at], &pending.inputs) {
+                    let error = pending.inputs[at].text_error(&pending.inputs);
+                    let input = &mut pending.inputs[at];
+                    crate::ui::strategy_report::inputs::show_input(
+                        ui,
+                        input,
+                        &[],
+                        &zones,
+                        error.as_deref(),
+                    );
+                }
             }
         });
         let mut symbols = pending
             .inputs
             .iter()
+            .filter(|input| is_asked(input, &pending.inputs))
             .filter_map(|input| match &input.value {
                 InputValue::Symbol(symbol) => Some(symbol),
                 _ => None,
             })
             .peekable();
         let named = symbols.peek().is_none() || symbols.any(|symbol| !symbol.trim().is_empty());
+        let refused = pending.inputs.iter().any(|input| {
+            is_asked(input, &pending.inputs) && input.text_error(&pending.inputs).is_some()
+        });
+        let ready = !self.full && named && !refused;
         let (add, cancel) = DialogFooter::new("Add")
             .secondary("Cancel")
-            .primary_enabled(!self.full && named)
+            .primary_enabled(ready)
             .show(ui);
         if cancel {
             self.cancel_prompt();
             return IndicatorDialogAction::None;
         }
-        if !add || self.full || !named {
+        if !add || !ready {
             return IndicatorDialogAction::None;
         }
-        for input in &pending.inputs {
+        for input in pending.inputs.iter().filter(|input| input.confirm) {
             let value = match &input.value {
                 InputValue::Symbol(symbol) => InputValue::Symbol(symbol.trim().to_owned()),
-                InputValue::Text(text) => InputValue::Text(text.trim().to_owned()),
                 value => value.clone(),
             };
             if let Err(error) = pending.study.set_input(&input.id, value) {
@@ -1163,6 +1176,19 @@ impl IndicatorDialog {
         }
         IndicatorDialogAction::AddIndicator(study)
     }
+}
+
+/// Whether the add prompt asks for `input`, one of the study's `inputs`: a confirmed input
+/// while its condition holds, or, as in the settings dialog, while the study refuses its text,
+/// unless it is never shown.
+fn is_asked(input: &StudyInput, inputs: &[StudyInput]) -> bool {
+    input.confirm
+        && (input.is_shown(inputs)
+            || (input.text_error(inputs).is_some()
+                && input
+                    .shown_when
+                    .as_ref()
+                    .is_some_and(|(_, choices)| !choices.is_empty())))
 }
 
 #[cfg(test)]
@@ -2686,6 +2712,254 @@ mod tests {
         harness.run();
         let (dialog, added) = harness.state();
         assert!(added.is_empty() && !dialog.is_open(), "Cancel adds nothing");
+    }
+
+    /// The prompt adds confirmed Text inputs exactly as shown, spaces and whitespace-only values
+    /// included, as the settings dialog applies them, while a typed symbol is still trimmed.
+    #[test]
+    fn prompt_adds_text_inputs_as_shown_and_trims_symbols() {
+        use crate::studies::{CustomIndicator, IndicatorValue};
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut factory = IndicatorFactory::new();
+        factory.register("Captions", || {
+            let text = |id: &str, text: &str| {
+                StudyInput::new(id, id, InputValue::Text(text.into()), InputKind::Text).confirmed()
+            };
+            let symbol = StudyInput::new(
+                "Symbol",
+                "Symbol",
+                InputValue::Symbol(String::new()),
+                InputKind::Symbol,
+            )
+            .confirmed();
+            let study = CustomIndicator::new("Captions", |_| Vec::new())
+                .with_inputs(
+                    vec![text("Padded", " padded "), text("Blank", "   "), symbol],
+                    |bars, _, _, _| vec![IndicatorValue::Single(0.0); bars.len()],
+                )
+                .unwrap();
+            Box::new(study)
+        });
+        let theme = Theme::light();
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(640.0, 640.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, (dialog, added): &mut (IndicatorDialog, Vec<Vec<StudyInput>>)| {
+                    if let IndicatorDialogAction::AddIndicator(study) =
+                        dialog.show(ui.ctx(), &theme)
+                    {
+                        added.push(study.inputs());
+                    }
+                },
+                (IndicatorDialog::new().with_factory(factory), Vec::new()),
+            );
+        assert!(
+            harness.state_mut().0.add("Captions").is_none(),
+            "asks first"
+        );
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::TextInput, "Symbol")
+            .focus();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::TextInput, "Symbol")
+            .type_text(" MSFT ");
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, "Add").click();
+        harness.run();
+        let added = &harness.state().1;
+        assert_eq!(added.len(), 1, "Add adds the study");
+        let value = |id: &str| {
+            added[0]
+                .iter()
+                .find(|input| input.id == id)
+                .map(|input| input.value.clone())
+        };
+        assert_eq!(value("Padded"), Some(InputValue::Text(" padded ".into())));
+        assert_eq!(value("Blank"), Some(InputValue::Text("   ".into())));
+        assert_eq!(value("Symbol"), Some(InputValue::Symbol("MSFT".into())));
+    }
+
+    /// The prompt asks for a confirmed input only while its condition holds against the study's
+    /// inputs, the prompt's own edits included, and a study whose confirmed inputs are all
+    /// hidden is added at once with their values kept.
+    #[test]
+    fn prompt_asks_only_for_inputs_their_condition_shows() {
+        use crate::studies::{CustomIndicator, IndicatorValue};
+        use egui_kittest::{Harness, kittest::Queryable};
+        let conditional = |asks_switch: bool| {
+            let mut factory = IndicatorFactory::new();
+            factory.register("Conditional", move || {
+                let switch = StudyInput::new(
+                    "enabled",
+                    "Enabled",
+                    InputValue::Toggle(false),
+                    InputKind::Toggle,
+                );
+                let caption = StudyInput::new(
+                    "caption",
+                    "Caption",
+                    InputValue::Text("base".into()),
+                    InputKind::Text,
+                )
+                .shown_when("enabled", [1])
+                .confirmed();
+                let switch = if asks_switch {
+                    switch.confirmed()
+                } else {
+                    switch
+                };
+                let study = CustomIndicator::new("Conditional", |_| Vec::new())
+                    .with_inputs(vec![switch, caption], |bars, _, _, _| {
+                        vec![IndicatorValue::Single(0.0); bars.len()]
+                    })
+                    .unwrap();
+                Box::new(study)
+            });
+            IndicatorDialog::new().with_factory(factory)
+        };
+        let value = |inputs: &[StudyInput], id: &str| {
+            inputs
+                .iter()
+                .find(|input| input.id == id)
+                .map(|input| input.value.clone())
+        };
+        // The only confirmed input is hidden while `enabled` is off: nothing to ask for.
+        let mut dialog = conditional(false);
+        let Some(IndicatorDialogAction::AddIndicator(study)) = dialog.add("Conditional") else {
+            panic!("a study with only hidden confirmed inputs is added at once");
+        };
+        assert!(!dialog.is_open(), "no prompt opens");
+        let inputs = study.inputs();
+        assert_eq!(
+            value(&inputs, "caption"),
+            Some(InputValue::Text("base".into()))
+        );
+        // With the switch asked for too, the caption appears once it is switched on.
+        let theme = Theme::light();
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(640.0, 640.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, (dialog, added): &mut (IndicatorDialog, Vec<Vec<StudyInput>>)| {
+                    if let IndicatorDialogAction::AddIndicator(study) =
+                        dialog.show(ui.ctx(), &theme)
+                    {
+                        added.push(study.inputs());
+                    }
+                },
+                (conditional(true), Vec::new()),
+            );
+        assert!(
+            harness.state_mut().0.add("Conditional").is_none(),
+            "asks first"
+        );
+        harness.run();
+        assert!(
+            harness
+                .query_by_role_and_label(Role::TextInput, "Caption")
+                .is_none(),
+            "hidden while Enabled is off"
+        );
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Enabled")
+            .click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::TextInput, "Caption")
+            .click();
+        harness.run();
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness
+            .get_by_role_and_label(Role::TextInput, "Caption")
+            .type_text("edited");
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, "Add").click();
+        harness.run();
+        let added = &harness.state().1;
+        assert_eq!(added.len(), 1, "Add adds the study");
+        assert_eq!(value(&added[0], "enabled"), Some(InputValue::Toggle(true)));
+        assert_eq!(
+            value(&added[0], "caption"),
+            Some(InputValue::Text("edited".into()))
+        );
+    }
+
+    /// The prompt shows why the study refuses a confirmed text and offers Add only once the text
+    /// is corrected, as the settings dialog does.
+    #[test]
+    fn prompt_adds_a_refused_text_only_once_it_is_corrected() {
+        use crate::studies::{CustomIndicator, IndicatorValue};
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+        const REASON: &str = "Use no exclamation marks.";
+        let mut factory = IndicatorFactory::new();
+        factory.register("Checked", || {
+            let caption = StudyInput::new(
+                "caption",
+                "Caption",
+                InputValue::Text("good".into()),
+                InputKind::Text,
+            )
+            .with_text_validator(|text, _| {
+                if text.contains('!') {
+                    Err(REASON.into())
+                } else {
+                    Ok(())
+                }
+            })
+            .confirmed();
+            let study = CustomIndicator::new("Checked", |_| Vec::new())
+                .with_inputs(vec![caption], |bars, _, _, _| {
+                    vec![IndicatorValue::Single(0.0); bars.len()]
+                })
+                .unwrap();
+            Box::new(study)
+        });
+        let theme = Theme::light();
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(640.0, 640.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, (dialog, added): &mut (IndicatorDialog, Vec<Vec<StudyInput>>)| {
+                    if let IndicatorDialogAction::AddIndicator(study) =
+                        dialog.show(ui.ctx(), &theme)
+                    {
+                        added.push(study.inputs());
+                    }
+                },
+                (IndicatorDialog::new().with_factory(factory), Vec::new()),
+            );
+        assert!(harness.state_mut().0.add("Checked").is_none(), "asks first");
+        harness.run();
+        for (typed, refused) in [("bad!", true), ("fine", false)] {
+            harness
+                .get_by_role_and_label(Role::TextInput, "Caption")
+                .click();
+            harness.run();
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            harness
+                .get_by_role_and_label(Role::TextInput, "Caption")
+                .type_text(typed);
+            harness.run();
+            assert_eq!(harness.query_by_label(REASON).is_some(), refused, "{typed}");
+            let add = harness.get_by_role_and_label(Role::Button, "Add");
+            assert_eq!(add.accesskit_node().is_disabled(), refused, "{typed}");
+            add.click();
+            harness.run();
+            let added = std::mem::take(&mut harness.state_mut().1);
+            let caption = added.iter().flatten().find(|input| input.id == "caption");
+            let expected = (!refused).then(|| InputValue::Text(typed.into()));
+            assert_eq!(
+                caption.map(|input| input.value.clone()),
+                expected,
+                "{typed}"
+            );
+        }
     }
 
     /// The light chooser has distinct hint inks; other palettes keep their supplied roles.

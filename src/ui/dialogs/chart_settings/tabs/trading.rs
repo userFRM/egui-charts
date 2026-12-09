@@ -70,14 +70,7 @@ impl SettingsDialog {
             &self.execution_sounds,
             &mut self.sound_preview,
         );
-        ui.horizontal(|ui| {
-            ui.set_min_height(42.0);
-            ui.label(
-                RichText::new(l10n::text(ui.ctx(), "Notifications"))
-                    .size(ui.active_theme().text.title)
-                    .color(text),
-            );
-            ui.add_space((TRADING_LABEL_WIDTH - ui.min_rect().width()).max(0.0));
+        trading_row(ui, "Notifications", text, |ui| {
             let level = &mut trading.notifications;
             styled_dropdown(
                 ui,
@@ -90,12 +83,14 @@ impl SettingsDialog {
                         ui.selectable_value(level, option, l10n::text(ui.ctx(), option.label()));
                     }
                 },
-            );
+            )
+            .accessible_name(l10n::text(ui.ctx(), "Notifications"));
         });
         ui.add_space(ui.active_theme().spacing.sm);
 
         ui.add_space(theme.spacing.xxxl);
         self.draw_section_header(ui, "APPEARANCE", theme);
+        let pips = self.pips_offered;
         let trading = &mut self.settings.trading;
         styled_checkbox(ui, &mut trading.bid_ask_labels, "Bid and ask labels", text);
         styled_checkbox(ui, &mut trading.show_positions, "Positions", text);
@@ -108,7 +103,10 @@ impl SettingsDialog {
                 &mut trading.position_pnl,
                 "Profit & loss",
                 text,
-                |ui| pnl_unit_dropdown(ui, "position_pnl_unit", shown, unit, text),
+                |ui| {
+                    let name = "Profit & loss unit";
+                    pnl_unit_dropdown(ui, "position_pnl_unit", name, shown, pips, unit, text)
+                },
             );
             trading_option(
                 ui,
@@ -129,18 +127,47 @@ impl SettingsDialog {
                 &mut trading.bracket_pnl,
                 "Brackets profit & loss",
                 text,
-                |ui| pnl_unit_dropdown(ui, "bracket_pnl_unit", shown, unit, text),
+                |ui| {
+                    let name = "Brackets profit & loss unit";
+                    pnl_unit_dropdown(ui, "bracket_pnl_unit", name, shown, pips, unit, text)
+                },
             );
         });
         styled_checkbox(ui, &mut trading.extend_lines, "Extend lines left", text);
-        ui.horizontal(|ui| {
-            ui.set_min_height(42.0);
-            ui.label(
-                RichText::new(l10n::text(ui.ctx(), "Label alignment"))
-                    .size(ui.active_theme().text.title)
-                    .color(text),
-            );
-            ui.add_space((TRADING_LABEL_WIDTH - ui.min_rect().width()).max(0.0));
+        trading_row(ui, "Line width", text, |ui| {
+            ui.add(
+                egui::DragValue::new(&mut trading.line_width)
+                    .range(1.0..=4.0)
+                    .clamp_existing_to_range(false)
+                    .speed(0.5)
+                    .suffix(l10n::text(ui.ctx(), " px")),
+            )
+            .accessible_name(l10n::text(ui.ctx(), "Line width"));
+        });
+        ui.add_enabled_ui(!trading.extend_lines, |ui| {
+            trading_row(ui, "Line length", text, |ui| {
+                // Edited as a percentage of the chart width, stored as a share.
+                let mut percent = trading.line_length * 100.0;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut percent)
+                            .range(0.0..=100.0)
+                            .clamp_existing_to_range(false)
+                            .speed(1.0)
+                            .suffix(" %"),
+                    )
+                    .accessible_name(l10n::text(ui.ctx(), "Line length"))
+                    .on_hover_text(l10n::text(
+                        ui.ctx(),
+                        "Share of the chart width from the right edge; 0 % starts lines at their labels",
+                    ))
+                    .changed()
+                {
+                    trading.line_length = percent / 100.0;
+                }
+            });
+        });
+        trading_row(ui, "Label alignment", text, |ui| {
             let alignment = &mut trading.label_alignment;
             use crate::chart::TradingLabelAlignment::{Center, Left, Right};
             let label = match alignment {
@@ -152,7 +179,8 @@ impl SettingsDialog {
                 for (option, label) in [(Left, "Left"), (Center, "Center"), (Right, "Right")] {
                     ui.selectable_value(alignment, option, l10n::text(ui.ctx(), label));
                 }
-            });
+            })
+            .accessible_name(l10n::text(ui.ctx(), "Label alignment"));
         });
         ui.add_space(ui.active_theme().spacing.sm);
         styled_checkbox(
@@ -316,13 +344,138 @@ fn sound_controls(
     });
 }
 
-/// The profit and loss unit dropdown of a Trading tab row, enabled while `shown`.
-fn pnl_unit_dropdown(ui: &mut Ui, id: &str, shown: bool, unit: &mut PnlUnit, text_color: Color32) {
+/// A Trading tab row: `label`, then `add_contents` in the column of the tab's controls.
+fn trading_row(ui: &mut Ui, label: &str, text_color: Color32, add_contents: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(42.0);
+        ui.label(
+            RichText::new(l10n::text(ui.ctx(), label))
+                .size(ui.active_theme().text.title)
+                .color(text_color),
+        );
+        ui.add_space((TRADING_LABEL_WIDTH - ui.min_rect().width()).max(0.0));
+        add_contents(ui);
+    });
+}
+
+/// The profit and loss unit dropdown of a Trading tab row, named `name` for screen readers and
+/// enabled while `shown`. Pips is listed with `pips`, for an instrument with a pip size, or
+/// while it is the chosen unit.
+fn pnl_unit_dropdown(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    shown: bool,
+    pips: bool,
+    unit: &mut PnlUnit,
+    text_color: Color32,
+) {
+    let pips = pips || *unit == PnlUnit::Pips;
     ui.add_enabled_ui(shown, |ui| {
         styled_dropdown(ui, id, 140.0, text_color, unit.label(), |ui| {
-            for option in PnlUnit::ALL {
+            for option in PnlUnit::ALL
+                .into_iter()
+                .filter(|o| pips || *o != PnlUnit::Pips)
+            {
                 ui.selectable_value(unit, option, l10n::text(ui.ctx(), option.label()));
             }
-        });
+        })
+        .accessible_name(l10n::text(ui.ctx(), name));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::chart::PnlUnit;
+    use crate::model::Instrument;
+    use crate::theme::Theme;
+    use crate::ui::dialogs::chart_settings::SettingsDialog;
+    use crate::ui::top_toolbar::components::settings_menu::{SettingsAction, SettingsTab};
+    use crate::widget::settings::ChartSettingsState;
+    use egui::accesskit::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    /// Pips is a unit choice only for an instrument with a pip size, whether the host previews on
+    /// the chart or passes the instrument, and the line width and length rows reach Ok.
+    #[test]
+    fn pips_follow_the_instrument_and_line_rows_apply() {
+        for (preview, pip) in [
+            (true, Some(0.0001)),
+            (true, None),
+            (false, Some(0.0001)),
+            (false, None),
+        ] {
+            let mut instrument = Instrument::new("EURUSD");
+            instrument.pip_size = pip;
+            let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+            chart.set_instrument(Some(instrument.clone()));
+            let mut settings = ChartSettingsState::from_chart(&chart);
+            settings.trading.extend_lines = false;
+            let mut dialog = SettingsDialog::new();
+            if !preview {
+                dialog.set_feed_capabilities(None, Some(&instrument));
+            }
+            dialog.open(settings);
+            dialog.active_tab = SettingsTab::Trading;
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(1440.0, 900.0))
+                .with_context_setup(|ctx| {
+                    egui_extras::install_image_loaders(ctx);
+                    crate::theme::apply_to_egui(ctx, &Theme::light());
+                })
+                .build_ui_state(
+                    move |ui, (dialog, chart, action): &mut (SettingsDialog, crate::Chart, _)| {
+                        let next = if preview {
+                            dialog.show_preview_for_chart(ui.ctx(), &Theme::light(), chart)
+                        } else {
+                            dialog.show(ui.ctx(), &Theme::light())
+                        };
+                        if !matches!(next, SettingsAction::None) {
+                            *action = next;
+                        }
+                    },
+                    (dialog, chart, SettingsAction::None),
+                );
+            harness.run();
+            harness
+                .get_by_role_and_label(Role::ComboBox, "Profit & loss unit")
+                .click();
+            harness.run();
+            let case = format!("preview {preview}, pip {pip:?}");
+            assert_eq!(
+                harness.query_by_label("Pips").is_some(),
+                pip.is_some(),
+                "{case}"
+            );
+            if pip.is_none() {
+                continue;
+            }
+            harness.get_by_label("Pips").click();
+            harness.run();
+            harness
+                .get_by_role_and_label(Role::SpinButton, "Line width")
+                .set_value_accesskit(2.0);
+            harness.run();
+            harness
+                .get_by_role_and_label(Role::SpinButton, "Line length")
+                .set_value_accesskit(50.0);
+            harness.run();
+            harness.get_by_label("Ok").click();
+            harness.run();
+            let SettingsAction::Apply(applied) = &harness.state().2 else {
+                panic!("{case}: Ok applies the settings");
+            };
+            let trading = &applied.trading;
+            assert_eq!(
+                (
+                    trading.position_pnl_unit,
+                    trading.line_width,
+                    trading.line_length
+                ),
+                (PnlUnit::Pips, 2.0, 0.5),
+                "{case}"
+            );
+        }
+    }
 }
