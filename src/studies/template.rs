@@ -838,16 +838,31 @@ impl StudyTemplate {
                 }
             }
             // Sessions were only highlighted before they could be boxed and named, drew solid open,
-            // close and average lines before those had styles, and edged their boxes, with no band
+            // close and average lines before those had styles, edged their boxes, with no band
             // between the open and the close and a separate average line switch, before boxes were
-            // tints.
+            // tints, and opened without ranges, averages and lines, with a switch for each line and
+            // full-height backgrounds, before they drew as usual.
             "Trading Sessions"
                 if !has("boxes")
                     || !has("open_line_style")
-                    || (declares("legacy_style") && !has("legacy_style")) =>
+                    || (declares("legacy_style") && !has("legacy_style"))
+                    || (declares("separate_lines") && !has("separate_lines"))
+                    || (declares("backgrounds") && !has("backgrounds")) =>
             {
                 if !has("boxes") {
                     for id in ["boxes", "name_labels"] {
+                        template
+                            .inputs
+                            .push((id.to_owned(), InputValue::Toggle(false)));
+                    }
+                }
+                for id in [
+                    "range_labels",
+                    "average_labels",
+                    "open_lines",
+                    "close_lines",
+                ] {
+                    if declares(id) && !has(id) {
                         template
                             .inputs
                             .push((id.to_owned(), InputValue::Toggle(false)));
@@ -858,10 +873,12 @@ impl StudyTemplate {
                         template.inputs.push((id.to_owned(), InputValue::Choice(0)));
                     }
                 }
-                if declares("legacy_style") && !has("legacy_style") {
-                    template
-                        .inputs
-                        .push(("legacy_style".to_owned(), InputValue::Toggle(true)));
+                for id in ["legacy_style", "separate_lines", "backgrounds"] {
+                    if declares(id) && !has(id) {
+                        template
+                            .inputs
+                            .push((id.to_owned(), InputValue::Toggle(true)));
+                    }
                 }
             }
             // Older profiles keep their midpoint, volume shading, extreme single prints and layers.
@@ -3891,6 +3908,17 @@ mod tests {
             if let Some(offset) = inputs.iter().find(|input| input.id == "plot_offset") {
                 assert_eq!(offset.value, InputValue::Integer(0), "{}", saved.name);
             }
+            // Sessions saved with a switch for each line and full-height backgrounds keep both.
+            if saved.name == "Trading Sessions" {
+                for id in ["separate_lines", "backgrounds"] {
+                    let input = inputs.iter().find(|input| input.id == id);
+                    assert_eq!(
+                        input.map(|input| &input.value),
+                        Some(&InputValue::Toggle(true)),
+                        "{id}"
+                    );
+                }
+            }
             let mut expected = saved.settings.clone();
             if saved.name == "PSAR" {
                 expected.plots.truncate(1);
@@ -4344,17 +4372,24 @@ mod tests {
             ),
             // Session lines were solid before they had styles; saved styles restore as saved.
             // Sessions saved before boxes were tints keep their edges, no band and a separate
-            // average line switch.
+            // average line switch, and every earlier save keeps its labels, its switch for each
+            // line and its full-height backgrounds.
             (
                 "Trading Sessions",
                 vec![("show [0]", Toggle(true))],
                 vec![
                     ("boxes", Toggle(false)),
                     ("name_labels", Toggle(false)),
+                    ("range_labels", Toggle(false)),
+                    ("average_labels", Toggle(false)),
+                    ("open_lines", Toggle(false)),
+                    ("close_lines", Toggle(false)),
                     ("open_line_style", Choice(0)),
                     ("close_line_style", Choice(0)),
                     ("average_line_style", Choice(0)),
                     ("legacy_style", Toggle(true)),
+                    ("separate_lines", Toggle(true)),
+                    ("backgrounds", Toggle(true)),
                 ],
             ),
             (
@@ -4364,6 +4399,8 @@ mod tests {
                     ("boxes", Toggle(true)),
                     ("name_labels", Toggle(true)),
                     ("legacy_style", Toggle(true)),
+                    ("separate_lines", Toggle(true)),
+                    ("backgrounds", Toggle(true)),
                 ],
             ),
             (
@@ -4379,6 +4416,8 @@ mod tests {
                     ("close_line_style", Choice(1)),
                     ("average_line_style", Choice(2)),
                     ("legacy_style", Toggle(true)),
+                    ("separate_lines", Toggle(true)),
+                    ("backgrounds", Toggle(true)),
                 ],
             ),
             (
@@ -4389,8 +4428,20 @@ mod tests {
                     ("close_line_style", Choice(1)),
                     ("average_line_style", Choice(2)),
                     ("legacy_style", Toggle(false)),
+                    ("range_labels", Toggle(false)),
+                    ("average_labels", Toggle(false)),
+                    ("open_lines", Toggle(true)),
+                    ("close_lines", Toggle(false)),
                 ],
-                vec![("legacy_style", Toggle(false))],
+                vec![
+                    ("legacy_style", Toggle(false)),
+                    ("range_labels", Toggle(false)),
+                    ("average_labels", Toggle(false)),
+                    ("open_lines", Toggle(true)),
+                    ("close_lines", Toggle(false)),
+                    ("separate_lines", Toggle(true)),
+                    ("backgrounds", Toggle(true)),
+                ],
             ),
             // Saved before the midpoint had a setting, when every profile drew it, and before the
             // volume profile had settings, when its rows were shaded by the TPO value area.

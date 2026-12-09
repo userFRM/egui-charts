@@ -1,25 +1,27 @@
 //! Trading Sessions
 //!
-//! Highlights the bars that open within each of up to three trading sessions, by default the
+//! Marks the bars that open within each of up to three trading sessions, by default the
 //! regular hours of the Tokyo, London and New York stock exchanges, the Asian, European and
 //! North American sessions, each in its own exchange time zone so daylight saving shifts the
-//! highlight with the session. A session without a time zone follows the time zone of the
+//! marks with the session. A session without a time zone follows the time zone of the
 //! symbol's exchange, or UTC without one.
 //!
 //! # Calculation
 //! A bar belongs to a session when its open time, read in the session's time zone, lies in
 //! `[start, end)`. A session whose end is at or before its start runs overnight, from the
 //! start to the end on the next day; one whose end equals its start lasts the whole day.
-//! Each session is a background plot, 1 on the bars in the session and without a value
-//! elsewhere. Sessions apply on every day; markets without weekend bars have no weekend
-//! highlight. Like any session highlight it needs intraday bars: on intervals of a day or
-//! longer the study has no value.
+//! Sessions apply on every day; markets without weekend bars have no weekend sessions. Like any
+//! session study it needs intraday bars: on intervals of a day or longer it draws nothing and
+//! shows a notice that it works on intraday intervals only.
 //!
-//! Each session can be drawn as a box from its high to its low, tinted in the session colour,
-//! labelled below it with its name, range (in ticks of the symbol's tick size, or high minus low
-//! without one) and average price (the mean of its closes), and crossed by lines at its open and
-//! close, dashed by default, with the band between them tinted again while both show, and at its
-//! average price, dotted by default, which shows with the average price label. Lines and labels
+//! By default each session is drawn as a box from its high to its low, tinted in the session
+//! colour, labelled below it with its name, range (in ticks of the symbol's tick size, or high
+//! minus low without one) and average price (the mean of its closes), and crossed by lines at its
+//! open and close, dashed by default and shown by one switch, with the band between them tinted
+//! again while both show, and at its average price, dotted by default, which shows with the
+//! average price label. With Show session backgrounds on, each session is also a background
+//! plot, 1 on the bars in the session and without a value elsewhere, tinting the full height of
+//! the pane; off, as by default, the outputs hold no values. Lines and labels
 //! take the session colour at full opacity. An overnight session is one session across midnight,
 //! and one lasting the whole day ends at its start time. Bars with a price that is not finite do
 //! not count.
@@ -35,7 +37,7 @@
 //!     .into_iter()
 //!     .map(|h| Bar::new(Utc.with_ymd_and_hms(2024, 1, 15, h, 0, 0).unwrap(), 1.0, 1.0, 1.0, 1.0, 1.0))
 //!     .collect();
-//! let mut sessions = TradingSessions::new();
+//! let mut sessions = TradingSessions::new().with_backgrounds(true);
 //! sessions.calculate(&bars);
 //! assert_eq!(sessions.values().value(0, 0), Some(1.0));
 //! assert_eq!(sessions.values().value(1, 0), None);
@@ -52,7 +54,7 @@ use chrono::{NaiveDate, NaiveTime, TimeDelta, Timelike};
 use egui::Color32;
 use std::ops::Range;
 
-/// Background highlight of up to three trading sessions on intraday charts.
+/// Boxes, labels and lines of up to three trading sessions on intraday charts.
 ///
 /// The chart supplies its interval through [`Indicator::set_bar_clock`]; without it every
 /// bar is treated as intraday.
@@ -80,6 +82,11 @@ pub struct TradingSessions {
     open_lines: bool,
     close_lines: bool,
     average_lines: bool,
+    /// Whether the open and close lines keep a switch each, as studies saved before the two were
+    /// one do.
+    separate_lines: bool,
+    /// Whether each session also tints the full height of the pane over its bars.
+    backgrounds: bool,
     /// Whether the study keeps the look of studies saved before boxes were tints: edged boxes,
     /// no band between the open and the close, and an average line with its own switch.
     legacy_style: bool,
@@ -172,11 +179,13 @@ impl TradingSessions {
             visible: true,
             boxes: true,
             name_labels: true,
-            range_labels: false,
-            average_labels: false,
-            open_lines: false,
-            close_lines: false,
+            range_labels: true,
+            average_labels: true,
+            open_lines: true,
+            close_lines: true,
             average_lines: false,
+            separate_lines: false,
+            backgrounds: false,
             legacy_style: false,
             open_style: LineStyle::Dashed,
             close_style: LineStyle::Dashed,
@@ -228,10 +237,17 @@ impl TradingSessions {
         self
     }
 
+    /// Whether each session also tints the full height of the pane over its bars, its output
+    /// holding 1 on them. Off by default: the outputs then hold no values.
+    pub fn with_backgrounds(mut self, backgrounds: bool) -> Self {
+        self.backgrounds = backgrounds;
+        self
+    }
+
     /// Which labels each session carries below its box: its name (on by default), its range
     /// (its height in ticks of the instrument's tick size, or high minus low without one) and its
     /// average price, the mean of its closes, which also draws the session's average line, dotted
-    /// unless its style input chooses another pattern.
+    /// unless its style input chooses another pattern. All three on by default.
     pub fn with_labels(mut self, names: bool, ranges: bool, averages: bool) -> Self {
         self.name_labels = names;
         self.range_labels = ranges;
@@ -240,14 +256,17 @@ impl TradingSessions {
     }
 
     /// Which lines cross each session: at its open and its close, dashed unless their style
-    /// inputs choose another pattern, with the band between them tinted while both show.
-    /// `averages` is the separate average line switch of studies restored with `legacy_style`
-    /// on; on other studies the average price of [`with_labels`](Self::with_labels) draws the
-    /// average line. Off by default.
+    /// inputs choose another pattern, with the band between them tinted while both show. Equal
+    /// `opens` and `closes` set the one Show session open and close lines switch; different ones
+    /// keep a switch each, as studies saved before the switches were one do. `averages` is the
+    /// separate average line switch of studies restored with `legacy_style` on; on other studies
+    /// the average price of [`with_labels`](Self::with_labels) draws the average line. On by
+    /// default for the open and close lines.
     pub fn with_lines(mut self, opens: bool, closes: bool, averages: bool) -> Self {
         self.open_lines = opens;
         self.close_lines = closes;
         self.average_lines = averages;
+        self.separate_lines = opens != closes;
         self
     }
 }
@@ -278,10 +297,20 @@ impl TradingSessions {
         }
     }
 
+    /// Whether sessions draw their close line: with the open line, or by its own switch on
+    /// studies saved before the two were one.
+    fn close_line(&self) -> bool {
+        if self.separate_lines {
+            self.close_lines
+        } else {
+            self.open_lines
+        }
+    }
+
     /// Whether the band between each session's open and close is tinted: on new studies, while
     /// both lines show.
     fn bands(&self) -> bool {
-        !self.legacy_style && self.open_lines && self.close_lines
+        !self.legacy_style && self.open_lines && self.close_line()
     }
 
     /// The sessions of `slot` in `data` from bar `first` on, each day's from its start time,
@@ -373,7 +402,7 @@ impl TradingSessions {
         if self.open_lines {
             self.study_zones.push(line(session.open, 9 + session.slot));
         }
-        if self.close_lines {
+        if self.close_line() {
             self.study_zones
                 .push(line(session.close, 12 + session.slot));
         }
@@ -474,7 +503,7 @@ impl TradingSessions {
             self.boxes,
             self.bands(),
             self.open_lines,
-            self.close_lines,
+            self.close_line(),
             self.average_line(),
         ]
         .iter()
@@ -511,7 +540,7 @@ impl TradingSessions {
             // Every bar holds a value for each of the three plots, even a hidden one.
             values.set_value(2, 0, f64::NAN);
         }
-        if self.daily {
+        if self.daily || !self.backgrounds {
             return values;
         }
         for slot in (0..3).filter(|&slot| self.show[slot]) {
@@ -543,13 +572,16 @@ impl Indicator for TradingSessions {
     /// as text, as studies saved them before, are accepted too. The toggles after them apply to
     /// every session; its average price is the mean of its closes. The line styles, in the Style
     /// tab, set the pattern of every session's open, close and average lines. Show session
-    /// average prices also draws each session's average line. Studies saved before boxes were
-    /// tints restore with the hidden `legacy_style` input on: edged boxes, no band and a separate
-    /// Show session average lines switch.
+    /// average prices also draws each session's average line, and Show session open and close
+    /// lines draws both lines; the `close_lines` input is then hidden and has no effect. Show
+    /// session backgrounds tints the full pane height over each session's bars. Studies saved
+    /// before boxes were tints restore with the hidden `legacy_style` input on: edged boxes, no
+    /// band and a separate Show session average lines switch. Studies saved before one switch drew
+    /// both lines restore with the hidden `separate_lines` input on, a switch for each line.
     fn inputs(&self) -> Vec<crate::studies::StudyInput> {
         use crate::studies::{InputKind, InputValue, StudyInput};
         let defaults = Self::default();
-        let mut inputs = Vec::with_capacity(26);
+        let mut inputs = Vec::with_capacity(28);
         for (slot, (lower, upper)) in SLOTS.into_iter().enumerate() {
             let input = |field: &str, label: String, value, default, kind| {
                 StudyInput::new(format!("{field} [{slot}]"), label, value, kind)
@@ -600,6 +632,12 @@ impl Indicator for TradingSessions {
         for (id, label, value, default) in [
             ("boxes", "Show session boxes", self.boxes, defaults.boxes),
             (
+                "backgrounds",
+                "Show session backgrounds",
+                self.backgrounds,
+                defaults.backgrounds,
+            ),
+            (
                 "name_labels",
                 "Show session names",
                 self.name_labels,
@@ -619,7 +657,11 @@ impl Indicator for TradingSessions {
             ),
             (
                 "open_lines",
-                "Show session open lines",
+                if self.separate_lines {
+                    "Show session open lines"
+                } else {
+                    "Show session open and close lines"
+                },
                 self.open_lines,
                 defaults.open_lines,
             ),
@@ -638,8 +680,14 @@ impl Indicator for TradingSessions {
         ] {
             let input = StudyInput::new(id, label, InputValue::Toggle(value), InputKind::Toggle)
                 .with_default(InputValue::Toggle(default));
-            // New studies draw the average line with the average price.
-            inputs.push(if id == "average_lines" && !self.legacy_style {
+            // New studies draw the average line with the average price, and the close line with
+            // the open line.
+            let hidden = match id {
+                "average_lines" => !self.legacy_style,
+                "close_lines" => !self.separate_lines,
+                _ => false,
+            };
+            inputs.push(if hidden {
                 input.shown_when("boxes", Vec::new())
             } else {
                 input
@@ -659,7 +707,11 @@ impl Indicator for TradingSessions {
             (
                 "close_line_style",
                 "Session close line style",
-                "close_lines",
+                if self.separate_lines {
+                    "close_lines"
+                } else {
+                    "open_lines"
+                },
                 self.close_style,
                 defaults.close_style,
             ),
@@ -689,6 +741,17 @@ impl Indicator for TradingSessions {
                 "legacy_style",
                 "Earlier session style",
                 InputValue::Toggle(self.legacy_style),
+                InputKind::Toggle,
+            )
+            .with_default(InputValue::Toggle(false))
+            .shown_when("boxes", Vec::new()),
+        );
+        // Studies saved before one switch drew both lines keep a switch each; never shown.
+        inputs.push(
+            StudyInput::new(
+                "separate_lines",
+                "Separate session open and close switches",
+                InputValue::Toggle(self.separate_lines),
                 InputKind::Toggle,
             )
             .with_default(InputValue::Toggle(false))
@@ -725,6 +788,7 @@ impl Indicator for TradingSessions {
         }
         let option = match id {
             "boxes" => Some(&mut self.boxes),
+            "backgrounds" => Some(&mut self.backgrounds),
             "name_labels" => Some(&mut self.name_labels),
             "range_labels" => Some(&mut self.range_labels),
             "average_labels" => Some(&mut self.average_labels),
@@ -732,6 +796,7 @@ impl Indicator for TradingSessions {
             "close_lines" => Some(&mut self.close_lines),
             "average_lines" => Some(&mut self.average_lines),
             "legacy_style" => Some(&mut self.legacy_style),
+            "separate_lines" => Some(&mut self.separate_lines),
             _ => None,
         };
         if let (Some(option), InputValue::Toggle(on)) = (option, &value) {
@@ -775,7 +840,7 @@ impl Indicator for TradingSessions {
     }
 
     fn desc(&self) -> &str {
-        "Trading Sessions - Background highlight of the Tokyo, London and New York sessions"
+        "Trading Sessions - Boxes, ranges and averages of the Tokyo, London and New York sessions"
     }
 
     /// Session boxes use plots 3 to 5, average lines 6 to 8, open lines 9 to 11, close lines 12 to
@@ -915,6 +980,20 @@ impl Indicator for TradingSessions {
         self.visible = visible;
     }
 
+    /// On daily and longer charts, a notice that sessions show on intraday intervals only.
+    fn table(&self) -> Option<&crate::studies::StudyTable> {
+        static NOTICE: std::sync::LazyLock<crate::studies::StudyTable> =
+            std::sync::LazyLock::new(|| crate::studies::StudyTable {
+                title: "Trading Sessions".to_owned(),
+                columns: vec!["Interval".to_owned()],
+                rows: vec![vec![crate::studies::StudyCell::Text(
+                    "Works on intraday intervals only".to_owned(),
+                )]],
+                ..crate::studies::StudyTable::default()
+            });
+        self.daily.then(|| &*NOTICE)
+    }
+
     // Its labels sit on source bars, which another symbol or interval does not place.
     fn draws_on_other_bars(&self) -> bool {
         false
@@ -1012,7 +1091,7 @@ mod tests {
         ];
         for (slot, (_, upper)) in SLOTS.into_iter().enumerate() {
             for set in [&times, &saved] {
-                let mut sessions = TradingSessions::new();
+                let mut sessions = TradingSessions::new().with_backgrounds(true);
                 for (field, value) in set {
                     let id = format!("{field} [{slot}]");
                     sessions.set_input(&id, value.clone()).unwrap();
@@ -1061,7 +1140,7 @@ mod tests {
                 .map(|i| data[i].time.hour())
                 .collect()
         };
-        let mut sessions = study("Test", 9, 12);
+        let mut sessions = study("Test", 9, 12).with_backgrounds(true);
         sessions
             .set_input("zone [0]", InputValue::TimeZone(String::new()))
             .unwrap();
@@ -1083,7 +1162,7 @@ mod tests {
             assert_eq!(highlighted(&sessions), hours, "{:?}", instrument.time_zone);
         }
 
-        let mut named = study("Test", 9, 12);
+        let mut named = study("Test", 9, 12).with_backgrounds(true);
         assert!(!named.set_instrument(Some(&exchange)));
         named.calculate(&data);
         assert_eq!(highlighted(&named), [9, 10, 11]);
@@ -1137,6 +1216,10 @@ mod tests {
         unboxed
             .set_input("boxes", crate::studies::InputValue::Toggle(false))
             .unwrap();
+        let mut unlined = all();
+        unlined
+            .set_input("open_lines", crate::studies::InputValue::Toggle(false))
+            .unwrap();
         let all_text = "Test\nRange: 4.50\nAvg: 10.83";
         let all_zones = vec![
             square.clone(),
@@ -1149,8 +1232,14 @@ mod tests {
             (
                 "defaults",
                 Box::new(study("Test", 9, 12)),
-                vec![square.clone()],
-                Some("Test"),
+                all_zones.clone(),
+                Some(all_text),
+            ),
+            (
+                "one switch for both lines",
+                Box::new(unlined),
+                vec![square.clone(), mean.clone()],
+                Some(all_text),
             ),
             ("all", Box::new(all()), all_zones.clone(), Some(all_text)),
             (
@@ -1162,8 +1251,8 @@ mod tests {
             (
                 "no box, through the input",
                 Box::new(unboxed),
-                Vec::new(),
-                Some("Test"),
+                vec![band.clone(), open.clone(), close.clone(), mean.clone()],
+                Some(all_text),
             ),
             (
                 "no labels",
@@ -1220,13 +1309,21 @@ mod tests {
             ),
             (
                 "average price only",
-                Box::new(study("Test", 9, 12).with_labels(false, false, true)),
+                Box::new(
+                    study("Test", 9, 12)
+                        .with_labels(false, false, true)
+                        .with_lines(false, false, false),
+                ),
                 vec![square.clone(), mean.clone()],
                 Some("Avg: 10.83"),
             ),
             (
                 "average line switch alone",
-                Box::new(study("Test", 9, 12).with_lines(false, false, true)),
+                Box::new(
+                    study("Test", 9, 12)
+                        .with_labels(true, false, false)
+                        .with_lines(false, false, true),
+                ),
                 vec![square.clone()],
                 Some("Test"),
             ),
@@ -1238,13 +1335,21 @@ mod tests {
             ),
             (
                 "earlier save, average price only",
-                Box::new(legacy(study("Test", 9, 12).with_labels(false, false, true))),
+                Box::new(legacy(
+                    study("Test", 9, 12)
+                        .with_labels(false, false, true)
+                        .with_lines(false, false, false),
+                )),
                 vec![square.clone()],
                 Some("Avg: 10.83"),
             ),
             (
                 "earlier save, average line only",
-                Box::new(legacy(study("Test", 9, 12).with_lines(false, false, true))),
+                Box::new(legacy(
+                    study("Test", 9, 12)
+                        .with_labels(true, false, false)
+                        .with_lines(false, false, true),
+                )),
                 vec![square.clone(), mean.clone()],
                 Some("Test"),
             ),
@@ -1266,10 +1371,49 @@ mod tests {
             }
         }
 
+        // Daily and longer charts draw nothing and say why, until the chart is intraday again.
         let mut daily = all();
-        daily.set_bar_clock(&BarClock::new(crate::model::Timeframe::Day1));
-        daily.calculate(&data);
-        assert!(daily.zones().is_empty() && daily.labels().is_empty());
+        assert!(daily.table().is_none());
+        for timeframe in [
+            crate::model::Timeframe::Day1,
+            crate::model::Timeframe::Week1,
+        ] {
+            daily.set_bar_clock(&BarClock::new(timeframe));
+            daily.calculate(&data);
+            assert!(daily.zones().is_empty() && daily.labels().is_empty());
+            let rows = &daily.table().expect("notice").rows;
+            assert_eq!(
+                *rows,
+                [[crate::studies::StudyCell::Text(
+                    "Works on intraday intervals only".into()
+                )]],
+                "{timeframe}"
+            );
+        }
+        daily.set_bar_clock(&BarClock::new(crate::model::Timeframe::Min5));
+        assert!(daily.table().is_none());
+    }
+
+    /// Session bars tint the full pane height only with their own switch: the outputs hold no
+    /// values by default, and 1 on bars 1 to 3 once it is on, with the same box.
+    #[test]
+    fn session_backgrounds_are_a_switch_of_their_own_off_by_default() {
+        let data = bars(DAY);
+        let mut sessions = study("Test", 9, 12);
+        for (backgrounds, expected) in [
+            (false, [None; 5]),
+            (true, [None, Some(1.0), Some(1.0), Some(1.0), None]),
+        ] {
+            if backgrounds {
+                sessions
+                    .set_input("backgrounds", crate::studies::InputValue::Toggle(true))
+                    .unwrap();
+            }
+            sessions.calculate(&data);
+            let values: Vec<_> = (0..5).map(|i| sessions.values().value(0, i)).collect();
+            assert_eq!(values, expected, "{backgrounds}");
+            assert_eq!(zones(&sessions)[0], (1..4, 13.0, 8.5, 3), "{backgrounds}");
+        }
     }
 
     /// Session bars 1 to 4 across midnight: high 13, low 9 and average 45.6 / 4 = 11.4, which the
@@ -1287,7 +1431,7 @@ mod tests {
             (16, 3, 1.0, 50.0, 1.0, 1.0),
             (16, 22, 20.0, 21.0, 19.0, 20.0),
         ]);
-        let mut night = study("Night", 22, 2).with_labels(true, true, true);
+        let mut night = study("Night", 22, 2).with_lines(false, false, false);
         night.calculate(&data);
         assert_eq!(
             zones(&night),
@@ -1390,6 +1534,8 @@ mod tests {
             })
             .collect();
         let mut sessions = study("First", 8, 16)
+            .with_labels(true, false, false)
+            .with_lines(false, false, false)
             .with_session(1, "Second", time(14), time(21), TimezoneId::utc())
             .with_shown(1, true);
         sessions.calculate(&data[..26]);
@@ -1436,7 +1582,9 @@ mod tests {
     fn a_session_continues_past_a_bar_without_prices() {
         let mut data = bars(DAY);
         let next = data.pop().unwrap();
-        let mut sessions = study("Test", 9, 13);
+        let mut sessions = study("Test", 9, 13)
+            .with_labels(true, false, false)
+            .with_lines(false, false, false);
         data[3] = Bar::whitespace(data[3].time);
         sessions.calculate(&data);
         assert_eq!(zones(&sessions), [(1..3, 13.0, 9.5, 3)]);
@@ -1454,7 +1602,9 @@ mod tests {
         for at in [1, 2] {
             data[at] = Bar::whitespace(data[at].time);
         }
-        let mut sessions = study("Test", 9, 12);
+        let mut sessions = study("Test", 9, 12)
+            .with_labels(true, false, false)
+            .with_lines(false, false, false);
         sessions.calculate(&data);
         assert_eq!(
             zones(&sessions),

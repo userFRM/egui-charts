@@ -8069,6 +8069,7 @@ mod tests {
                     "Performance",
                     "Higher Interval Candles",
                     "Gaps",
+                    "Trading Sessions",
                 ] {
                     let ctx = egui::Context::default();
                     ctx.enable_accesskit();
@@ -8406,6 +8407,11 @@ mod tests {
                             edit_first_fill(&mut app);
                         }
                         "Gaps" => edit_first_fill(&mut app),
+                        "Trading Sessions" => {
+                            act(&mut app, "First session start times", Action::Click, None);
+                            act(&mut app, "09:45", Action::Click, None);
+                            act(&mut app, "Show session backgrounds", Action::Click, None);
+                        }
                         _ => unreachable!(),
                     }
                     act(&mut app, "Apply", Action::Click, None);
@@ -8577,6 +8583,25 @@ mod tests {
                             assert_eq!(study.candle_box(1), Some([13.0, 10.5]));
                         }
                         "Gaps" => {}
+                        // The daily demo chart shows the intraday-only notice.
+                        "Trading Sessions" => {
+                            assert_eq!(
+                                value(&mut app, "start [0]"),
+                                InputValue::TimeOfDay(
+                                    chrono::NaiveTime::from_hms_opt(9, 45, 0).unwrap()
+                                )
+                            );
+                            assert_eq!(value(&mut app, "backgrounds"), InputValue::Toggle(true));
+                            let study = app.chart.indicator_mut(id).unwrap();
+                            assert!(study.table().is_some());
+                            let (_, texts) = frame(&mut app, vec![egui::Event::PointerGone]);
+                            assert!(
+                                texts
+                                    .iter()
+                                    .any(|(text, _)| text == "Works on intraday intervals only"),
+                                "{size:?}"
+                            );
+                        }
                         _ => unreachable!(),
                     }
                     if let Some(before) = styles.take() {
