@@ -153,6 +153,18 @@ pub struct ChartSnapshot {
     /// Raw numeric display settings of the main series; absent in older layouts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_series_display_format: Option<crate::model::SeriesDisplayFormat>,
+    /// The main series' style, as [`Chart::series_style`] gives it for
+    /// [`SeriesId::MAIN`](super::SeriesId::MAIN), without its autoscale function. Non-finite
+    /// price line and base line widths save as 0, which draws no line, and a non-finite click
+    /// tolerance as `f32::MAX` when positive and -1 otherwise, which select alike.
+    /// [`Chart::restore`] takes the alert levels from
+    /// [`main_series_alerts`](Self::main_series_alerts), the display format from
+    /// [`main_series_display_format`](Self::main_series_display_format) and the price line
+    /// colour, and its source, width and pattern where they are set, from
+    /// [`settings`](Self::settings), and keeps the restoring chart's autoscale function.
+    /// Layouts saved before it was recorded restore the defaults of [`SeriesStyle`].
+    #[serde(default)]
+    pub main_series_style: SeriesStyle,
     /// The display settings of the settings dialog, the price scale's mode and margins included.
     pub settings: ChartSettingsState,
     /// Complete appearance settings; absent in version 1 layouts.
@@ -327,6 +339,7 @@ impl Chart {
             })
             .collect();
         let (bar_spacing, right_offset) = self.get_time_scale_state();
+        let main_style = saved_main_style(self.main_series_style.clone());
         let snapshot = ChartSnapshot {
             main_scale: Some(self.main_series_scale),
             symbol: self.symbol.clone(),
@@ -338,8 +351,9 @@ impl Chart {
             chart_type_params: self.chart_type_params.clone(),
             trade_profile_edits: self.trade_profiles.clone(),
             main_series_visible: self.main_series_visible,
-            main_series_alerts: self.main_series_style.alerts,
-            main_series_display_format: saved_style(self.main_series_style.clone()).display_format,
+            main_series_alerts: main_style.alerts,
+            main_series_display_format: main_style.display_format,
+            main_series_style: main_style,
             settings: {
                 let mut settings = ChartSettingsState::from_chart(self);
                 settings.adjust_for_dividends = self.dividend_adjusted();
@@ -435,11 +449,11 @@ impl Chart {
         Ok(snapshot)
     }
 
-    /// Shows what `snapshot` captured: its symbol, interval, chart type, settings, studies,
-    /// added series, panes and view, and its drawings. Studies are built through
-    /// [`StudyTemplate::create`]. Clears undo history and returns the drawings that could not
-    /// be read. Fails without changing the chart for an unknown study, a study source that
-    /// names no study, no plot of it or itself, a series or study id used twice, invalid
+    /// Shows what `snapshot` captured: its symbol, interval, chart type, main series style,
+    /// settings, studies, added series, panes and view, and its drawings. Studies are built
+    /// through [`StudyTemplate::create`]. Clears undo history and returns the drawings that
+    /// could not be read. Fails without changing the chart for an unknown study, a study source
+    /// that names no study, no plot of it or itself, a series or study id used twice, invalid
     /// settings or options, a number that is not finite, session profile merges or splits the
     /// chart does not make, such as a split given twice, or an unreadable drawings document.
     ///
@@ -531,8 +545,15 @@ impl Chart {
         self.set_chart_type_params(snapshot.chart_type_params.clone());
         self.trade_profiles = snapshot.trade_profile_edits.clone();
         self.set_main_series_visible(snapshot.main_series_visible);
-        self.main_series_style.alerts = snapshot.main_series_alerts;
-        self.main_series_style.display_format = snapshot.main_series_display_format;
+        // The chart keeps its autoscale function, which is not saved. The alert levels and
+        // display format have fields of their own, and the settings applied below set the price
+        // line's colour, and its source, width and pattern where they hold them.
+        self.main_series_style = SeriesStyle {
+            autoscale: self.main_series_style.autoscale.take(),
+            alerts: snapshot.main_series_alerts,
+            display_format: snapshot.main_series_display_format,
+            ..snapshot.main_series_style.clone()
+        };
         let mut settings = snapshot.settings.clone();
         // The snapshot's own fields hold the hours, set above.
         settings.extended_hours = None;
@@ -863,6 +884,27 @@ fn saved_style(mut style: SeriesStyle) -> SeriesStyle {
     }
     if !style.base_line_width.is_finite() {
         style.base_line_width = 0.0;
+    }
+    style
+}
+
+/// The main series' style as saved: the finite equivalents of [`saved_style`], a non-finite
+/// price line width as 0, which draws no line, and a non-finite click tolerance as one that
+/// selects alike, without the autoscale function.
+fn saved_main_style(style: SeriesStyle) -> SeriesStyle {
+    let mut style = saved_style(style);
+    style.autoscale = None;
+    if !style.price_line_width.is_finite() {
+        style.price_line_width = 0.0;
+    }
+    if !style.hit_tolerance.is_finite() {
+        // NaN and negative infinity reach no wick, as -1 does; positive infinity reaches every
+        // bar, as f32::MAX does.
+        style.hit_tolerance = if style.hit_tolerance > 0.0 {
+            f32::MAX
+        } else {
+            -1.0
+        };
     }
     style
 }
@@ -2390,6 +2432,178 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The main series' last value label, price line and base line switches, its base line
+    /// colour, width and pattern and its click tolerance come back from a saved layout, into a
+    /// new chart and into a chart with other values, which keeps its own autoscale function. A
+    /// layout saved without them restores the defaults. The alert levels, the display format
+    /// and the price line settings of the dialog keep their own saved fields.
+    #[test]
+    fn layouts_keep_the_main_series_style() {
+        use crate::model::{AutoscaleProvider, LineStyle};
+        use crate::widget::SeriesId;
+        use crate::widget::test_frames::chart;
+        type Fields = (bool, bool, bool, egui::Color32, f32, LineStyle, f32);
+        fn fields(style: &SeriesStyle) -> Fields {
+            (
+                style.last_value_visible,
+                style.price_line_visible,
+                style.base_line_visible,
+                style.base_line_color,
+                style.base_line_width,
+                style.base_line_style,
+                style.hit_tolerance,
+            )
+        }
+        let set = |chart: &mut Chart, values: Fields| {
+            let style = chart.series_style_mut(SeriesId::MAIN).unwrap();
+            (
+                style.last_value_visible,
+                style.price_line_visible,
+                style.base_line_visible,
+                style.base_line_color,
+                style.base_line_width,
+                style.base_line_style,
+                style.hit_tolerance,
+            ) = values;
+        };
+        let saved: Fields = (
+            false,
+            false,
+            false,
+            egui::Color32::GREEN,
+            3.0,
+            LineStyle::Dotted,
+            17.0,
+        );
+        let defaults: Fields = (
+            true,
+            true,
+            true,
+            egui::Color32::from_rgb(0xB2, 0xB5, 0xBE),
+            1.0,
+            LineStyle::Solid,
+            5.0,
+        );
+        assert_eq!(fields(&SeriesStyle::default()), defaults);
+        let mut live = chart(&[10.0], &[11.0]);
+        set(&mut live, saved);
+        let json = SavedLayout::new(ChartLayoutMode::Single, vec![live.snapshot().unwrap()])
+            .to_json()
+            .unwrap();
+        // The same layout as saved before the style was recorded.
+        let mut older: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let written = older["charts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("main_series_style");
+        let older = older.to_string();
+        for (document, expected, name) in [(&json, saved, "saved"), (&older, defaults, "older")] {
+            for reused in [false, true] {
+                let mut restored = chart(&[10.0], &[11.0]);
+                let provider = AutoscaleProvider::new(|_, range| range);
+                if reused {
+                    // Values that differ from both the saved ones and the defaults.
+                    set(
+                        &mut restored,
+                        (
+                            !expected.0,
+                            !expected.1,
+                            !expected.2,
+                            egui::Color32::RED,
+                            2.0,
+                            LineStyle::LargeDashed,
+                            9.0,
+                        ),
+                    );
+                    restored.series_style_mut(SeriesId::MAIN).unwrap().autoscale =
+                        Some(provider.clone());
+                }
+                restored
+                    .restore(&SavedLayout::from_json(document).unwrap().charts[0])
+                    .unwrap();
+                let style = restored.series_style(SeriesId::MAIN).unwrap();
+                assert_eq!(fields(style), expected, "{name}, reused {reused}");
+                assert_eq!(
+                    style.autoscale,
+                    reused.then_some(provider),
+                    "{name}, reused {reused}"
+                );
+            }
+        }
+        assert!(written.is_some(), "the layout records the style");
+
+        // A style that disagrees with the fields holding the alert levels, the display format
+        // and the dialog's price line settings: those fields win.
+        let mut edited: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let saved_chart = &mut edited["charts"][0];
+        saved_chart["main_series_style"]["alerts"]["visible"] = serde_json::json!(false);
+        saved_chart["main_series_style"]["price_line_width"] = serde_json::json!(4.0);
+        saved_chart["main_series_style"]["display_format"] =
+            serde_json::to_value(crate::model::SeriesDisplayFormat::default()).unwrap();
+        assert_eq!(saved_chart["main_series_alerts"]["visible"], true);
+        assert_eq!(
+            saved_chart["settings"]["scales_and_lines"]["price_line_width"],
+            1.0
+        );
+        assert!(saved_chart.get("main_series_display_format").is_none());
+        let mut restored = chart(&[10.0], &[11.0]);
+        restored
+            .restore(&SavedLayout::from_json(&edited.to_string()).unwrap().charts[0])
+            .unwrap();
+        let style = restored.series_style(SeriesId::MAIN).unwrap();
+        assert!(style.alerts.visible);
+        assert_eq!(style.price_line_width, 1.0);
+        assert_eq!(style.display_format, None);
+        assert_eq!(fields(style), saved);
+    }
+
+    /// Non-finite main series price line widths and click tolerances still let the chart save,
+    /// as values that draw and select alike, without changing the live style; finite values
+    /// keep their bits.
+    #[test]
+    fn main_series_style_saves_finite_equivalents() {
+        use crate::widget::SeriesId;
+        use crate::widget::test_frames::chart;
+        let inf = f32::INFINITY;
+        for (width, tolerance, saved_width, saved_tolerance) in [
+            (f32::NAN, f32::NAN, 0.0_f32, -1.0_f32),
+            (inf, inf, 0.0, f32::MAX),
+            (-inf, -inf, 0.0, -1.0),
+            (-0.0, -0.0, -0.0, -0.0),
+            (2.5, -3.0, 2.5, -3.0),
+            (1e30, 1e30, 1e30, 1e30),
+        ] {
+            let mut live = chart(&[10.0], &[11.0]);
+            let style = live.series_style_mut(SeriesId::MAIN).unwrap();
+            style.price_line_width = width;
+            style.hit_tolerance = tolerance;
+            let json = SavedLayout::new(ChartLayoutMode::Single, vec![live.snapshot().unwrap()])
+                .to_json()
+                .unwrap();
+            let style = live.series_style(SeriesId::MAIN).unwrap();
+            assert_eq!(
+                (
+                    style.price_line_width.to_bits(),
+                    style.hit_tolerance.to_bits()
+                ),
+                (width.to_bits(), tolerance.to_bits())
+            );
+            let mut restored = chart(&[10.0], &[11.0]);
+            restored
+                .restore(&SavedLayout::from_json(&json).unwrap().charts[0])
+                .unwrap();
+            let style = restored.series_style(SeriesId::MAIN).unwrap();
+            assert_eq!(
+                (
+                    style.price_line_width.to_bits(),
+                    style.hit_tolerance.to_bits()
+                ),
+                (saved_width.to_bits(), saved_tolerance.to_bits()),
+                "{width} {tolerance}"
+            );
         }
     }
 
