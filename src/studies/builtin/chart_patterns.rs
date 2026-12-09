@@ -6022,8 +6022,12 @@ mod tests {
             }
             bars
         };
+        // Formations in progress, which may share these pivots, are left out.
         let rectangles = |bars: &[Bar]| -> Vec<Formation> {
             found(&mut ChartPatterns::only(FormationKind::Rectangle), bars)
+                .into_iter()
+                .filter(|f| f.status != FormationStatus::InProgress)
+                .collect()
         };
         let up = rectangles(&with(
             &[105.0, 110.0, 100.0, 110.5, 100.5],
