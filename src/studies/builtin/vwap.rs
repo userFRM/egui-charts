@@ -2,7 +2,9 @@
 //!
 //! VWAP is the average price weighted by volume over an anchor period: a trading
 //! session, a calendar period or a host-supplied event. It restarts at the first bar of each period and is
-//! commonly used as an execution benchmark.
+//! commonly used as an execution benchmark. With another study's output as its source, a bar
+//! where that output is missing has no value and the period starts again at the next bar, except
+//! with an event anchor.
 //!
 //! # Interpretation
 //! - Price above VWAP: Bullish bias
@@ -102,6 +104,8 @@ const MAX_EVENTS: usize = 1000;
 
 /// The local date and time of an event anchor in inputs, to the second.
 const EVENT_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+/// The source value given to a bar with prices whose source is missing, to end its period.
+const RESTART: f64 = f64::INFINITY;
 
 fn event_in_zone(text: &str, zone: &TimezoneId) -> Result<DateTime<Utc>, String> {
     let local = NaiveDateTime::parse_from_str(text, EVENT_FORMAT)
@@ -544,92 +548,35 @@ impl Indicator for VolumeWeightedAvgPrice {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
-        let from = from.min(self.values.len()).min(data.len());
-        // The daily rule reads all bars, including those with unusable prices or volume.
-        self.shared = self.shared.filter(|&at| at < from).or_else(|| {
-            (from.max(1)..data.len())
-                .find(|&at| data[at - 1].time.date_naive() == data[at].time.date_naive())
-        });
-        let daily = self.timeframe.map_or(self.shared.is_none(), |tf| {
-            tf.duration_ms() >= Timeframe::Day1.duration_ms()
-        });
-        let from = if daily != self.daily { 0 } else { from };
-        self.daily = daily;
-        let (zone, windows) = self.instrument_session.as_ref().map_or(
-            (&self.time_zone, self.windows.as_slice()),
-            |(zone, windows)| (zone, windows.as_slice()),
-        );
-        let chart_kind = match self.anchor {
-            VwapAnchor::Earnings => Some(EventKind::Earnings),
-            VwapAnchor::Dividends => Some(EventKind::Dividend),
-            VwapAnchor::Splits => Some(EventKind::Split),
-            _ => None,
-        };
-        // Inputs keep the events in the order they were written.
-        let mut events: Vec<_> = if self.anchor == VwapAnchor::Events {
-            self.event_anchors.clone()
-        } else {
-            self.chart_events
-                .iter()
-                .filter(|(kind, _)| Some(*kind) == chart_kind)
-                .map(|(_, time)| *time)
-                .collect()
-        };
-        events.sort_unstable();
-        events.dedup();
-        self.stepper
-            .run(data, from, &mut self.values, |state, bar| {
-                // A bar with a non-finite price or volume has no value and adds nothing, and
-                // no bar has one while the study is hidden on this interval.
-                if (self.hide_daily && daily)
-                    || ![bar.high, bar.low, bar.close, bar.volume]
-                        .iter()
-                        .all(|x| x.is_finite())
-                {
-                    return IndicatorValue::None;
-                }
-                let day = if daily {
-                    bar.time.date_naive()
-                } else {
-                    trading_day(bar.time, zone, windows)
-                };
-                let current = Some(self.anchor.period(day));
-                let events = events.partition_point(|time| *time <= bar.time);
-                // An earnings, dividend or split anchor has no period before its first event.
-                if chart_kind.is_some() && events == 0 {
-                    return IndicatorValue::None;
-                }
-                if current != state.period || events != state.events {
-                    state.events = events;
-                    state.period = current;
-                    state.prices = WeightedPrices::default();
-                }
+        self.run(data, from, false);
+    }
 
-                state.prices.add(bar.typical_price(), bar.volume);
-                // No volume has traded in the period yet, so it has no average.
-                let (Some(vwap), Some(sigma)) = (state.prices.mean(), state.prices.deviation())
-                else {
-                    return IndicatorValue::None;
+    /// Use the aligned source in place of the typical price. A missing or non-finite source on
+    /// a bar with finite prices has no value and starts a new period at the next bar, except
+    /// with an event anchor. A missing source on a bar without finite prices is skipped.
+    fn update_source(&mut self, data: &[Bar], from: usize, source: &[f64]) {
+        let bars: Vec<_> = data
+            .iter()
+            .enumerate()
+            .map(|(at, bar)| {
+                let priced = [bar.open, bar.high, bar.low, bar.close]
+                    .iter()
+                    .all(|price| price.is_finite());
+                let value = match source.get(at).copied().filter(|value| value.is_finite()) {
+                    Some(value) => value,
+                    None if priced => RESTART,
+                    None => f64::NAN,
                 };
-                let band_unit = if self.percentage_bands {
-                    vwap.abs() / 100.0
-                } else {
-                    sigma
-                };
-                if self.bands.is_empty() {
-                    IndicatorValue::Single(vwap)
-                } else {
-                    IndicatorValue::Multiple(
-                        std::iter::once(vwap)
-                            .chain(
-                                self.bands
-                                    .iter()
-                                    .flat_map(|k| [vwap + k * band_unit, vwap - k * band_unit]),
-                            )
-                            .collect(),
-                    )
+                Bar {
+                    open: value,
+                    high: value,
+                    low: value,
+                    close: value,
+                    ..bar.clone()
                 }
-            });
+            })
+            .collect();
+        self.run(&bars, from, true);
     }
 
     fn set_timeframe(&mut self, timeframe: Timeframe) {
@@ -740,6 +687,107 @@ impl Indicator for VolumeWeightedAvgPrice {
                 [format!("Upper {k}{unit}"), format!("Lower {k}{unit}")]
             }))
             .collect()
+    }
+}
+
+impl VolumeWeightedAvgPrice {
+    /// Step through the bars, ending a period at a marked source gap when `restarts` is set.
+    fn run(&mut self, data: &[Bar], from: usize, restarts: bool) {
+        let from = from.min(self.values.len()).min(data.len());
+        // The daily rule reads all bars, including those with unusable prices or volume.
+        self.shared = self.shared.filter(|&at| at < from).or_else(|| {
+            (from.max(1)..data.len())
+                .find(|&at| data[at - 1].time.date_naive() == data[at].time.date_naive())
+        });
+        let daily = self.timeframe.map_or(self.shared.is_none(), |tf| {
+            tf.duration_ms() >= Timeframe::Day1.duration_ms()
+        });
+        let from = if daily != self.daily { 0 } else { from };
+        self.daily = daily;
+        let (zone, windows) = self.instrument_session.as_ref().map_or(
+            (&self.time_zone, self.windows.as_slice()),
+            |(zone, windows)| (zone, windows.as_slice()),
+        );
+        let chart_kind = match self.anchor {
+            VwapAnchor::Earnings => Some(EventKind::Earnings),
+            VwapAnchor::Dividends => Some(EventKind::Dividend),
+            VwapAnchor::Splits => Some(EventKind::Split),
+            _ => None,
+        };
+        // Inputs keep the events in the order they were written.
+        let mut events: Vec<_> = if self.anchor == VwapAnchor::Events {
+            self.event_anchors.clone()
+        } else {
+            self.chart_events
+                .iter()
+                .filter(|(kind, _)| Some(*kind) == chart_kind)
+                .map(|(_, time)| *time)
+                .collect()
+        };
+        events.sort_unstable();
+        events.dedup();
+        self.stepper
+            .run(data, from, &mut self.values, |state, bar| {
+                // A bar with a non-finite price or volume has no value and adds nothing, and
+                // no bar has one while the study is hidden on this interval.
+                if (self.hide_daily && daily)
+                    || ![bar.high, bar.low, bar.close, bar.volume]
+                        .iter()
+                        .all(|x| x.is_finite())
+                {
+                    // A missing source value on a bar with prices ends the period, except with
+                    // an event anchor, which only its events restart.
+                    if restarts
+                        && bar.close == RESTART
+                        && chart_kind.is_none()
+                        && self.anchor != VwapAnchor::Events
+                    {
+                        state.prices = WeightedPrices::default();
+                    }
+                    return IndicatorValue::None;
+                }
+                let day = if daily {
+                    bar.time.date_naive()
+                } else {
+                    trading_day(bar.time, zone, windows)
+                };
+                let current = Some(self.anchor.period(day));
+                let events = events.partition_point(|time| *time <= bar.time);
+                // An earnings, dividend or split anchor has no period before its first event.
+                if chart_kind.is_some() && events == 0 {
+                    return IndicatorValue::None;
+                }
+                if current != state.period || events != state.events {
+                    state.events = events;
+                    state.period = current;
+                    state.prices = WeightedPrices::default();
+                }
+
+                state.prices.add(bar.typical_price(), bar.volume);
+                // No volume has traded in the period yet, so it has no average.
+                let (Some(vwap), Some(sigma)) = (state.prices.mean(), state.prices.deviation())
+                else {
+                    return IndicatorValue::None;
+                };
+                let band_unit = if self.percentage_bands {
+                    vwap.abs() / 100.0
+                } else {
+                    sigma
+                };
+                if self.bands.is_empty() {
+                    IndicatorValue::Single(vwap)
+                } else {
+                    IndicatorValue::Multiple(
+                        std::iter::once(vwap)
+                            .chain(
+                                self.bands
+                                    .iter()
+                                    .flat_map(|k| [vwap + k * band_unit, vwap - k * band_unit]),
+                            )
+                            .collect(),
+                    )
+                }
+            });
     }
 }
 
@@ -1593,5 +1641,59 @@ mod tests {
         ));
         assert_eq!(fills[0].color, palette::GREEN.gamma_multiply_u8(13));
         assert!(VolumeWeightedAvgPrice::new().fills().is_empty());
+    }
+
+    #[test]
+    fn a_missing_source_value_restarts_all_but_event_anchors() {
+        let t0 = Utc.with_ymd_and_hms(2026, 3, 2, 10, 0, 0).unwrap();
+        let bars: Vec<_> = (1..=3)
+            .map(|minute| {
+                let time = t0 + chrono::Duration::minutes(minute);
+                Bar::new(time, 100.0, 100.0, 100.0, 100.0, 1.0)
+            })
+            .collect();
+        let column = [10.0, f64::NAN, 20.0];
+        for anchor in VWAP_ANCHORS {
+            let mut study = VolumeWeightedAvgPrice::new()
+                .with_std_dev_bands([1.0])
+                .with_anchor(anchor);
+            if anchor == VwapAnchor::Events {
+                study = study.with_event_anchors([t0]);
+            }
+            let kind = match anchor {
+                VwapAnchor::Earnings => Some(EventKind::Earnings),
+                VwapAnchor::Dividends => Some(EventKind::Dividend),
+                VwapAnchor::Splits => Some(EventKind::Split),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                study.set_time_scale_events(&[TimeScaleEvent {
+                    id: format!("{kind:?}"),
+                    time: t0,
+                    kind,
+                    title: String::new(),
+                    details: String::new(),
+                }]);
+            }
+            study.set_timeframe(Timeframe::Min1);
+            let carried = kind.is_some() || anchor == VwapAnchor::Events;
+            let last = if carried {
+                [Some(15.0), Some(20.0), Some(10.0)]
+            } else {
+                [Some(20.0); 3]
+            };
+            let expected = [[Some(10.0); 3], [None; 3], last];
+            let mut fresh = study.clone();
+            fresh.update_source(&bars, 0, &column);
+            let mut live = study;
+            live.update_source(&bars[..2], 0, &column[..2]);
+            live.update_source(&bars, 2, &column);
+            for run in [fresh, live] {
+                for (at, want) in expected.iter().enumerate() {
+                    let got: Vec<_> = (0..3).map(|line| run.values().value(line, at)).collect();
+                    assert_eq!(got, want, "{anchor:?} bar {at}");
+                }
+            }
+        }
     }
 }
