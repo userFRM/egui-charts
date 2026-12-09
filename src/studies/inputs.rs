@@ -158,7 +158,7 @@ impl StudyInput {
 
     /// Ask for this input when the study is added from the indicator browser. A
     /// [`Symbol`](InputKind::Symbol) input left empty there reads the chart symbol; the browser
-    /// adds the study once one of its confirmed symbol inputs names a symbol.
+    /// adds the study once one of the confirmed symbol inputs it shows names a symbol.
     pub fn confirmed(mut self) -> Self {
         self.confirm = true;
         self
