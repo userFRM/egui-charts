@@ -836,6 +836,14 @@ pub trait Indicator: Send + ConcreteStudy {
         i32::MIN..=i32::MAX
     }
 
+    /// Whether the chart's Offset input moves plot `line`. True by default. Return false for a
+    /// plot that stays on the bars it is calculated on while the study's other plots move, such
+    /// as the smoothing average and bands a moving average draws over its own line.
+    fn moves_with_offset(&self, line: usize) -> bool {
+        let _ = line;
+        true
+    }
+
     /// Update using an aligned source column. Missing source values remain gaps.
     /// The default substitutes the source for OHLC and retains the bar's other fields.
     fn update_source(&mut self, data: &[Bar], from: usize, source: &[f64]) {
