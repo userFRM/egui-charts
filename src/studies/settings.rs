@@ -300,7 +300,7 @@ pub(super) fn declared_levels<S: Indicator + ?Sized>(
 
 /// Built-in studies, by name, that show a longer calculation interval only at its closes while
 /// they wait for them.
-pub(crate) const CLOSES_ONLY: [&str; 17] = [
+pub(crate) const CLOSES_ONLY: [&str; 21] = [
     "CHOP",
     "KAMA",
     "BBTrend",
@@ -318,6 +318,10 @@ pub(crate) const CLOSES_ONLY: [&str; 17] = [
     "MACD",
     "MA Cross",
     "SMA/EMA Cross",
+    "MA Ribbon",
+    "PVO",
+    "PSAR",
+    "VWAP",
 ];
 
 /// Whether a raw (unwrapped) study takes the hidden close-only switch once wrapped in
@@ -4625,6 +4629,10 @@ mod tests {
             "MACD",
             "MA Cross",
             "SMA/EMA Cross",
+            "MA Ribbon",
+            "PVO",
+            "PSAR",
+            "VWAP",
         ];
         for (name, closes_only) in names
             .map(|name| (name, true))
