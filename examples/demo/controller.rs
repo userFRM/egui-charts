@@ -108,7 +108,7 @@ use egui_charts::ui::widget_bar::{
     CalendarAction, CalendarPanel, ChatsPanel, HotlistsAction, HotlistsPanel, NewsAction,
     NewsPanel, NotificationsPanel, Product, ProductsAction, ProductsPanel, ScreenerAction,
     ScreenerPanel, SymbolDetailsPanel, TimeAndSalesPanel, WatchlistAction, WatchlistPanel,
-    WidgetBarSection, WidgetBarWidget,
+    WatchlistPreset, WidgetBarSection, WidgetBarWidget,
 };
 use egui_charts::ui::widget_bar::{DataWindowInfo, ObjectTreeAction, ObjectTreePanel, SourceItem};
 use egui_charts::ui::widget_bar::{RightBarIcon, WidgetBar, WidgetBarAction};
@@ -3642,6 +3642,25 @@ impl DemoApp {
                 entry.values.insert("price".into(), quote.last);
             }
         }
+        /// The advanced watchlist's preset columns, with synthetic figures from each catalogue
+        /// symbol's seed and price, as the demo screener computes its own.
+        const PRESET_COLUMNS: [(WatchlistPreset, &str, u8, fn(&DemoSymbol) -> f64); 4] = [
+            (WatchlistPreset::Performance, "Perf 1M %", 2, |s| {
+                ((s.seed % 13) as f64 - 6.0) * 1.7
+            }),
+            (WatchlistPreset::Technicals, "RSI (14)", 1, |s| {
+                30.0 + (s.seed % 40) as f64
+            }),
+            (WatchlistPreset::Financials, "Mkt cap (B)", 2, |s| {
+                s.start_price * (s.seed as f64 + 1.0) * 0.1
+            }),
+            (WatchlistPreset::Risk, "Beta", 2, |s| {
+                0.6 + (s.seed % 9) as f64 * 0.15
+            }),
+        ];
+        for (preset, name, decimals, _) in PRESET_COLUMNS {
+            self.watchlist.add_preset_column(preset, name, decimals);
+        }
         let chart_symbol = self.chart.symbol().to_owned();
         let symbols: Vec<String> = self.watchlist.symbols().map(str::to_owned).collect();
         let mut selected = chart_symbol.clone();
@@ -3657,6 +3676,10 @@ impl DemoApp {
                 .find(|spec| spec.symbol.eq_ignore_ascii_case(&symbol))
             {
                 self.watchlist.set_description(&symbol, spec.company_name);
+                for (_, name, _, value) in PRESET_COLUMNS {
+                    self.watchlist
+                        .set_column_value(name, &symbol, Some(value(spec)));
+                }
                 // The advanced view's Exchange, Type and Currency groups, under the list's
                 // spelling of the symbol.
                 let mut instrument = spec.instrument();
@@ -6394,6 +6417,7 @@ mod tests {
 
     /// The advanced watchlist groups the catalogue's symbols under their exchange, type and
     /// currency, also a symbol added later, and lists a symbol outside the catalogue under Other.
+    /// It offers the column presets the demo supplies.
     #[test]
     fn advanced_watchlist_groups_symbols_by_their_catalogue_details() {
         use eframe::App as _;
@@ -6461,9 +6485,8 @@ mod tests {
             .drop_without_applying_deltas();
         };
         let symbols = ["TOKENA", "STOCKA", "INDEXA", "SAMPLE", "UNLISTED", "STOCKB"];
-        // The heading painted above each symbol of the Watchlist window, among `headings`. Headings
-        // are painted in capitals.
-        let groups = |app: &mut DemoApp, headings: &[&str]| {
+        // The texts painted in the Watchlist window, from top to bottom and left to right.
+        let painted = |app: &mut DemoApp| {
             frame(app, vec![]).drop_without_applying_deltas();
             let output = frame(app, vec![]);
             let window = output
@@ -6497,9 +6520,14 @@ mod tests {
                 .collect();
             output.drop_without_applying_deltas();
             texts.sort_by(|a, b| a.1.y.total_cmp(&b.1.y).then(a.1.x.total_cmp(&b.1.x)));
+            texts.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        // The heading painted above each symbol of the Watchlist window, among `headings`. Headings
+        // are painted in capitals.
+        let groups = |app: &mut DemoApp, headings: &[&str]| {
             let mut heading = None;
             let mut groups = std::collections::BTreeMap::new();
-            for (text, _) in texts {
+            for text in painted(app) {
                 if headings.contains(&text.as_str()) {
                     heading = Some(text);
                 } else if symbols.contains(&text.as_str()) {
@@ -6533,6 +6561,9 @@ mod tests {
                 .collect();
             assert_eq!(shown, expected, "grouped by {grouping}");
         }
+        click(&mut app, Role::Button, "Performance");
+        assert!(painted(&mut app).contains(&"Perf 1M %".to_owned()));
+        click(&mut app, Role::Button, "Overview");
     }
 
     /// Notes open from the chart menu, a watchlist row's menu, Alt+N and All notes, each on its

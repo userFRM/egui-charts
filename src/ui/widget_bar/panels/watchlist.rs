@@ -82,17 +82,22 @@ fn column_value(column: WatchlistColumn, quote: &Quote) -> Option<f64> {
 }
 
 /// A section of the wide watchlist.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WatchlistSection {
-    /// The table of quotes.
-    #[default]
-    Overview,
+    /// The table of quotes, with the preset's columns.
+    Table(WatchlistPreset),
     /// Earnings of the shown symbols.
     Earnings,
     /// Dividends of the shown symbols.
     Dividends,
     /// News about the shown symbols.
     News,
+}
+
+impl Default for WatchlistSection {
+    fn default() -> Self {
+        Self::Table(WatchlistPreset::Overview)
+    }
 }
 
 /// An action the host handles.
@@ -156,6 +161,37 @@ const GROUPINGS: [(WatchlistGrouping, &str); 6] = [
     (WatchlistGrouping::Currency, "Currency"),
 ];
 
+/// A column set of the wide watchlist's table, chosen by the tabs beside Overview.
+///
+/// Overview shows the quote columns and the columns added with
+/// [`WatchlistPanel::add_column`]; the other presets show the columns added to them with
+/// [`WatchlistPanel::add_preset_column`] and are offered once they have one. Every preset shares
+/// the selection, grouping and sort.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WatchlistPreset {
+    /// Quote figures and the host's general columns.
+    #[default]
+    Overview,
+    /// Returns over periods.
+    Performance,
+    /// Indicator readings.
+    Technicals,
+    /// Company figures.
+    Financials,
+    /// Volatility and other risk measures.
+    Risk,
+}
+
+/// The presets in tab order, with their tab labels.
+const PRESETS: [(WatchlistPreset, &str); 5] = [
+    (WatchlistPreset::Overview, "Overview"),
+    (WatchlistPreset::Performance, "Performance"),
+    (WatchlistPreset::Technicals, "Technicals"),
+    (WatchlistPreset::Financials, "Financials"),
+    (WatchlistPreset::Risk, "Risk"),
+];
+
 /// The details the panel takes from a symbol's instrument: those the wide view groups by and
 /// the decimals of its volumes.
 #[derive(Clone, Debug, Default)]
@@ -172,6 +208,7 @@ struct InstrumentGroups {
 #[derive(Clone, Debug)]
 struct HostColumn {
     name: String,
+    preset: WatchlistPreset,
     decimals: u8,
     values: HashMap<String, f64>,
 }
@@ -263,7 +300,8 @@ enum SectionUndo {
 /// each, and [`unlisted_flags`](Self::unlisted_flags), and handles file intents.
 /// The wide view groups rows by section, exchange, instrument type, sector or currency from
 /// [`set_instrument`](Self::set_instrument), shows optional summary rows, and shows the host's
-/// numeric columns added with [`add_column`](Self::add_column).
+/// numeric columns added with [`add_column`](Self::add_column), with tabs beside Overview for the
+/// [`WatchlistPreset`]s filled with [`add_preset_column`](Self::add_preset_column).
 /// Each symbol has one flag in every list, kept while no list holds it, so it stays in its flag
 /// view until its flag is removed; removing it from a flag view removes its flag.
 pub struct WatchlistPanel {
@@ -570,14 +608,30 @@ impl WatchlistPanel {
     /// Adds a numeric column to the wide view after the quote columns. It sorts and resizes
     /// like a quote column; each list keeps its width in [`Watchlist::host_column_widths`].
     /// Values use `decimals` decimal places and thousands separators, or a dash when missing.
-    /// Returns false, changing nothing, for a blank name or one already added.
+    /// Returns false, changing nothing, for a blank name or one already added. The column goes
+    /// to Overview; see [`add_preset_column`](Self::add_preset_column).
     pub fn add_column(&mut self, name: impl Into<String>, decimals: u8) -> bool {
+        self.add_preset_column(WatchlistPreset::Overview, name, decimals)
+    }
+
+    /// Adds a numeric column to `preset` in the wide view, after its other columns; Overview
+    /// shows it after the quote columns. It sorts, resizes and summarises like
+    /// [`add_column`](Self::add_column)'s columns, and its values are set with
+    /// [`set_column_value`](Self::set_column_value) by name, so names are unique across presets.
+    /// Returns false, changing nothing, for a blank name or one already added to any preset.
+    pub fn add_preset_column(
+        &mut self,
+        preset: WatchlistPreset,
+        name: impl Into<String>,
+        decimals: u8,
+    ) -> bool {
         let name = name.into();
         if name.trim().is_empty() || self.host_columns.iter().any(|c| c.name == name) {
             return false;
         }
         self.host_columns.push(HostColumn {
             name,
+            preset,
             decimals,
             values: HashMap::new(),
         });
@@ -585,12 +639,19 @@ impl WatchlistPanel {
     }
 
     /// Removes the named column, its values and a sort by it. Lists keep its width for when it
-    /// is added again. Returns false for a column not added.
+    /// is added again. A preset left without columns is no longer offered; its tab falls back
+    /// to Overview. Returns false for a column not added.
     pub fn remove_column(&mut self, name: &str) -> bool {
         let Some(at) = self.host_columns.iter().position(|c| c.name == name) else {
             return false;
         };
         self.host_columns.remove(at);
+        if let WatchlistSection::Table(preset) = self.section
+            && preset != WatchlistPreset::Overview
+            && !self.host_columns.iter().any(|c| c.preset == preset)
+        {
+            self.section = WatchlistSection::default();
+        }
         if self
             .sort
             .as_ref()
@@ -849,7 +910,9 @@ impl WatchlistPanel {
     /// selected symbol, or of every shown symbol while none of them is selected. Selection,
     /// sorting, the active list and the flag filter are those of [`show`](Self::show), so
     /// switching views keeps them; while sorted by a column the compact view hides, that view
-    /// shows the list in its own order. Returns [`WatchlistAction::CompactView`] from its view button.
+    /// shows the list in its own order. Tabs beside Overview show the [`WatchlistPreset`]s the
+    /// host filled with [`add_preset_column`](Self::add_preset_column). Returns
+    /// [`WatchlistAction::CompactView`] from its view button.
     pub fn show_wide(&mut self, ui: &mut Ui, details: &WatchlistDetails) -> WatchlistAction {
         self.show_with(ui, Some(details))
     }
@@ -1241,15 +1304,21 @@ impl WatchlistPanel {
         }
         if let Some(details) = wide {
             ui.horizontal(|ui| {
-                for (choice, label) in [
-                    (WatchlistSection::Overview, "Overview"),
+                let presets = PRESETS
+                    .into_iter()
+                    .filter(|(preset, _)| {
+                        *preset == WatchlistPreset::Overview
+                            || host_columns.iter().any(|c| c.preset == *preset)
+                    })
+                    .map(|(preset, label)| (WatchlistSection::Table(preset), label));
+                for (choice, label) in presets.chain([
                     (WatchlistSection::Earnings, "Earnings"),
                     (WatchlistSection::Dividends, "Dividends"),
                     (WatchlistSection::News, "News"),
-                ] {
+                ]) {
                     ui.selectable_value(section, choice, l10n::text(ui.ctx(), label));
                 }
-                if *section == WatchlistSection::Overview {
+                if matches!(section, WatchlistSection::Table(_)) {
                     ui.separator();
                     ui.label(l10n::text(ui.ctx(), "Group by"));
                     egui::ComboBox::from_id_salt("watchlist_grouping")
@@ -1267,7 +1336,7 @@ impl WatchlistPanel {
                     ui.checkbox(summary, l10n::text(ui.ctx(), "Summary"));
                 }
             });
-            if *section != WatchlistSection::Overview {
+            if !matches!(section, WatchlistSection::Table(_)) {
                 // The selected symbol's rows, or those of every shown symbol without one.
                 let focus: Vec<&str> = match selected.as_deref() {
                     Some(symbol) if shown_symbols.iter().any(|shown| shown == symbol) => {
@@ -1292,19 +1361,24 @@ impl WatchlistPanel {
         // symbol column room for a six-letter name after its mark; the last column's own gap
         // completes the right margin. A column the user resized keeps its width.
         let compact_columns = chosen_columns(&lists[*active], compact_columns);
-        let mut shown_columns: Vec<TableColumn> = if wide.is_some() {
-            WatchlistColumn::WIDE
+        let preset = match *section {
+            WatchlistSection::Table(preset) => preset,
+            _ => WatchlistPreset::Overview,
+        };
+        let mut shown_columns: Vec<TableColumn> = match wide {
+            Some(_) if preset == WatchlistPreset::Overview => WatchlistColumn::WIDE
                 .iter()
                 .copied()
                 .map(Into::into)
-                .collect()
-        } else {
-            compact_columns.iter().copied().map(Into::into).collect()
+                .collect(),
+            Some(_) => Vec::new(),
+            None => compact_columns.iter().copied().map(Into::into).collect(),
         };
         if wide.is_some() {
             shown_columns.extend(
                 host_columns
                     .iter()
+                    .filter(|c| c.preset == preset)
                     .map(|c| TableColumn::Host(c.name.clone())),
             );
         }
@@ -2149,7 +2223,7 @@ fn detail_rows(
                     .any(|event| event.symbol.as_deref().is_some_and(in_focus))
             };
             match section {
-                WatchlistSection::Overview => {}
+                WatchlistSection::Table(_) => {}
                 WatchlistSection::Earnings => detail_section(
                     ui,
                     "Earnings",
@@ -4732,6 +4806,89 @@ mod tests {
         }
     }
 
+    /// Each preset tab shows the Symbol column and the host columns added to it, a preset is
+    /// offered once it has a column, and switching keeps the selection, grouping and sort.
+    #[test]
+    fn wide_view_presets_show_their_columns_and_keep_the_view() {
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut panel = WatchlistPanel::new(vec![Watchlist::from_text("List", "AAA,BBB,CCC")]);
+        for (symbol, exchange, last, prior) in [
+            ("AAA", "X", 10.0, 9.0),
+            ("BBB", "X", 30.0, 31.0),
+            ("CCC", "Y", 20.0, 20.0),
+        ] {
+            let mut instrument = Instrument::new(symbol);
+            instrument.exchange = Some(exchange.into());
+            panel.set_instrument(&instrument);
+            panel.set_quote(symbol, Quote::new(last, prior, Default::default()));
+        }
+        assert!(panel.add_column("Rating", 1));
+        assert!(panel.add_preset_column(WatchlistPreset::Performance, "Perf 1M %", 2));
+        assert!(panel.add_preset_column(WatchlistPreset::Risk, "Beta", 2));
+        assert!(!panel.add_preset_column(WatchlistPreset::Technicals, "Beta", 1));
+        assert!(!panel.add_column("Perf 1M %", 1));
+        for (symbol, perf) in [("AAA", 1.5), ("BBB", -2.25), ("CCC", f64::NAN)] {
+            assert!(panel.set_column_value("Perf 1M %", symbol, Some(perf)));
+        }
+        panel.set_grouping(WatchlistGrouping::Exchange);
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(vec2(1000.0, 600.0))
+            .build_ui_state(
+                |ui, panel: &mut WatchlistPanel| {
+                    panel.show_wide(ui, &WatchlistDetails::default());
+                },
+                panel,
+            );
+        let texts = |h: &Harness<'_, WatchlistPanel>| {
+            h.output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let order = |h: &Harness<'_, WatchlistPanel>| {
+            texts(h)
+                .into_iter()
+                .filter(|s| ["X", "Y", "AAA", "BBB", "CCC"].contains(&s.as_str()))
+                .collect::<Vec<_>>()
+        };
+        h.run();
+        for _ in 0..2 {
+            h.get_by_role_and_label(Role::ColumnHeader, "Last").click();
+            h.run();
+        }
+        h.get_by_role_and_label(Role::ListBoxOption, "BBB").click();
+        h.run();
+        assert_eq!(order(&h), ["X", "BBB", "AAA", "Y", "CCC"]);
+        h.get_by_label("Performance").click();
+        h.run();
+        let painted = texts(&h);
+        for shown in ["Perf 1M %", "1.50", "-2.25"] {
+            assert!(painted.contains(&shown.into()), "{shown}: {painted:?}");
+        }
+        for hidden in ["Last", "Rating", "Beta"] {
+            assert!(!painted.contains(&hidden.into()), "{hidden}: {painted:?}");
+        }
+        assert_eq!(order(&h), ["X", "BBB", "AAA", "Y", "CCC"]);
+        assert_eq!(h.state().selected.as_deref(), Some("BBB"));
+        assert_eq!(h.state().grouping(), WatchlistGrouping::Exchange);
+        for unfilled in ["Technicals", "Financials"] {
+            assert!(h.query_by_label(unfilled).is_none(), "{unfilled}");
+        }
+        h.get_by_label("Risk").click();
+        h.run();
+        assert!(texts(&h).contains(&"Beta".into()));
+        assert!(h.state_mut().remove_column("Beta"));
+        h.run();
+        assert!(texts(&h).contains(&"Last".into()));
+        assert!(h.query_by_label("Risk").is_none());
+    }
+
     /// The Vol column and its summaries write volumes with the instrument's volume decimals, and
     /// keep the plain volume text without them, also after the instrument drops them.
     #[test]
@@ -5008,7 +5165,7 @@ mod tests {
         let shown = texts(&mut panel, Some(&details));
         assert!(shown.contains(&"Alpha Inc".into()) && !shown.contains(&"Other".into()));
         panel.selected = Some("BBB".into());
-        panel.section = WatchlistSection::Overview;
+        panel.section = WatchlistSection::default();
         texts(&mut panel, None);
         assert_eq!(
             (panel.selected.as_deref(), panel.sort.clone()),
