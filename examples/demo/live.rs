@@ -4430,14 +4430,18 @@ mod tests {
         app.settings_dialog.close();
     }
 
-    /// The demo's currency pair has a pip size, so a position chosen to show pips writes them
-    /// on its line instead of falling back to ticks.
+    /// The demo's currency pair has a pip size, so the chart settings Trading tab offers pips for
+    /// positions, and a position shown in pips writes them on its line. The tab's line width and
+    /// length reach the trading lines on Ok.
     #[test]
-    fn forex_positions_write_profit_in_pips() {
+    fn forex_pips_and_line_settings_apply_from_the_trading_tab() {
         use super::super::DemoApp;
         use super::super::tests::ui_frame;
+        use egui::accesskit::Role;
         use egui_charts::chart::PnlUnit;
         use egui_charts::model::OrderSide;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
         let ctx = egui::Context::default();
         let mut app = DemoApp::new_at(
             &eframe::CreationContext::_new_kittest(ctx.clone()),
@@ -4446,6 +4450,45 @@ mod tests {
         );
         let size = egui::vec2(1440.0, 900.0);
         app.switch_symbol("FOREXA");
+        // Line length applies only to lines that stop short of the chart's left edge.
+        app.trading.display.extend_lines = false;
+        app.open_chart_settings_dialog();
+        let mut h = Harness::builder()
+            .with_accessibility_check(false)
+            .with_size(size)
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(3);
+        h.get_by_label("Trading").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Profit & loss unit")
+            .click();
+        h.run_steps(3);
+        h.get_by_label("Pips").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::SpinButton, "Line width")
+            .set_value_accesskit(2.0);
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::SpinButton, "Line length")
+            .set_value_accesskit(50.0);
+        h.run_steps(3);
+        h.get_by_label("Ok").click();
+        h.run_steps(3);
+        let mut app = h.into_state();
+        let display = &app.trading.display;
+        assert_eq!(
+            (
+                display.position_pnl_unit,
+                display.line_width,
+                display.line_length
+            ),
+            (PnlUnit::Pips, 2.0, 0.5)
+        );
         let symbol = app.chart.symbol().to_owned();
         let last = app.chart.bars(SeriesId::MAIN).last().unwrap().close;
         app.chart
@@ -4460,7 +4503,6 @@ mod tests {
             app.trading.show(ui, &mut app.chart);
         });
         app.trading.poll(&ctx, &mut app.toasts);
-        app.trading.display.position_pnl_unit = PnlUnit::Pips;
         app.trading.display.instant_orders = true;
         app.trading.trade(symbol.clone(), OrderSide::Buy);
         app.trading.poll(&ctx, &mut app.toasts);
