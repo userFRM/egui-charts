@@ -954,6 +954,85 @@ fn painter_displays_only_explicit_partial_rows_not_ordinary_loss_fragments() {
 }
 
 #[test]
+fn partial_footprint_tooltip_respects_the_hovered_layer() {
+    use crate::chart::overlays::{FootprintConfig, FootprintMode, render_footprint_read};
+    use crate::scales::{PriceMap, PriceRange, PriceTransform};
+    use crate::widget::ChartMapping;
+    let (feed, mut chart, mut frames) = prepared_chart();
+    deliver(
+        &feed,
+        &mut chart,
+        &mut frames,
+        partial_page(true, 0..3, &[1]),
+    );
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 240.0));
+    let map = ChartMapping::new(
+        rect,
+        120.0,
+        0,
+        2,
+        0.0,
+        PriceMap::new(
+            PriceTransform::default(),
+            PriceRange::new(98.0, 104.0),
+            0.0,
+            240.0,
+            false,
+        ),
+    );
+    let bars = [0, 1, 2].map(|i| Bar::new(at(i), 100.0, 100.0, 100.0, 100.0, 1.0));
+    let config = FootprintConfig {
+        modes: vec![FootprintMode::Volume],
+        auto_row_height: None,
+        ..Default::default()
+    };
+    let row = egui::pos2(map.idx_to_x(1), map.price_to_y(100.0));
+    let badge = rect.right_top() + egui::vec2(-20.0, 12.0);
+    let away = rect.left_top() + egui::vec2(8.0, 8.0);
+    for (pointer, covered, expected) in [
+        (away, false, false),
+        (row, false, true),
+        (row, true, false),
+        (away, true, false),
+        (badge, true, false),
+        (badge, false, true),
+        (away, false, false),
+    ] {
+        let mut details = false;
+        // A newly opened tooltip or modal measures itself before painting.
+        for _ in 0..3 {
+            let mut output = frames.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events: vec![egui::Event::PointerMoved(pointer)],
+                    ..Default::default()
+                },
+                |ui| {
+                    render_footprint_read(
+                        ui.painter(),
+                        &map,
+                        &bars,
+                        prepared_view(&chart),
+                        &config,
+                    );
+                    if covered {
+                        egui::Modal::new(egui::Id::unique("cover")).show(ui.ctx(), |ui| {
+                            ui.set_min_size(egui::vec2(440.0, 220.0));
+                        });
+                    }
+                },
+            );
+            details = output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().starts_with("Partial bars show known executions"))
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(details, expected, "pointer={pointer:?}, covered={covered}");
+    }
+}
+
+#[test]
 fn partial_marker_replaces_poc_value_area_and_imbalance_highlights() {
     use crate::chart::overlays::{
         FootprintColor, FootprintConfig, FootprintMode, render_footprint_read,
