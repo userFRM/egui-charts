@@ -226,7 +226,7 @@ impl NotificationPanel {
                 .title
                 .iter()
                 .chain([&toast.message])
-                .map(|text| l10n::text(ctx, text).to_string())
+                .map(|text| shown_text(ctx, toast, text))
                 .collect::<Vec<_>>()
                 .join(". ");
             ctx.accesskit_node_builder(response.response.id, |node| {
@@ -333,7 +333,7 @@ impl NotificationPanel {
         };
         let font = FontId::proportional(ui.active_theme().text.title);
         let mut title_job = egui::text::LayoutJob::single_section(
-            l10n::text(ui.ctx(), toast.title.clone().unwrap_or_default()),
+            shown_text(ui.ctx(), toast, toast.title.as_deref().unwrap_or_default()),
             egui::text::TextFormat::simple(FontId::proportional(theme.text.heading), theme.ui.text),
         );
         let side_text = if theme.dark {
@@ -392,7 +392,7 @@ impl NotificationPanel {
         let height = (price_at.y + price.size().y + 24.0).max(72.0);
         let (rect, response) = ui.allocate_exact_size(vec2(width, height.ceil()), Sense::hover());
         // The text is painted, so name the card for screen readers.
-        let message = l10n::text(ui.ctx(), &toast.message);
+        let message = shown_text(ui.ctx(), toast, &toast.message);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &message));
         let painter = ui.painter().with_clip_rect(rect);
         let radius = theme.radius.lg;
@@ -543,11 +543,11 @@ impl NotificationPanel {
                         // Title, then the message muted so the title stands out
                         let mut message_color = text_color;
                         if let Some(title) = &toast.title {
-                            ui.label(RichText::new(l10n::text(ui.ctx(), title)).strong());
+                            ui.label(RichText::new(shown_text(ui.ctx(), toast, title)).strong());
                             message_color = theme.ui.text_secondary;
                         }
                         ui.label(
-                            RichText::new(l10n::text(ui.ctx(), &toast.message))
+                            RichText::new(shown_text(ui.ctx(), toast, &toast.message))
                                 .color(message_color),
                         );
                         if !toast.actions.is_empty() {
@@ -591,6 +591,16 @@ impl NotificationPanel {
         });
 
         (dismissed, pressed)
+    }
+}
+
+/// `text` of `toast` as shown: as given for a verbatim toast, else looked up as English
+/// interface text.
+fn shown_text(ctx: &Context, toast: &Toast, text: &str) -> String {
+    if toast.verbatim {
+        text.to_owned()
+    } else {
+        l10n::text(ctx, text)
     }
 }
 

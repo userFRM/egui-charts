@@ -1024,6 +1024,7 @@ impl AlertsPanel {
             toasts.toasts_mut().drain(..extra);
             let mut toast = Toast::info(body)
                 .with_title(title)
+                .verbatim()
                 .duration(self.notification_seconds);
             if self.popup_actions {
                 let open = (!symbol.is_empty()).then(|| symbol.clone());
@@ -3668,6 +3669,87 @@ mod tests {
                 AlertPanelAction::EditAlert(Box::new(alert))
             ]
         );
+    }
+
+    /// A popup shows the alert's name and message as the user wrote them under a translator that
+    /// knows them as interface text, and translates only the library's own text around them.
+    #[test]
+    fn a_popup_shows_the_alert_name_and_message_as_written() {
+        use crate::ui_kit::notifications::NotificationPanel;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let host = Arc::new(Host::default());
+        let mut panel = AlertsPanel::default();
+        panel.set_service(host.clone());
+        panel.set_popup_actions(true);
+        let events = host.events.lock().unwrap().clone().unwrap();
+        // Rows are (symbol, id, message, the popup's live region label, its buttons).
+        let rows = [
+            (
+                "",
+                "own",
+                "Cancel",
+                "Active. Cancel",
+                &["Alarm bearbeiten", "Schließen"][..],
+            ),
+            (
+                "SAMPLE",
+                "fallback",
+                "",
+                "Active auf SAMPLE. Alarm ausgelöst",
+                &["Chart öffnen", "Alarm bearbeiten", "Schließen"][..],
+            ),
+        ];
+        for (symbol, id, message, ..) in rows {
+            let mut alert = Alert::new(symbol, AlertCondition::Above(1.0));
+            alert.id = Some(AlertId(id.into()));
+            alert.name = "Active".into();
+            alert.message = message.into();
+            events.push(AlertEvent::Upsert(Box::new(alert)));
+        }
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(800.0, 600.0))
+            .with_context_setup(|ctx| {
+                l10n::set_translator(ctx, |key| {
+                    Some(
+                        match key {
+                            "Active" => "Aktiv",
+                            "Cancel" => "Annuler",
+                            "Alert triggered" => "Alarm ausgelöst",
+                            "{alert} on {symbol}" => "{alert} auf {symbol}",
+                            "Edit alert" => "Alarm bearbeiten",
+                            "Open chart" => "Chart öffnen",
+                            "Dismiss" => "Schließen",
+                            _ => return None,
+                        }
+                        .to_owned(),
+                    )
+                });
+            })
+            .build_ui_state(
+                |ui, (panel, toasts): &mut (AlertsPanel, Toasts)| {
+                    panel.poll(ui.ctx(), toasts);
+                    NotificationPanel::new().show_with_toasts(ui.ctx(), toasts);
+                },
+                (panel, Toasts::new()),
+            );
+        for (symbol, id, message, label, buttons) in rows {
+            h.state_mut().1.clear();
+            events.push(AlertEvent::TriggeredForSymbol {
+                id: AlertId(id.into()),
+                symbol: symbol.into(),
+                time: "2026-10-23T12:00:00Z".parse().unwrap(),
+                price: Some(2.0),
+                message: message.into(),
+            });
+            h.run_steps(3);
+            assert!(h.query_by_label(label).is_some(), "{id}");
+            for button in buttons {
+                assert!(h.query_by_label(button).is_some(), "{id}: {button}");
+            }
+            assert!(h.query_by_label("Aktiv").is_none(), "{id}");
+            assert!(h.query_by_label("Annuler").is_none(), "{id}");
+        }
     }
 
     /// Each trigger popup also goes to the desktop when the host routes it there, and a refused

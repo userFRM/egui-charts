@@ -123,6 +123,11 @@ pub struct Toast {
     pub created_at: f64,
     /// Whether the toast can be dismissed by clicking
     pub dismissible: bool,
+    /// Whether the title and message are shown exactly as given rather than looked up through
+    /// the host's translator as English interface text, for text a user wrote, such as an
+    /// alert's name and message, or text already translated. `false` by default; action labels
+    /// are translated either way.
+    pub verbatim: bool,
 }
 
 impl Toast {
@@ -138,6 +143,7 @@ impl Toast {
             duration: 5.0, // Default 5 seconds
             created_at: 0.0,
             dismissible: true,
+            verbatim: false,
         }
     }
 
@@ -188,6 +194,12 @@ impl Toast {
     /// Set whether the toast can be dismissed by clicking
     pub fn dismissible(mut self, dismissible: bool) -> Self {
         self.dismissible = dismissible;
+        self
+    }
+
+    /// Show the title and message exactly as given; see [`verbatim`](Self::verbatim).
+    pub fn verbatim(mut self) -> Self {
+        self.verbatim = true;
         self
     }
 
