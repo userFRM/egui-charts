@@ -306,12 +306,10 @@ pub(crate) fn paint_profile_pass(
         };
         painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
     }
-    if drawing {
-        if pane_edge {
-            row_right = painter.clip_rect().right();
-            // Rows at the pane's edge scale with the pane, wherever the anchor is.
-            width = painter.clip_rect().width();
-        }
+    if drawing && pane_edge {
+        row_right = painter.clip_rect().right();
+        // Rows at the pane's edge scale with the pane, wherever the anchor is.
+        width = painter.clip_rect().width();
     }
     let max_width = width * share;
     let max_volume = profile.volume[poc];

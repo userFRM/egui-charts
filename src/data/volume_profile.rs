@@ -367,7 +367,7 @@ impl VolumeProfileConfig {
     /// profile studies do with Row count; [`VolumeProfile::from_bars`] splits the span into exactly
     /// `rows`.
     pub fn new(rows: usize, value_area: f64) -> Option<Self> {
-        (Self::ROWS.contains(&rows) && value_area >= 0.0 && value_area <= 1.0).then_some(Self {
+        (Self::ROWS.contains(&rows) && (0.0..=1.0).contains(&value_area)).then_some(Self {
             rows,
             value_area,
             ..Self::default()
@@ -1461,7 +1461,7 @@ impl VolumeProfile {
     /// area grows as [`FootprintBar::value_area`] describes, except for a new session study's
     /// profiles, which select adjacent rows and stop before exceeding the target.
     pub fn poc_and_value_area(&self, share: f64) -> Option<(usize, (usize, usize))> {
-        if !share.is_finite() || share < 0.0 || share > 1.0 {
+        if !(0.0..=1.0).contains(&share) {
             return None;
         }
         let volume = &self.volume;
