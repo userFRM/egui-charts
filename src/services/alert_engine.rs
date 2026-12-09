@@ -4405,7 +4405,7 @@ mod tests {
         );
         // The message is filled in the event, and the host callback gets the same event.
         assert!(
-            matches!(&events[1], AlertEvent::TriggeredForSymbol { message, .. } if *message == format!("SYM closed at 103 on {}", time(1_000).to_rfc3339()))
+            matches!(&events[1], AlertEvent::TriggeredForSymbol { message, .. } if *message == "SYM closed at 103 on 1970-01-01T00:16:40Z")
         );
         let delivered = host.delivered.lock().unwrap().clone();
         assert_eq!(delivered.len(), 1);
@@ -5216,10 +5216,7 @@ mod tests {
             .collect();
         assert_eq!(
             fired,
-            [(
-                time(170),
-                "1970-01-01T00:02:50+00:00 5min 99 at 170".to_owned()
-            )],
+            [(time(170), "1970-01-01T00:02:50Z 5 99 at 170".to_owned())],
             "the alert fires at 00:02:50"
         );
     }

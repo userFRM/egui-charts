@@ -7229,6 +7229,10 @@ mod tests {
             fired.lock().unwrap().clone()
         };
 
+        // Messages write times in UTC to the second.
+        let seconds = |time: chrono::DateTime<chrono::Utc>| {
+            time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
         // 1. Literal origin/main Alert JSON strings keep repeating in AlertEvaluator.
         let mut legacy_cross: Alert = serde_json::from_str(LEGACY_CROSSING_ALERT).unwrap();
         legacy_cross.name = "legacy_cross".into();
@@ -7240,16 +7244,8 @@ mod tests {
         assert_eq!(
             legacy_fired,
             vec![
-                (
-                    "legacy_price".into(),
-                    one[12].time,
-                    one[11].time.to_rfc3339()
-                ),
-                (
-                    "legacy_cross".into(),
-                    one[15].time,
-                    one[14].time.to_rfc3339()
-                ),
+                ("legacy_price".into(), one[12].time, seconds(one[11].time)),
+                ("legacy_cross".into(), one[15].time, seconds(one[14].time)),
             ],
             "legacy alerts fire on bar 11 close (09:12) and bar 14 close (09:15)"
         );
@@ -7326,16 +7322,8 @@ mod tests {
         assert_eq!(
             old_chart_fired,
             vec![
-                (
-                    "restored_price".into(),
-                    one[12].time,
-                    one[11].time.to_rfc3339()
-                ),
-                (
-                    "restored_cross".into(),
-                    one[15].time,
-                    one[14].time.to_rfc3339()
-                ),
+                ("restored_price".into(), one[12].time, seconds(one[11].time)),
+                ("restored_cross".into(), one[15].time, seconds(one[14].time)),
             ],
             "alert_inputs on restored repeating study agrees with Chart::alert_value"
         );

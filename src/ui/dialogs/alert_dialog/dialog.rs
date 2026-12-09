@@ -1073,7 +1073,13 @@ impl AlertDialog {
                 egui::TextEdit::multiline(&mut self.alert.message)
                     .char_limit(Alert::MAX_MESSAGE_CHARS),
             )
-            .accessible_name(l10n::text(ui.ctx(), "Message"));
+            .accessible_name(l10n::text(ui.ctx(), "Message"))
+            .on_hover_text(l10n::text(
+                ui.ctx(),
+                "Placeholders filled in when the alert fires: {{ticker}}, {{exchange}}, \
+                 {{interval}}, {{time}}, {{timenow}}, {{open}}, {{high}}, {{low}}, {{close}}, \
+                 {{volume}}, {{value}}, {{plot_0}} to {{plot_19}} and {{plot(\"Title\")}}",
+            ));
             ui.end_row();
         });
         ui.separator();
@@ -2034,6 +2040,24 @@ mod tests {
         // A span captured on the source chart's interval does not describe another interval.
         let inputs = h.state().alert.inputs.as_ref().unwrap();
         assert_eq!((inputs.start, inputs.visible), (None, None));
+    }
+
+    #[test]
+    fn message_field_lists_the_placeholders() {
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut dialog = AlertDialog::new();
+        dialog.edit(Alert::new("SAMPLE", AlertCondition::Above(100.0)));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(560.0, 900.0))
+            .build_ui_state(|ui, dialog: &mut AlertDialog| dialog.form(ui), dialog);
+        h.run();
+        h.get_by_role_and_label(Role::MultilineTextInput, "Message")
+            .hover();
+        h.run_steps(4);
+        for name in ["{{timenow}}", "{{plot_0}}", "{{plot(\"Title\")}}"] {
+            assert!(h.query_by_label_contains(name).is_some(), "{name}");
+        }
     }
 
     #[test]

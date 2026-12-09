@@ -1,6 +1,6 @@
 //! Typed alerts, as a host or a server stores and evaluates them.
 
-use chrono::{DateTime, Datelike, NaiveTime, Utc, Weekday};
+use chrono::{DateTime, Datelike, NaiveTime, SecondsFormat, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -576,16 +576,24 @@ impl Alert {
     /// The most characters, counted as Unicode scalar values, an edited message may have.
     pub const MAX_MESSAGE_CHARS: usize = 4000;
 
-    /// The message with its placeholders filled in from the trigger: `{{symbol}}` and
-    /// `{{timeframe}}` (also `{{interval}}`) as given, `{{exchange}}` the `exchange` the feed
-    /// reports for the symbol ([`Instrument::exchange`](super::Instrument::exchange)), or without
-    /// one the text before the first `:` of the symbol, and `{{ticker}}` the text after that `:`
-    /// (the whole symbol without one),
-    /// `{{time}}` the open time of `bar` and `{{trigger_time}}` the instant `trigger` the alert
-    /// fired, both in RFC 3339, `{{open}}`, `{{high}}`, `{{low}}`, `{{close}}` and `{{volume}}` of
-    /// `bar`, `{{value}}` the value of the alert's source, `{{output_N}}` the value of output `N`
-    /// of the study the source names (empty if the source is not a study), `{{plot_ID_N}}` the
-    /// value of output `N` of the study `ID` whatever the source is, and `{{level}}` the English
+    /// The message with its placeholders filled in from the trigger: `{{symbol}}` as given,
+    /// `{{timeframe}}` the label of `timeframe`, such as `5min`, and `{{interval}}` its
+    /// resolution: minutes and hours as a number of minutes, such as `5` or `240`, other
+    /// intervals by their label with the unit in capitals, such as `30S`, `1D`, `3M`, `100T` for
+    /// tick bars or `10R` for range bars, and subsecond, volume and delta intervals as labelled;
+    /// `{{exchange}}` the `exchange` the feed reports for the symbol
+    /// ([`Instrument::exchange`](super::Instrument::exchange)), or without one the text before
+    /// the first `:` of the symbol, and `{{ticker}}` the text after that `:` (the whole symbol
+    /// without one), `{{time}}` the open time of `bar` and `{{timenow}}` (also
+    /// `{{trigger_time}}`) the instant `trigger` the alert fired, both in UTC to the second, such
+    /// as `2023-11-14T22:14:21Z`, `{{open}}`, `{{high}}`, `{{low}}`, `{{close}}` and `{{volume}}`
+    /// of `bar`, `{{value}}` the value of the alert's source, `{{plot_0}}` to `{{plot_19}}` the
+    /// value of that output of the study the first condition watches, its source or else the
+    /// study it compares with (empty without one), `{{plot("Title")}}` the value of the first
+    /// output of that study whose name in [`AlertInputs::sources`] carries the English title
+    /// `Title`, left as written without one, `{{output_N}}` the value of output `N` of the study
+    /// the source names (empty if the source is not a study), `{{plot_ID_N}}` the value of
+    /// output `N` of the study `ID` whatever the source is, and `{{level}}` the English
     /// name that [`AlertInputs::sources`] gives the drawing or TPO level the first condition tests:
     /// the source if it is one, otherwise the level it compares with or the drawings bounding its
     /// channel, joined by `, `, for a position the level reached last (the entry until its exit),
@@ -618,7 +626,7 @@ impl Alert {
     /// let bar = Bar::new(time, 99.0, 102.0, 98.0, 101.5, 1000.0);
     /// assert_eq!(
     ///     alert.expand_message("NYSE:IBM", None, Timeframe::Min5, &bar, time, |_| None),
-    ///     "IBM on NYSE closed at 101.5 on 5min"
+    ///     "IBM on NYSE closed at 101.5 on 5"
     /// );
     /// ```
     pub fn expand_message(
@@ -685,14 +693,17 @@ impl Alert {
                 .map(|(_, name)| name)
                 .collect()
         };
+        // Whole seconds in UTC, such as 2023-11-14T22:14:21Z.
+        let instant = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
         let field = |name: &str| -> Option<String> {
             Some(match name {
                 "symbol" => symbol.to_owned(),
                 "exchange" => exchange.to_owned(),
                 "ticker" => ticker.to_owned(),
-                "timeframe" | "interval" => timeframe.to_string(),
-                "time" => bar.time.to_rfc3339(),
-                "trigger_time" => trigger.to_rfc3339(),
+                "timeframe" => timeframe.to_string(),
+                "interval" => resolution(timeframe),
+                "time" => instant(bar.time),
+                "timenow" | "trigger_time" => instant(trigger),
                 "open" => number(Some(bar.open)),
                 "high" => number(Some(bar.high)),
                 "low" => number(Some(bar.low)),
@@ -713,6 +724,22 @@ impl Alert {
                     if let Some((_, text)) = extra.iter().find(|(key, _)| *key == name) {
                         return Some(text.clone());
                     }
+                    if let Some(output) = name.strip_prefix("plot_").and_then(plot_number) {
+                        let watched = self.watched_study();
+                        return Some(watched.map_or_else(String::new, |id| study(id, output)));
+                    }
+                    if let Some(title) = name
+                        .strip_prefix("plot(\"")
+                        .and_then(|rest| rest.strip_suffix("\")"))
+                    {
+                        let id = self.watched_study()?;
+                        let saved = self.inputs.as_ref().map_or(&[][..], |i| &i.sources);
+                        let (plot, _) = saved.iter().find(|(source, kept)| {
+                            matches!(source, AlertSource::Study { id: named, .. } if named == id)
+                                && kept.output_title() == title
+                        })?;
+                        return Some(number(value(plot)));
+                    }
                     if let Some((id, output)) = plot_placeholder(name) {
                         return Some(study(id, output));
                     }
@@ -727,6 +754,19 @@ impl Alert {
             })
         };
         fill_placeholders(&self.message, field)
+    }
+
+    /// The identifier of the study the first condition watches: its source when that is a study
+    /// output or condition, otherwise the first study it compares with.
+    fn watched_study(&self) -> Option<&str> {
+        std::iter::once(&self.source)
+            .chain(self.condition.partners().into_iter().flatten())
+            .find_map(|source| match source {
+                AlertSource::Study { id, .. } | AlertSource::StudyCondition { id, .. } => {
+                    Some(id.as_str())
+                }
+                _ => None,
+            })
     }
 
     /// The study identifiers that `{{plot_ID_N}}` placeholders of the message name.
@@ -745,6 +785,31 @@ impl Alert {
 fn plot_placeholder(name: &str) -> Option<(&str, usize)> {
     let (id, output) = name.strip_prefix("plot_")?.rsplit_once('_')?;
     Some((id, output.parse().ok()?))
+}
+
+/// `N` of a `plot_N` placeholder: 0 to 19, written without a sign or leading zeros.
+fn plot_number(digits: &str) -> Option<usize> {
+    let number = digits.parse::<usize>().ok().filter(|number| *number < 20)?;
+    (digits == number.to_string()).then_some(number)
+}
+
+/// The resolution `{{interval}}` gives for `timeframe`: minutes and hours as a number of
+/// minutes, other intervals by their label with the unit in capitals, such as `30S`, `1D`,
+/// `100T` or `10R`, and subsecond, volume and delta intervals, which have no such token, as
+/// labelled.
+fn resolution(timeframe: Timeframe) -> String {
+    let label = timeframe.as_str();
+    if let Some(minutes) = label.strip_suffix("min") {
+        minutes.to_owned()
+    } else if let Some(hours) = label.strip_suffix('h').and_then(|h| h.parse::<u64>().ok()) {
+        (hours * 60).to_string()
+    } else if label.ends_with("ms")
+        || matches!(timeframe, Timeframe::Volume(_) | Timeframe::Delta(_))
+    {
+        label.into_owned()
+    } else {
+        label.to_uppercase()
+    }
 }
 
 /// `message` with each `{{name}}` replaced by what `field` gives for it, or left as written if
@@ -1164,6 +1229,19 @@ impl AlertSourceName {
         match &self.0 {
             SourceName::Parts { text, .. } | SourceName::Text(text) => text,
         }
+    }
+
+    /// The English title of the study output this name names, for `{{plot("Title")}}`: its
+    /// `output` label, or for a name without one the text after its last `: `, the whole text
+    /// without one.
+    fn output_title(&self) -> &str {
+        if let SourceName::Parts { labels, .. } = &self.0
+            && let Some(title) = labels.get("output")
+        {
+            return title;
+        }
+        let text = self.english();
+        text.rsplit_once(": ").map_or(text, |(_, title)| title)
     }
 }
 
@@ -1959,7 +2037,8 @@ mod tests {
             _ => None,
         };
         let drawing = AlertSource::Drawing("d#1".into());
-        let trigger = DateTime::from_timestamp(1_704_067_260, 0).unwrap();
+        // Fired three quarters of a second into the minute, which the times leave out.
+        let trigger = DateTime::from_timestamp(1_704_067_260, 750_000_000).unwrap();
         for (message, source, expected) in [
             (
                 "{{symbol}} closed at {{close}}",
@@ -1969,13 +2048,14 @@ mod tests {
             (
                 "{{timeframe}}={{interval}} {{time}} {{open}} {{high}} [{{low}}] {{volume}}",
                 AlertSource::Price,
-                "5min=5min 2024-01-01T00:00:00+00:00 99 102.5 [NaN] 1000",
+                "5min=5 2024-01-01T00:00:00Z 99 102.5 [NaN] 1000",
             ),
             (
                 "{{ticker}} on {{exchange}} at {{trigger_time}}",
                 AlertSource::Price,
-                "AAPL on NASDAQ at 2024-01-01T00:01:00+00:00",
+                "AAPL on NASDAQ at 2024-01-01T00:01:00Z",
             ),
+            ("{{timenow}}", AlertSource::Price, "2024-01-01T00:01:00Z"),
             ("{{value}}/{{output_1}}", study.clone(), "70.25/3"),
             (
                 "{{value}}/{{output_1}}",
@@ -1990,7 +2070,12 @@ mod tests {
             (
                 "{{plot_3_1}} {{plot_3_0}} {{plot_3_2}} {{plot_9_0}} {{plot_3}}",
                 AlertSource::Price,
-                "3 70.25 NaN NaN {{plot_3}}",
+                "3 70.25 NaN NaN ",
+            ),
+            (
+                "{{plot_0}}/{{plot_1}}/{{plot_19}}/{{plot_20}}/{{plot_01}}/{{plot_+1}}",
+                study.clone(),
+                "70.25/3/NaN/{{plot_20}}/{{plot_01}}/{{plot_+1}}",
             ),
             ("{{level}} at {{value}}", drawing, "Upper at NaN"),
             ("[{{level}}]", AlertSource::Price, "[]"),
@@ -2012,6 +2097,83 @@ mod tests {
                 alert.expand_message("NASDAQ:AAPL", None, Timeframe::Min5, &bar, trigger, value),
                 expected,
                 "{message}"
+            );
+        }
+        // Plots by number and by title read the study the first condition watches: titles by
+        // the output label of a name with parts, else by the text after the name's last `: `.
+        let parts: AlertSourceName = serde_json::from_str(
+            r#"{"text":"Osc Signal","template":"{study} {output}","values":{"study":"Osc"},"labels":{"output":"Signal"}}"#,
+        )
+        .unwrap();
+        let other = AlertSource::Study {
+            id: "9".into(),
+            output: 0,
+        };
+        let crossing = AlertCondition::Compare {
+            other: study.clone(),
+            comparison: AlertComparison::Crossing,
+        };
+        let by_study = "70.25 3 70.25 {{plot(\"Lower\")}}";
+        for (source, condition, expected) in [
+            (study.clone(), AlertCondition::Above(100.0), by_study),
+            (AlertSource::Price, crossing, by_study),
+            (
+                AlertSource::Price,
+                AlertCondition::Above(100.0),
+                " {{plot(\"Signal\")}} {{plot(\"Line\")}} {{plot(\"Lower\")}}",
+            ),
+        ] {
+            let mut alert = Alert::new("NASDAQ:AAPL", condition);
+            alert.source = source;
+            alert.message =
+                "{{plot_0}} {{plot(\"Signal\")}} {{plot(\"Line\")}} {{plot(\"Lower\")}}".into();
+            alert.inputs = Some(Box::new(AlertInputs {
+                sources: vec![
+                    (study.clone(), "Osc: Line".into()),
+                    (
+                        AlertSource::Study {
+                            id: "3".into(),
+                            output: 1,
+                        },
+                        parts.clone(),
+                    ),
+                    (other.clone(), "Other: Lower".into()),
+                ],
+                ..AlertInputs::default()
+            }));
+            assert_eq!(
+                alert.expand_message("NASDAQ:AAPL", None, Timeframe::Min5, &bar, trigger, value),
+                expected
+            );
+        }
+        // `{{interval}}` gives the resolution of each kind of interval.
+        let mut alert = Alert::new("NASDAQ:AAPL", AlertCondition::Above(100.0));
+        alert.message = "{{interval}}".into();
+        let n64 = |n| std::num::NonZeroU64::new(n).unwrap();
+        let n32 = |n| std::num::NonZeroU32::new(n).unwrap();
+        for (timeframe, expected) in [
+            (Timeframe::Sec30, "30S"),
+            (Timeframe::Min5, "5"),
+            (Timeframe::Hour1, "60"),
+            (Timeframe::Hour4, "240"),
+            (Timeframe::Custom(n64(5400)), "90"),
+            (Timeframe::Custom(n64(7200)), "120"),
+            (Timeframe::Custom(n64(45)), "45S"),
+            (Timeframe::Custom(n64(172_800)), "2D"),
+            (Timeframe::Day1, "1D"),
+            (Timeframe::Weeks(n32(2)), "2W"),
+            (Timeframe::Month1, "1M"),
+            (Timeframe::Months(n32(3)), "3M"),
+            (Timeframe::Ticks(n64(100)), "100T"),
+            (Timeframe::Range(n64(10)), "10R"),
+            (Timeframe::Volume(n64(1000)), "1000v"),
+            (Timeframe::Delta(n64(500)), "500delta"),
+            (Timeframe::Ms100, "100ms"),
+        ] {
+            assert_eq!(
+                alert.expand_message("NASDAQ:AAPL", None, timeframe, &bar, trigger, |_| None),
+                expected,
+                "{timeframe:?}"
             );
         }
     }
