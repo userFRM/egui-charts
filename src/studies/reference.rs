@@ -12,7 +12,9 @@
 //! Oscillator; Elder for Force Index and Elder Ray; Botes and Siepman for the Vortex indicator; Dreiss for the
 //! Choppiness Index; Hutson for TRIX; Dorsey for the Mass Index; Chande for the Chande Momentum Oscillator;
 //! Coppock) on the same fixture, and rounded to 12 significant digits. Volume signs use exact integer comparisons; the
-//! volatility rows use decimal logarithms at 50-digit precision. Calendar-window rows are
+//! volatility rows use decimal logarithms at 50-digit precision, and the zero trend rows divide
+//! each squared return by the calendar days since the previous bar, a 1440th of a day on the
+//! fixture. Calendar-window rows are
 //! hand-calculated over an inclusive 364-day window for 52W HL% and over one calendar year of
 //! dates, the same date a year earlier included, for 52 Week High/Low.
 //!
