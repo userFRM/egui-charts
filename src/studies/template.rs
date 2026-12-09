@@ -2092,6 +2092,7 @@ impl StudyTemplate {
                 | "Advance/Decline Ratio"
                 | "Cumulative Volume Index"
                 | "Higher Interval Candles"
+                | "52W High/Low"
         ) && declares("original_calculation")
             && !has("original_calculation")
         {
