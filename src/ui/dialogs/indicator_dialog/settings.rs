@@ -3504,7 +3504,10 @@ mod tests {
             ("SuperTrend", "Factor", 0.01),
             ("RCI", "BB StdDev", 0.5),
             ("Volatility Stop", "Multiplier", 0.25),
-            ("GK Vol", "Trading days per year", 0.1),
+            ("GK Vol", "Market closed fraction", 0.1),
+            ("C2C Vol", "Trading days per year", 1.0),
+            ("GK Vol", "Trading days per year", 1.0),
+            ("Zero-Trend Vol", "Trading days per year", 1.0),
         ] {
             let mut study = factory.create(name).unwrap();
             if name == "RCI" {

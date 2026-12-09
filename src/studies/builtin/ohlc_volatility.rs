@@ -45,10 +45,10 @@ impl OhlcVolatility {
         }
     }
 
-    /// Set the days per year the volatility is annualized over, clamped into 0 to
-    /// `f64::MAX`, NaN to 0.
+    /// Set the trading days per year the volatility is annualized over, clamped into 1 to 366
+    /// and rounded to the nearest whole day (halves away from zero), NaN to 1.
     pub fn with_trading_days(mut self, days: f64) -> Self {
-        self.trading_days = super::clamp_param(days, 0.0, f64::MAX);
+        self.trading_days = super::clamp_param(days, 1.0, 366.0).round();
         self
     }
 }
@@ -122,9 +122,13 @@ impl OhlcVolatility {
 impl Indicator for OhlcVolatility {
     crate::studies::inputs::study_inputs!(self;
         period: length("Period", 1, usize::MAX),
-        trading_days: number("Trading days per year", 0.0, f64::MAX),
+        trading_days: number("Trading days per year", 1.0, 366.0, 1.0),
         closed_fraction: number("Market closed fraction", 0.0, 0.999)
-    ; {});
+    ; changed, previous => {
+        if changed == "trading_days" {
+            super::close_to_close_vol::whole_days(&mut self.trading_days, previous)?;
+        }
+    });
 
     fn value_format(&self) -> crate::scales::StudyFormat {
         crate::scales::StudyFormat::Percent

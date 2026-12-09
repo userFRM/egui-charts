@@ -27,10 +27,10 @@ pub struct ZeroTrendVol {
 }
 
 impl ZeroTrendVol {
-    /// Create a zero-trend study over `period` log returns (at least 1).
+    /// Create a zero-trend study over `period` log returns, clamped into 1 to 10000.
     pub fn new(period: usize) -> Self {
         Self {
-            period: period.max(1),
+            period: period.clamp(1, 10_000),
             trading_days: 252.0,
             values: IndicatorValues::new(),
             colors: vec![palette::LIGHT_BLUE],
@@ -38,10 +38,10 @@ impl ZeroTrendVol {
         }
     }
 
-    /// Set the bars per year the volatility is annualized over, clamped into 0 to
-    /// `f64::MAX`, NaN to 0.
+    /// Set the trading days per year the volatility is annualized over, clamped into 1 to 366
+    /// and rounded to the nearest whole day (halves away from zero), NaN to 1.
     pub fn with_trading_days(mut self, days: f64) -> Self {
-        self.trading_days = super::clamp_param(days, 0.0, f64::MAX);
+        self.trading_days = super::clamp_param(days, 1.0, 366.0).round();
         self
     }
 }
@@ -91,9 +91,13 @@ impl Indicator for ZeroTrendVol {
     }
 
     crate::studies::inputs::study_inputs!(self;
-        period: length("Period", 1, usize::MAX),
-        trading_days: number("Trading days per year", 0.0, f64::MAX)
-    ; {});
+        period: length("Period", 1, 10_000),
+        trading_days: number("Trading days per year", 1.0, 366.0, 1.0)
+    ; changed, previous => {
+        if changed == "trading_days" {
+            super::close_to_close_vol::whole_days(&mut self.trading_days, previous)?;
+        }
+    });
 
     fn value_format(&self) -> crate::scales::StudyFormat {
         crate::scales::StudyFormat::Percent

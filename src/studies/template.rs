@@ -469,7 +469,7 @@ impl StudyTemplate {
         // with, from the bottom of the range the input took then; only edits are bounded.
         // The former input kind and finite-number contract still apply to those saved values.
         use InputValue::{Integer, Length, Number};
-        const NARROWED: [(&str, &str, InputValue); 33] = [
+        const NARROWED: [(&str, &str, InputValue); 36] = [
             ("BB", "std_dev", Number(0.0)),
             ("BBW", "std_dev", Number(0.0)),
             ("BBTrend", "multiplier", Number(0.0)),
@@ -483,6 +483,9 @@ impl StudyTemplate {
             ("Vortex", "period", Length(1)),
             ("C2C Vol", "period", Length(1)),
             ("C2C Vol", "trading_days", Number(0.0)),
+            ("GK Vol", "trading_days", Number(0.0)),
+            ("Zero-Trend Vol", "period", Length(1)),
+            ("Zero-Trend Vol", "trading_days", Number(0.0)),
             ("Volatility Stop", "length", Length(1)),
             ("Volatility Stop", "multiplier", Number(0.0)),
             ("ASI", "limit_move", Number(f64::EPSILON)),
@@ -4141,6 +4144,23 @@ mod tests {
                 vec![("period", Length(1)), ("trading_days", Number(0.0))],
                 vec![("period", Length(1)), ("trading_days", Number(0.0))],
             ),
+            // Saved when the days per year took fractions, and from 0 for O-H-L-C and Zero Trend,
+            // whose Period also had no upper bound.
+            (
+                "C2C Vol",
+                vec![("trading_days", Number(252.5))],
+                vec![("trading_days", Number(252.5))],
+            ),
+            (
+                "GK Vol",
+                vec![("trading_days", Number(0.0))],
+                vec![("trading_days", Number(0.0))],
+            ),
+            (
+                "Zero-Trend Vol",
+                vec![("period", Length(20000)), ("trading_days", Number(252.5))],
+                vec![("period", Length(20000)), ("trading_days", Number(252.5))],
+            ),
             (
                 "Volatility Stop",
                 vec![("length", Length(1)), ("multiplier", Number(0.0))],
@@ -4838,6 +4858,8 @@ mod tests {
                 "MA Cross" => Some(("period_0", Length(2001))),
                 "Volume" => Some(("period", Length(2001))),
                 "C2C Vol" => Some(("trading_days", Number(0.5))),
+                "GK Vol" => Some(("trading_days", Number(367.0))),
+                "Zero-Trend Vol" => Some(("trading_days", Number(250.5))),
                 "Volatility Stop" => Some(("multiplier", Number(0.125))),
                 "ASI" => Some(("limit_move", Number(0.075))),
                 "Advance/Decline" => Some(("period", Length(2001))),

@@ -31,10 +31,10 @@ impl CloseToCloseVol {
         }
     }
 
-    /// Set the trading days per year used to annualize volatility, one bar per day,
-    /// clamped into 1 to 366, NaN to 1.
+    /// Set the trading days per year the volatility is annualized over, clamped into 1 to 366
+    /// and rounded to the nearest whole day (halves away from zero), NaN to 1.
     pub fn with_trading_days(mut self, days: f64) -> Self {
-        self.trading_days = super::clamp_param(days, 1.0, 366.0);
+        self.trading_days = super::clamp_param(days, 1.0, 366.0).round();
         self
     }
 }
@@ -43,6 +43,25 @@ impl Default for CloseToCloseVol {
     fn default() -> Self {
         Self::new(10)
     }
+}
+
+/// Refuse an edit to a fractional number of days per year, putting `previous` back. A value
+/// applied unchanged and a saved one being restored keep their fraction.
+pub(super) fn whole_days(
+    days: &mut f64,
+    previous: crate::studies::InputValue,
+) -> Result<(), crate::studies::StudyError> {
+    let held = crate::studies::InputValue::Number(*days);
+    if days.fract() == 0.0
+        || previous == held
+        || crate::studies::inputs::restores("trading_days", &held)
+    {
+        return Ok(());
+    }
+    if let crate::studies::InputValue::Number(previous) = previous {
+        *days = previous;
+    }
+    Err(crate::studies::StudyError::invalid_input("trading_days"))
 }
 
 impl CloseToCloseVol {
@@ -106,8 +125,12 @@ impl Indicator for CloseToCloseVol {
 
     crate::studies::inputs::study_inputs!(self;
         period: length("Period", 2, usize::MAX),
-        trading_days: number("Trading days per year", 1.0, 366.0)
-    ; {});
+        trading_days: number("Trading days per year", 1.0, 366.0, 1.0)
+    ; changed, previous => {
+        if changed == "trading_days" {
+            whole_days(&mut self.trading_days, previous)?;
+        }
+    });
 
     fn value_format(&self) -> crate::scales::StudyFormat {
         crate::scales::StudyFormat::Percent

@@ -618,8 +618,43 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             vec![
                 (Number(0.0), false),
                 (Number(1.0), true),
+                (Number(252.5), false),
                 (Number(366.0), true),
                 (Number(366.5), false),
+            ],
+        ),
+        (
+            "GK Vol",
+            "trading_days",
+            "Trading days per year",
+            vec![
+                (Number(0.0), false),
+                (Number(1.0), true),
+                (Number(252.5), false),
+                (Number(366.0), true),
+                (Number(367.0), false),
+            ],
+        ),
+        (
+            "Zero-Trend Vol",
+            "trading_days",
+            "Trading days per year",
+            vec![
+                (Number(0.0), false),
+                (Number(1.0), true),
+                (Number(252.5), false),
+                (Number(366.0), true),
+                (Number(367.0), false),
+            ],
+        ),
+        (
+            "Zero-Trend Vol",
+            "period",
+            "Period",
+            vec![
+                (Length(1), true),
+                (Length(10000), true),
+                (Length(10001), false),
             ],
         ),
         (
