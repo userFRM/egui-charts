@@ -636,6 +636,12 @@ impl AlertEvaluator {
             let exchange = contexts
                 .iter()
                 .find_map(|(_, reader, ..)| reader.instrument()?.exchange.as_deref());
+            if let Some(instrument) = contexts
+                .iter()
+                .find_map(|(_, reader, ..)| reader.instrument())
+            {
+                engine.set_instrument(symbol, instrument);
+            }
             let value = |timeframe: Timeframe, source: &AlertSource, at: usize| {
                 let context = contexts
                     .iter()
@@ -1813,13 +1819,17 @@ mod tests {
         }
     }
 
-    /// A feed that keys symbols without a venue prefix and reports the exchange when it
-    /// resolves them, as the `SymbolSearch` example and the demo do.
+    /// A feed that keys symbols without a venue prefix and reports the exchange and currencies
+    /// when it resolves them, as the `SymbolSearch` example and the demo do.
     struct Listed(Feed);
 
     impl Datafeed for Listed {
         fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
-            reply.send(Ok(Instrument::new(symbol).with_exchange("NASDAQ")));
+            let instrument = Instrument::new(symbol)
+                .with_exchange("NASDAQ")
+                .with_currency("USD")
+                .with_base_currency("EUR");
+            reply.send(Ok(instrument));
         }
 
         fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
@@ -1836,17 +1846,19 @@ mod tests {
     }
 
     #[test]
-    fn exchange_placeholder_reads_the_resolved_instrument_exchange() {
+    fn message_placeholders_read_the_resolved_instrument() {
         let mut alert = Alert::new("AAPL", crate::model::AlertCondition::Above(250.0));
         alert.timeframe = Some(Timeframe::Min1);
-        alert.message = "{{exchange}}:{{ticker}} closed at {{close}}".into();
+        alert.message =
+            "{{exchange}}:{{ticker}} {{syminfo.basecurrency}}/{{syminfo.currency}} closed at {{close}}"
+                .into();
         assert_eq!(
             fired_messages(
                 Arc::new(Listed(Feed::default())),
                 &IndicatorFactory::new(),
                 alert
             ),
-            ["NASDAQ:AAPL closed at 300"]
+            ["NASDAQ:AAPL EUR/USD closed at 300"]
         );
     }
 

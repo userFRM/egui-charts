@@ -621,6 +621,10 @@ impl LiveFeed {
         if spec.exchange == "Forex" {
             instrument = instrument.with_pip_size(0.0001);
         }
+        if matches!(spec.exchange, "Forex" | "Crypto") {
+            // A synthetic pair quotes its own ticker against the US dollar.
+            instrument = instrument.with_base_currency(spec.symbol);
+        }
         if !sim.continuous
             && let Some(session) = DemoSymbol::session(&sim.symbol)
         {
@@ -2841,6 +2845,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Alert messages read the currencies the alert feed reports: a synthetic pair's own ticker
+    /// as its base currency against the dollar, and the dollar alone for a stock.
+    #[test]
+    fn demo_alerts_read_the_pair_currencies() {
+        use egui_charts::model::{Alert, AlertCondition};
+        use egui_charts::services::{AlertEngine, AlertEvaluator, AlertEvent};
+        // A weekday inside the regular session, so the stock trades.
+        let now = "2026-11-03T15:00:00Z".parse().unwrap();
+        let ctx = egui::Context::default();
+        for (symbol, expected) in [("FOREXA", "FOREXA/USD"), ("STOCKA", "/USD")] {
+            let feed = Arc::new(ready_feed(symbol, now));
+            let mut evaluator = AlertEvaluator::new(feed.clone());
+            let mut alert = Alert::new(symbol, AlertCondition::Above(0.0));
+            alert.timeframe = Some(Timeframe::Min1);
+            alert.message = "{{syminfo.basecurrency}}/{{syminfo.currency}}".into();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let sink = delivered.clone();
+            let engine = AlertEngine::new()
+                .with_alerts(vec![alert])
+                .on_trigger(move |_, event| {
+                    if let AlertEvent::TriggeredForSymbol { message, .. } = event {
+                        sink.lock().unwrap().push(message.clone());
+                    }
+                });
+            let mut errors = Vec::new();
+            for _ in 0..50 {
+                if !delivered.lock().unwrap().is_empty() {
+                    break;
+                }
+                feed.advance(now);
+                errors.extend(evaluator.poll(&engine, &IndicatorFactory::new(), &[], &ctx, now));
+            }
+            assert_eq!(
+                *delivered.lock().unwrap(),
+                [expected],
+                "{symbol}: {errors:?}"
+            );
         }
     }
 

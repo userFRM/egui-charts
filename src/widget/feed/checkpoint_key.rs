@@ -207,6 +207,7 @@ fn instrument_bytes(instrument: &Instrument) -> Option<usize> {
         price_fraction: _,
         volume_decimals: _,
         currency,
+        base_currency,
         unit,
         time_zone,
         session,
@@ -230,6 +231,7 @@ fn instrument_bytes(instrument: &Instrument) -> Option<usize> {
         source,
         root,
         currency,
+        base_currency,
         unit,
     ]
     .into_iter()

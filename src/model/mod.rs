@@ -56,6 +56,8 @@ pub mod tpo;
 mod trading;
 mod watchlist;
 
+#[cfg(feature = "alert-engine")]
+pub(crate) use alert::Listing;
 pub use alert::{
     Alert, AlertCalendar, AlertChannelComparison, AlertComparison, AlertCondition, AlertDelivery,
     AlertFrequency, AlertId, AlertInputs, AlertPositionProgress, AlertRule, AlertSource,

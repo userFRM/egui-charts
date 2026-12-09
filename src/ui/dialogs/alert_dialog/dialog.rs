@@ -1078,7 +1078,8 @@ impl AlertDialog {
                 ui.ctx(),
                 "Placeholders filled in when the alert fires: {{ticker}}, {{exchange}}, \
                  {{interval}}, {{time}}, {{timenow}}, {{open}}, {{high}}, {{low}}, {{close}}, \
-                 {{volume}}, {{value}}, {{plot_0}} to {{plot_19}} and {{plot(\"Title\")}}",
+                 {{volume}}, {{value}}, {{plot_0}} to {{plot_19}}, {{plot(\"Title\")}}, \
+                 {{syminfo.currency}} and {{syminfo.basecurrency}}",
             ));
             ui.end_row();
         });
@@ -2055,7 +2056,12 @@ mod tests {
         h.get_by_role_and_label(Role::MultilineTextInput, "Message")
             .hover();
         h.run_steps(4);
-        for name in ["{{timenow}}", "{{plot_0}}", "{{plot(\"Title\")}}"] {
+        for name in [
+            "{{timenow}}",
+            "{{plot_0}}",
+            "{{plot(\"Title\")}}",
+            "{{syminfo.basecurrency}}",
+        ] {
             assert!(h.query_by_label_contains(name).is_some(), "{name}");
         }
     }

@@ -4,7 +4,7 @@ use chrono::{DateTime, Datelike, NaiveTime, SecondsFormat, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::{Bar, ChartTypeParams, Timeframe, TimezoneId};
+use super::{Bar, ChartTypeParams, Instrument, Timeframe, TimezoneId};
 
 /// The host's identifier of an alert.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -581,19 +581,22 @@ impl Alert {
     /// resolution: minutes and hours as a number of minutes, such as `5` or `240`, other
     /// intervals by their label with the unit in capitals, such as `30S`, `1D`, `3M`, `100T` for
     /// tick bars or `10R` for range bars, and subsecond, volume and delta intervals as labelled;
-    /// `{{exchange}}` the `exchange` the feed reports for the symbol
-    /// ([`Instrument::exchange`](super::Instrument::exchange)), or without one the text before
-    /// the first `:` of the symbol, and `{{ticker}}` the text after that `:` (the whole symbol
-    /// without one), `{{time}}` the open time of `bar` and `{{timenow}}` (also
-    /// `{{trigger_time}}`) the instant `trigger` the alert fired, both in UTC to the second, such
-    /// as `2023-11-14T22:14:21Z`, `{{open}}`, `{{high}}`, `{{low}}`, `{{close}}` and `{{volume}}`
-    /// of `bar`, `{{value}}` the value of the alert's source, `{{plot_0}}` to `{{plot_19}}` the
-    /// value of that output of the study the first condition watches, its source or else the
-    /// study it compares with (empty without one), `{{plot("Title")}}` the value of the first
-    /// output of that study whose name in [`AlertInputs::sources`] carries the English title
-    /// `Title`, left as written without one, `{{output_N}}` the value of output `N` of the study
-    /// the source names (empty if the source is not a study), `{{plot_ID_N}}` the value of
-    /// output `N` of the study `ID` whatever the source is, and `{{level}}` the English
+    /// `{{exchange}}` the [`exchange`](Instrument::exchange) of `instrument`, the symbol's
+    /// instrument as the feed reports it, or without one the text before the first `:` of the
+    /// symbol, `{{ticker}}` the text after that `:` (the whole symbol without one),
+    /// `{{syminfo.currency}}` the instrument's [`currency`](Instrument::currency) and
+    /// `{{syminfo.basecurrency}}` its [`base_currency`](Instrument::base_currency), each empty
+    /// when the instrument has none or `instrument` is `None`, `{{time}}` the open time of `bar`
+    /// and `{{timenow}}` (also `{{trigger_time}}`) the instant `trigger` the alert fired, both in
+    /// UTC to the second, such as `2023-11-14T22:14:21Z`, `{{open}}`, `{{high}}`, `{{low}}`,
+    /// `{{close}}` and `{{volume}}` of `bar`, `{{value}}` the value of the alert's source,
+    /// `{{plot_0}}` to `{{plot_19}}` the value of that output of the study the first condition
+    /// watches, its source or else the study it compares with (empty without one),
+    /// `{{plot("Title")}}` the value of the first output of that study whose name in
+    /// [`AlertInputs::sources`] carries the English title `Title`, left as written without one,
+    /// `{{output_N}}` the value of output `N` of the study the source names (empty if the source
+    /// is not a study), `{{plot_ID_N}}` the value of output `N` of the study `ID` whatever the
+    /// source is, and `{{level}}` the English
     /// name that [`AlertInputs::sources`] gives the drawing or TPO level the first condition tests:
     /// the source if it is one, otherwise the level it compares with or the drawings bounding its
     /// channel, joined by `, `, for a position the level reached last (the entry until its exit),
@@ -632,20 +635,25 @@ impl Alert {
     pub fn expand_message(
         &self,
         symbol: &str,
-        exchange: Option<&str>,
+        instrument: Option<&Instrument>,
         timeframe: Timeframe,
         bar: &Bar,
         trigger: DateTime<Utc>,
         value: impl Fn(&AlertSource) -> Option<f64>,
     ) -> String {
-        self.expand_message_with(symbol, exchange, timeframe, bar, trigger, value, &[])
+        let listing = Listing {
+            exchange: instrument.and_then(|instrument| instrument.exchange.as_deref()),
+            currency: instrument.and_then(|instrument| instrument.currency.as_deref()),
+            base_currency: instrument.and_then(|instrument| instrument.base_currency.as_deref()),
+        };
+        self.expand_message_with(symbol, listing, timeframe, bar, trigger, value, &[])
     }
 
     /// [`expand_message`](Self::expand_message) with occurrence fields; ordinary fields take precedence.
     pub(crate) fn expand_message_with(
         &self,
         symbol: &str,
-        exchange: Option<&str>,
+        listing: Listing<'_>,
         timeframe: Timeframe,
         bar: &Bar,
         trigger: DateTime<Utc>,
@@ -658,7 +666,10 @@ impl Alert {
                 .map_or_else(|| "NaN".to_owned(), |number| number.to_string())
         };
         let (prefix, ticker) = symbol.split_once(':').unwrap_or(("", symbol));
-        let exchange = exchange.filter(|name| !name.is_empty()).unwrap_or(prefix);
+        let exchange = listing
+            .exchange
+            .filter(|name| !name.is_empty())
+            .unwrap_or(prefix);
         let study = |id: &str, output| {
             number(value(&AlertSource::Study {
                 id: id.to_owned(),
@@ -700,6 +711,8 @@ impl Alert {
                 "symbol" => symbol.to_owned(),
                 "exchange" => exchange.to_owned(),
                 "ticker" => ticker.to_owned(),
+                "syminfo.currency" => listing.currency.unwrap_or_default().to_owned(),
+                "syminfo.basecurrency" => listing.base_currency.unwrap_or_default().to_owned(),
                 "timeframe" => timeframe.to_string(),
                 "interval" => resolution(timeframe),
                 "time" => instant(bar.time),
@@ -785,6 +798,17 @@ impl Alert {
 fn plot_placeholder(name: &str) -> Option<(&str, usize)> {
     let (id, output) = name.strip_prefix("plot_")?.rsplit_once('_')?;
     Some((id, output.parse().ok()?))
+}
+
+/// What a message reads about its symbol besides the symbol itself.
+#[derive(Clone, Copy)]
+pub(crate) struct Listing<'a> {
+    /// The exchange the feed reports, for `{{exchange}}`.
+    pub(crate) exchange: Option<&'a str>,
+    /// The quote currency, for `{{syminfo.currency}}`.
+    pub(crate) currency: Option<&'a str>,
+    /// The base currency of a pair, for `{{syminfo.basecurrency}}`.
+    pub(crate) base_currency: Option<&'a str>,
 }
 
 /// `N` of a `plot_N` placeholder: 0 to 19, written without a sign or leading zeros.
@@ -2176,6 +2200,32 @@ mod tests {
                 "{timeframe:?}"
             );
         }
+        // The currencies of a pair, of a stock and of a symbol without them.
+        alert.message = "{{syminfo.basecurrency}}/{{syminfo.currency}}".into();
+        let pair = Instrument::new("FX:EURUSD")
+            .with_currency("USD")
+            .with_base_currency("EUR");
+        let stock = Instrument::new("NASDAQ:AAPL").with_currency("USD");
+        let bare = Instrument::new("NASDAQ:AAPL");
+        for (instrument, expected) in [
+            (Some(&pair), "EUR/USD"),
+            (Some(&stock), "/USD"),
+            (Some(&bare), "/"),
+            (None, "/"),
+        ] {
+            assert_eq!(
+                alert.expand_message(
+                    "NASDAQ:AAPL",
+                    instrument,
+                    Timeframe::Min5,
+                    &bar,
+                    trigger,
+                    value
+                ),
+                expected,
+                "{instrument:?}"
+            );
+        }
     }
 
     #[test]
@@ -2191,8 +2241,17 @@ mod tests {
             ("AAPL", Some("NASDAQ"), "NASDAQ/AAPL"),
             ("AAPL", None, "/AAPL"),
         ] {
+            let instrument =
+                exchange.map(|exchange| Instrument::new(symbol).with_exchange(exchange));
             assert_eq!(
-                alert.expand_message(symbol, exchange, Timeframe::Min1, &bar, time, |_| None),
+                alert.expand_message(
+                    symbol,
+                    instrument.as_ref(),
+                    Timeframe::Min1,
+                    &bar,
+                    time,
+                    |_| None
+                ),
                 expected
             );
         }

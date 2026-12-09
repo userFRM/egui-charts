@@ -212,6 +212,10 @@ pub struct Instrument {
     /// unit and matches only itself, such as "GBp" for pence against "GBP"; other codes match
     /// regardless of case.
     pub currency: Option<String>,
+    /// Base currency of a currency or crypto pair, such as "EUR" for EUR/USD or "BTC" for
+    /// BTC/USD, whose quote currency is [`currency`](Self::currency). `None`, the default, for
+    /// instruments that are not pairs.
+    pub base_currency: Option<String>,
     /// Host-supplied price unit, such as "USD/barrel"; no conversion is performed.
     pub unit: Option<String>,
     /// Exchange time zone.
@@ -270,6 +274,7 @@ impl Instrument {
             price_fraction: None,
             volume_decimals: None,
             currency: None,
+            base_currency: None,
             unit: None,
             time_zone: None,
             session: None,
@@ -447,6 +452,12 @@ impl Instrument {
     /// Sets [`currency`](Self::currency).
     pub fn with_currency(mut self, currency: impl Into<String>) -> Self {
         self.currency = Some(currency.into());
+        self
+    }
+
+    /// Sets [`base_currency`](Self::base_currency).
+    pub fn with_base_currency(mut self, currency: impl Into<String>) -> Self {
+        self.base_currency = Some(currency.into());
         self
     }
 

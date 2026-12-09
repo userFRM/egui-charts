@@ -10,7 +10,7 @@ use crate::data::{FeedError, MaybeSend, Reply};
 use crate::model::{
     Alert, AlertChannelComparison, AlertComparison, AlertCondition, AlertFrequency, AlertId,
     AlertPositionProgress, AlertSource, AlertStatus, AlertTrigger, Bar, BarClock,
-    FootprintAlertEvent, Timeframe,
+    FootprintAlertEvent, Instrument, Listing, Timeframe,
 };
 
 /// Triggers the engine keeps for [`AlertEngine::triggers`], silent entries included.
@@ -232,6 +232,8 @@ struct State {
     triggers: VecDeque<AlertTrigger>,
     /// A stream was watched, so the history was pushed.
     watched: bool,
+    /// The currency and base currency of each symbol, as `set_instrument` last recorded them.
+    currencies: HashMap<String, [Option<String>; 2]>,
 }
 
 /// What the engine remembers of one alert on one symbol.
@@ -481,12 +483,33 @@ impl AlertEngine {
         }
     }
 
+    /// Records the instrument `symbol` resolved to, for the messages of its alerts:
+    /// `{{syminfo.currency}}` reads its [`currency`](Instrument::currency) and
+    /// `{{syminfo.basecurrency}}` its [`base_currency`](Instrument::base_currency), each empty
+    /// when the instrument has none and for a symbol never recorded. `symbol` is the symbol the
+    /// updates name, as [`update`](Self::update) takes it, which may differ from
+    /// [`Instrument::symbol`]. A later call replaces an earlier one. `AlertEvaluator` records
+    /// each instrument its feed resolves; a host that feeds the engine itself calls this.
+    pub fn set_instrument(&self, symbol: &str, instrument: &Instrument) {
+        let codes = [
+            instrument.currency.as_deref(),
+            instrument.base_currency.as_deref(),
+        ];
+        let mut state = self.lock();
+        let kept = state.currencies.get(symbol);
+        if kept.map(|kept| kept.each_ref().map(Option::as_deref)) != Some(codes) {
+            let codes = codes.map(|code| code.map(str::to_owned));
+            state.currencies.insert(symbol.to_owned(), codes);
+        }
+    }
+
     /// Updates active conditions of `symbol` on `timeframe` against the newest of `bars`, oldest
     /// first, at the time `now`. Feed every interval in [`Alert::timeframes`]. `value` resolves a
     /// study, drawing or footprint metric source at a bar index of `bars`, for instance with `Chart::alert_value`;
     /// price and volume come from `bars`, and a [`TPOLevel`](AlertSource::TPOLevel) is the price
-    /// it keeps. `exchange` is the exchange of `symbol` for the
-    /// `{{exchange}}` placeholder, as [`Alert::expand_message`] takes it. Call it each frame with
+    /// it keeps. `exchange` is the exchange of `symbol` for the `{{exchange}}` placeholder, as
+    /// [`Instrument::exchange`] gives it; the currencies come from
+    /// [`set_instrument`](Self::set_instrument). Call it each frame with
     /// the bars of every live chart, but not with a chart in replay. Messages that study conditions
     /// carry reach only alerts the `AlertEvaluator` evaluates.
     pub fn update(
@@ -557,8 +580,10 @@ impl AlertEngine {
             runs,
             restored,
             triggers,
+            currencies,
             ..
         } = &mut *state;
+        let listing = listing(currencies, symbol, exchange);
         for alert in alerts.iter_mut().filter(|alert| {
             (alert.status == AlertStatus::Active || ended_position(alert))
                 && alert.is_valid()
@@ -612,7 +637,7 @@ impl AlertEngine {
                 if !observe(
                     alert,
                     run,
-                    (symbol, exchange, clock),
+                    (symbol, listing, clock),
                     bars,
                     now,
                     &|source, at| value(timeframe, source, at),
@@ -639,7 +664,7 @@ impl AlertEngine {
             let mut more = true;
             while more {
                 let evaluated = run.close.as_ref().and_then(|close| close.evaluated);
-                let result = evaluate(alert, run, symbol, exchange, now, restored.contains(&id));
+                let result = evaluate(alert, run, symbol, listing, now, restored.contains(&id));
                 more = run.close.as_ref().and_then(|close| close.evaluated) != evaluated;
                 run.prune(&intervals);
                 let Some((bar, messages, silent)) = result else {
@@ -783,7 +808,7 @@ impl AlertEngine {
     /// rounding digits, such as `Buy 1 at 100.12, position 1`.
     /// Custom messages expand the usual placeholders using a flat bar at the fill price at 15
     /// significant digits, with its source time and zero volume, and `exchange` as
-    /// [`Alert::expand_message`] takes it; the trigger reports the exact fill price. A fill
+    /// [`update`](Self::update) takes it; the trigger reports the exact fill price. A fill
     /// carries no study values, so `{{plot_ID_N}}` reads `NaN`. Strategy-fill alerts need no
     /// price-reader subscription. `{{order_id}}`, `{{side}}` (`Buy` or `Sell`), `{{quantity}}`,
     /// `{{position}}`, the signed position after the fill, `{{market_position}}` (`long`, `flat`
@@ -1177,8 +1202,10 @@ impl AlertEngine {
             watchlists,
             triggers,
             restored,
+            currencies,
             ..
         } = &mut *state;
+        let listing = listing(currencies, symbol, exchange);
         for alert in alerts.iter_mut().filter(|alert| {
             alert.status == AlertStatus::Active
                 && alert.is_valid()
@@ -1230,7 +1257,7 @@ impl AlertEngine {
                     let bar = Bar::new(time, flat, flat, flat, flat, 0.0);
                     alert.expand_message_with(
                         symbol,
-                        exchange,
+                        listing,
                         timeframe,
                         &bar,
                         time,
@@ -1524,11 +1551,27 @@ impl Alerts for AlertEngine {
     }
 }
 
+/// What the messages of `symbol` read besides it: `exchange` and the currencies recorded for it.
+fn listing<'a>(
+    currencies: &'a HashMap<String, [Option<String>; 2]>,
+    symbol: &str,
+    exchange: Option<&'a str>,
+) -> Listing<'a> {
+    let [currency, base_currency] = currencies
+        .get(symbol)
+        .map_or([None, None], |codes| codes.each_ref().map(Option::as_deref));
+    Listing {
+        exchange,
+        currency,
+        base_currency,
+    }
+}
+
 /// Observe one interval before testing the complete set of conditions.
 fn observe(
     alert: &Alert,
     run: &mut Run,
-    (symbol, exchange, clock): (&str, Option<&str>, &BarClock),
+    (symbol, listing, clock): (&str, Listing<'_>, &BarClock),
     bars: &[Bar],
     now: DateTime<Utc>,
     value: &impl Fn(&AlertSource, usize) -> Option<f64>,
@@ -1659,11 +1702,12 @@ fn observe(
         let values = std::cell::RefCell::new(Vec::new());
         let mut message = None;
         if holds && timeframe == alert.timeframe.unwrap_or_default() {
-            alert.expand_message(symbol, exchange, timeframe, &bars[at], now, |src| {
+            let collect = |src: &AlertSource| {
                 let found = source(src, at);
                 values.borrow_mut().push((src.clone(), found));
                 found
-            });
+            };
+            alert.expand_message_with(symbol, listing, timeframe, &bars[at], now, collect, &[]);
             message = rules.iter().find_map(|(src, _)| text(src, at));
         }
         Observation {
@@ -1720,7 +1764,7 @@ fn evaluate(
     alert: &mut Alert,
     run: &mut Run,
     symbol: &str,
-    exchange: Option<&str>,
+    listing: Listing<'_>,
     now: DateTime<Utc>,
     restored: bool,
 ) -> Option<(Bar, Vec<String>, bool)> {
@@ -1882,14 +1926,16 @@ fn evaluate(
             Some(text) if alert.message.is_empty() => text.clone(),
             Some(text) => alert.expand_message_with(
                 symbol,
-                exchange,
+                listing,
                 first,
                 &primary.bar,
                 now,
                 value,
                 &[("alert_message", text.clone())],
             ),
-            None => alert.expand_message(symbol, exchange, first, &primary.bar, now, value),
+            None => {
+                alert.expand_message_with(symbol, listing, first, &primary.bar, now, value, &[])
+            }
         }
     };
     let Some(progress) = position else {
@@ -5357,6 +5403,53 @@ mod tests {
         }
         deliver("Turns", &[event(2, 160, None)]);
         assert_eq!(triggers(&host), []);
+    }
+
+    /// Messages read the currencies last recorded for the symbol their updates name, on bars and
+    /// on events alike, and empty for a symbol never recorded.
+    #[test]
+    fn messages_read_the_currencies_recorded_for_their_symbol() {
+        use crate::model::CustomAlertEvent;
+        let on = |symbol: &str, condition| {
+            let mut alert = alert(condition, AlertFrequency::EveryTime);
+            alert.symbol = symbol.into();
+            alert.message = "{{syminfo.basecurrency}}/{{syminfo.currency}}".into();
+            alert
+        };
+        let host = Host::new(vec![
+            on("FX:EURUSD", AlertCondition::Above(0.0)),
+            on("NASDAQ:AAPL", AlertCondition::Above(0.0)),
+            on("FX:EURUSD", AlertCondition::CustomEvents("Turns".into())),
+        ]);
+        host.engine.connect_custom_events("Turns");
+        host.events();
+        // The feed names the pair without its venue; a later instrument replaces the first.
+        let pair = Instrument::new("EURUSD").with_currency("USD");
+        for base in ["EUR", "GBP"] {
+            let instrument = pair.clone().with_base_currency(base);
+            host.engine.set_instrument("FX:EURUSD", &instrument);
+        }
+        for symbol in ["FX:EURUSD", "NASDAQ:AAPL"] {
+            let bars = [bar(0, 1.0, 1.0)];
+            host.engine
+                .update(symbol, None, Timeframe::Min1, &bars, time(30), |_, _| None);
+        }
+        let turn = [CustomAlertEvent::new(1, time(40), "Turn")];
+        host.engine
+            .custom_events("Turns", "FX:EURUSD", None, Timeframe::Min1, &turn, time(40));
+        let fired: Vec<_> = triggers(&host)
+            .into_iter()
+            .map(|(symbol, .., message)| (symbol, message))
+            .collect();
+        let at = |symbol: &str, message: &str| (symbol.to_owned(), message.to_owned());
+        assert_eq!(
+            fired,
+            [
+                at("FX:EURUSD", "GBP/USD"),
+                at("NASDAQ:AAPL", "/"),
+                at("FX:EURUSD", "GBP/USD"),
+            ]
+        );
     }
 
     /// A price level or channel boundary reached and left between two evaluations fires from the
