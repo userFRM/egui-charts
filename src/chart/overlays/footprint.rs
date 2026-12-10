@@ -357,6 +357,17 @@ pub(crate) fn render_footprint_read(
     flow: FootprintView<'_>,
     config: &FootprintConfig,
 ) {
+    render_footprint_read_with_info_boxes(painter, mapping, bars, flow, config, None);
+}
+
+pub(crate) fn render_footprint_read_with_info_boxes(
+    painter: &Painter,
+    mapping: &ChartMapping,
+    bars: &[Bar],
+    flow: FootprintView<'_>,
+    config: &FootprintConfig,
+    mut deferred_info_boxes: Option<&mut Vec<Shape>>,
+) {
     let Some(width) = footprint_column_width(mapping.bar_spacing, config) else {
         return;
     };
@@ -902,7 +913,11 @@ pub(crate) fn render_footprint_read(
                 );
             }
             if config.info_box && (!partial || provisional) && text[column][0].is_some() {
-                render_info_box(&painter, mapping, flow, &shown, group, block, config);
+                let mut sink = InfoBoxSink {
+                    painter: &painter,
+                    deferred: deferred_info_boxes.as_deref_mut(),
+                };
+                render_info_box(&mut sink, mapping, flow, &shown, group, block, config);
             }
         }
         if steps && let Some((low, high)) = area {
@@ -1491,11 +1506,27 @@ fn contrasting_text(fill: Color32) -> Color32 {
     }
 }
 
+struct InfoBoxSink<'a> {
+    painter: &'a Painter,
+    deferred: Option<&'a mut Vec<Shape>>,
+}
+
+impl InfoBoxSink<'_> {
+    fn emit(&mut self, shape: Shape) {
+        match self.deferred.as_deref_mut() {
+            Some(out) => out.push(shape),
+            None => {
+                self.painter.add(shape);
+            }
+        }
+    }
+}
+
 /// Writes a bar's sell and buy totals below their ladder cells, and its delta and total volume in
 /// a box below them: beside their labels, or as values alone, compact if need be, where the labels
 /// do not fit. Each part is drawn whole or not at all.
 fn render_info_box(
-    painter: &Painter,
+    sink: &mut InfoBoxSink<'_>,
     mapping: &ChartMapping,
     flow: FootprintView<'_>,
     shown: &FootprintBarView<'_>,
@@ -1503,6 +1534,7 @@ fn render_info_box(
     block: Rect,
     config: &FootprintConfig,
 ) {
+    let painter = sink.painter;
     let (Some((&lowest, _)), Some((&highest, _))) = (
         shown.levels.first_key_value(),
         shown.levels.last_key_value(),
@@ -1516,6 +1548,10 @@ fn render_info_box(
     if !low_edge.is_finite() || !high_edge.is_finite() {
         return;
     }
+    let background = config
+        .background
+        .unwrap_or_else(|| painter.ctx().active_theme().chart.bg)
+        .to_opaque();
     let bottom = low_edge.max(high_edge);
     let font = FontId::monospace(10.0);
     let text = |value, color| {
@@ -1531,7 +1567,9 @@ fn render_info_box(
         }
         let bounds = Align2::CENTER_TOP.anchor_size(pos2(side.center().x, top), galley.size());
         if galley.size().x <= side.width() && mapping.rect.contains_rect(bounds) {
-            painter.galley(bounds.min, galley, color);
+            let backdrop = bounds.expand2(vec2(2.0, 1.0)).intersect(mapping.rect);
+            sink.emit(Shape::rect_filled(backdrop, 2, background));
+            sink.emit(Shape::galley(bounds.min, galley, color));
         }
     }
     let delta = shown.delta();
@@ -1575,28 +1613,28 @@ fn render_info_box(
             return;
         }
     }
-    let background = config
-        .background
-        .unwrap_or_else(|| painter.ctx().active_theme().chart.bg)
-        .to_opaque();
-    painter.rect_filled(bounds, 4, background);
-    painter.rect_stroke(
+    sink.emit(Shape::rect_filled(bounds, 4, background));
+    sink.emit(Shape::rect_stroke(
         bounds,
         4,
         Stroke::new(1.0, config.neutral_color.gamma_multiply(0.25)),
         StrokeKind::Inside,
-    );
+    ));
     let x = bounds.center().x - (labels_width + values_width(&values)) * 0.5;
     for (i, (label, value)) in labels.into_iter().zip(values).enumerate() {
         let y = bounds.top() + 3.0 + i as f32 * line;
         if labelled {
-            painter.galley(pos2(x, y), label, config.text_color);
-            painter.galley(pos2(x + labels_width, y), value, config.text_color);
+            sink.emit(Shape::galley(pos2(x, y), label, config.text_color));
+            sink.emit(Shape::galley(
+                pos2(x + labels_width, y),
+                value,
+                config.text_color,
+            ));
         } else {
             // Delta above total, in the order of the labels they stand without.
             let center = pos2(bounds.center().x, y + line * 0.5);
             let at = Align2::CENTER_CENTER.anchor_size(center, value.size());
-            painter.galley(at.min, value, config.text_color);
+            sink.emit(Shape::galley(at.min, value, config.text_color));
         }
     }
 }

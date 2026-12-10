@@ -2646,7 +2646,8 @@ impl Chart {
                 );
             }
         };
-        let paint_main_series = || {
+        let mut footprint_info_boxes: Vec<egui::Shape> = Vec::new();
+        let mut paint_main_series = || {
             if self.main_series_visible {
                 if self.host_events.annotation_target.borrow().is_some()
                     && pointer.and_then(element_at).is_some_and(|(element, _)| {
@@ -2769,12 +2770,13 @@ impl Chart {
                                 price_rect.right(),
                             );
                         }
-                        crate::chart::overlays::render_footprint_read(
+                        crate::chart::overlays::render_footprint_read_with_info_boxes(
                             &clipped_painter,
                             &mapping,
                             bars,
                             flow,
                             config,
+                            Some(&mut footprint_info_boxes),
                         );
                         #[cfg(feature = "studies")]
                         crate::chart::overlays::render_footprint_annotations(
@@ -2957,6 +2959,11 @@ impl Chart {
                 }
             }
             _ => {}
+        }
+        if !footprint_info_boxes.is_empty() {
+            clipped_painter
+                .with_clip_rect(price_rect.intersect(clipped_painter.clip_rect()))
+                .extend(footprint_info_boxes);
         }
         for study in studies
             .indicators()

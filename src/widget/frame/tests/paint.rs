@@ -4332,3 +4332,163 @@ fn chart_volume_lies_beneath_the_studies_added_before_it() {
         );
     }
 }
+
+/// Footprint per-side column totals and `Delta`/`Total` info boxes paint above the Volume study
+/// overlay, with opaque chart-background backing behind both, in dark and light themes (#4978).
+#[cfg(feature = "studies")]
+#[test]
+fn footprint_info_box_and_column_totals_paint_above_volume_overlay() {
+    use crate::chart::overlays::{FootprintConfig, FootprintMode};
+    use crate::data::Footprint;
+    use crate::model::{Bar, BarClock, BarData, OrderSide, Tick, Timeframe};
+    use crate::theme::ThemeExt;
+
+    for dark in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+        let bars: Vec<_> = (0..6)
+            .map(|minute| {
+                let time = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(minute);
+                if minute % 2 == 0 {
+                    Bar::new(time, 100.0, 109.0, 100.0, 109.0, 200.0)
+                } else {
+                    Bar::new(time, 109.0, 109.0, 100.0, 100.0, 200.0)
+                }
+            })
+            .collect();
+        let mut chart = crate::widget::Chart::new(BarData::from_bars(bars));
+        chart.config_mut().show_volume = true;
+        chart.config_mut().volume_height_fraction = 0.35;
+        chart.apply_synced_time_scale(140.0, 1.0);
+
+        let mut flow = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
+        for bar in chart.bars(crate::widget::SeriesId::MAIN).to_vec() {
+            for level in 100..=109 {
+                let price = level as f64;
+                flow.push(&Tick::new(bar.time, price, 5.0, Some(OrderSide::Sell)))
+                    .unwrap();
+                flow.push(&Tick::new(bar.time, price, 15.0, Some(OrderSide::Buy)))
+                    .unwrap();
+            }
+        }
+        let config = FootprintConfig {
+            modes: vec![FootprintMode::Ladder],
+            info_box: true,
+            ..Default::default()
+        };
+
+        let mut painted = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 640.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    chart.show_footprint(ui, &flow, &config);
+                },
+            );
+            output.textures_delta.clear();
+            painted = output.shapes.into_iter().map(|s| s.shape).collect();
+        }
+
+        let (_, study) = chart
+            .indicators()
+            .find(|(_, study)| study.is_volume())
+            .expect("the chart's volume study");
+        let volume_colors: Vec<_> = (0..2)
+            .flat_map(|line| {
+                (0..study.values().len())
+                    .filter_map(move |bar| study.plot_color(line, bar))
+                    .chain([study.plot_style(line).color])
+            })
+            .collect();
+        let bg = ctx.active_theme().chart.bg.to_opaque();
+        let price = chart.get_rendered_price_rect();
+
+        let volume_columns: Vec<_> = painted
+            .iter()
+            .enumerate()
+            .filter_map(|(at, shape)| match shape {
+                Shape::Rect(rect) if volume_colors.contains(&rect.fill) => Some((at, rect.rect)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !volume_columns.is_empty(),
+            "dark={dark}: volume columns painted"
+        );
+
+        let bg_rects: Vec<_> = painted
+            .iter()
+            .enumerate()
+            .filter_map(|(at, shape)| match shape {
+                Shape::Rect(rect) if rect.fill == bg && price.contains(rect.rect.center()) => {
+                    Some((at, rect.rect))
+                }
+                _ => None,
+            })
+            .collect();
+
+        // Sell total is 50, buy total is 150, Delta is 100, Total is 200.
+        let targets = ["50", "150", "Delta", "Total"];
+        let summary_labels: Vec<_> = painted
+            .iter()
+            .enumerate()
+            .filter_map(|(at, shape)| match shape {
+                Shape::Text(text) if targets.contains(&text.galley.text()) => Some((
+                    at,
+                    text.galley.text().to_owned(),
+                    Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                _ => None,
+            })
+            .filter(|(_, _, rect)| price.contains(rect.center()))
+            .collect();
+
+        for target in targets {
+            let matching: Vec<_> = summary_labels
+                .iter()
+                .filter(|(_, text, _)| text == target)
+                .collect();
+            assert!(!matching.is_empty(), "dark={dark}: missing {target}");
+
+            let mut overlaps = 0;
+            let mut after = 0;
+            for (label_at, _, label_rect) in matching {
+                let mut last_vol_at = None;
+                for &(vol_at, vol_rect) in &volume_columns {
+                    if vol_rect.intersects(*label_rect) {
+                        overlaps += 1;
+                        if vol_at > *label_at {
+                            after += 1;
+                        }
+                        last_vol_at = Some(last_vol_at.map_or(vol_at, |m: usize| m.max(vol_at)));
+                    }
+                }
+                if let Some(vol_at) = last_vol_at {
+                    assert!(
+                        bg_rects.iter().any(|&(bg_at, bg_rect)| {
+                            bg_at > vol_at
+                                && bg_at < *label_at
+                                && bg_rect.contains_rect(*label_rect)
+                        }),
+                        "dark={dark}: {target} lacks an opaque backdrop above the volume bar"
+                    );
+                }
+            }
+            assert!(
+                overlaps > 0,
+                "dark={dark}: no volume column overlapped {target}"
+            );
+            assert_eq!(
+                after, 0,
+                "dark={dark}: {after} of {overlaps} volume columns painted over {target}"
+            );
+        }
+    }
+}
