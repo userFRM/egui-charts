@@ -11,6 +11,8 @@ pub use book_profile::{BookProfile, OrderBookView, render_book_profile};
 mod footprint;
 #[cfg(feature = "studies")]
 pub(crate) use footprint::render_footprint_annotations;
+#[cfg(test)]
+pub(crate) use footprint::render_footprint_read;
 #[cfg(feature = "ui")]
 pub(crate) use footprint::step_color;
 pub use footprint::{
@@ -19,8 +21,8 @@ pub use footprint::{
 };
 pub(crate) use footprint::{
     OPEN_INTEREST_ROWS, automatic_row_height, footprint_column_width, min_row_group,
-    open_interest_request, render_footprint_read, render_footprint_statistics_rows_read, row_edges,
-    row_group, summary_room,
+    open_interest_request, render_footprint_read_with_info_boxes,
+    render_footprint_statistics_rows_read, row_edges, row_group, summary_room,
 };
 mod heatmap_strip;
 mod liquidity_heatmap;
