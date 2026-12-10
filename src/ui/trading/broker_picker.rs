@@ -108,6 +108,7 @@ pub struct BrokerPicker {
     pub tiles: Vec<BrokerTile>,
     open: bool,
     searching: bool,
+    focus_search: bool,
     query: String,
     /// The tile whose connect card is open.
     selected: Option<usize>,
@@ -128,6 +129,7 @@ impl BrokerPicker {
             tiles: std::iter::once(BrokerTile::paper()).chain(tiles).collect(),
             open: false,
             searching: false,
+            focus_search: false,
             query: String::new(),
             selected: None,
             compared: None,
@@ -138,6 +140,7 @@ impl BrokerPicker {
     pub fn open(&mut self) {
         self.open = true;
         self.searching = false;
+        self.focus_search = false;
         self.query.clear();
         self.selected = None;
         self.compared = None;
@@ -165,6 +168,17 @@ impl BrokerPicker {
             .height(760.0)
             .closable(self.selected.is_none())
             .show(ctx, &mut self.open, |ui| {
+                let dialog_title = if self.compared.is_some() {
+                    "Compare brokers"
+                } else {
+                    "Trade with your broker"
+                };
+                let translated_label = l10n::text(ui.ctx(), dialog_title);
+                ui.response().widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Dialog, true, &translated_label)
+                });
+                ui.ctx()
+                    .accesskit_node_builder(ui.response().id, |node| node.set_modal());
                 let inset = 52.0_f32.min((ui.available_width() - TILE.x).max(0.0) / 2.0);
                 let close_rect = Rect::from_min_size(
                     ui.max_rect().right_top() - vec2(24.0, 0.0),
@@ -190,7 +204,9 @@ impl BrokerPicker {
                                 .hint_text(l10n::text(ui.ctx(), "Search"))
                                 .desired_width((ui.available_width() - 88.0).max(40.0)),
                         );
-                        search.request_focus();
+                        if std::mem::take(&mut self.focus_search) {
+                            search.request_focus();
+                        }
                     } else {
                         ui.label(semibold(
                             &l10n::text(ui.ctx(), "Trade with your broker"),
@@ -210,6 +226,7 @@ impl BrokerPicker {
                             .show(ui)
                             .clicked()
                         {
+                            self.focus_search = false;
                             self.compared = match self.compared {
                                 Some(_) => None,
                                 None => {
@@ -225,6 +242,7 @@ impl BrokerPicker {
                                 .clicked()
                         {
                             self.searching = !self.searching;
+                            self.focus_search = self.searching;
                             self.query.clear();
                         }
                     });
@@ -319,6 +337,11 @@ impl BrokerPicker {
             .width(400.0)
             .min_height(0.0)
             .show(ctx, &mut card, |ui| {
+                ui.response().widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Dialog, true, &tile.name)
+                });
+                ui.ctx()
+                    .accesskit_node_builder(ui.response().id, |node| node.set_modal());
                 egui::Frame::new().inner_margin(16).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (icon, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
@@ -681,7 +704,10 @@ fn paint_icon(ui: &Ui, tile: &BrokerTile, rect: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
 
     /// The compared brokers share one row per fact, in the order the brokers give them, and a
     /// broker without a fact shows it as not available, unlike a feature it does not support.
@@ -745,6 +771,110 @@ mod tests {
         assert!(
             harness.query_by_label("Add broker").is_some(),
             "a fourth offered broker can still be added"
+        );
+    }
+
+    /// Opening search focuses the query field once without reclaiming focus after Tab moves away.
+    #[test]
+    fn search_focuses_once_and_allows_tab_navigation() {
+        let mut picker = BrokerPicker::new(vec![BrokerTile::new("acme", "Acme Broker")]);
+        picker.open();
+        let mut harness = Harness::builder()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .with_size(vec2(1080.0, 820.0))
+            .build_ui_state(
+                |ui, picker: &mut BrokerPicker| {
+                    let _ = picker.show(ui.ctx());
+                },
+                picker,
+            );
+        harness.run();
+
+        harness.get_by_label("Search brokers").click();
+        harness.run();
+        assert!(
+            harness.get_by_role(egui::Role::TextInput).is_focused(),
+            "enabling search focuses the search input"
+        );
+
+        harness.key_press(egui::Key::Tab);
+        harness.step();
+        harness.step();
+        assert!(
+            !harness.get_by_role(egui::Role::TextInput).is_focused(),
+            "Tab moves focus out of the search input and keeps it moved"
+        );
+
+        harness.get_by_label("Search brokers").click();
+        harness.run();
+        harness.get_by_label("Search brokers").click();
+        harness.run();
+        assert!(
+            harness.get_by_role(egui::Role::TextInput).is_focused(),
+            "reopening search focuses the search input again"
+        );
+    }
+
+    /// Both the broker picker and its connect card expose modal dialog nodes to AccessKit.
+    #[test]
+    fn picker_and_connect_card_expose_modal_dialog_roles() {
+        let mut picker = BrokerPicker::new(vec![BrokerTile::new("acme", "Acme Broker")]);
+        picker.open();
+        let mut harness = Harness::builder()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .with_size(vec2(1080.0, 820.0))
+            .build_ui_state(
+                |ui, picker: &mut BrokerPicker| {
+                    let _ = picker.show(ui.ctx());
+                },
+                picker,
+            );
+        harness.run();
+
+        let dialog = harness.get_by_role_and_label(egui::Role::Dialog, "Trade with your broker");
+        assert!(dialog.accesskit_node().data().is_modal());
+
+        l10n::set_translator(&harness.ctx, |english| {
+            (english == "Trade with your broker")
+                .then(|| "Translated: Trade with your broker".into())
+        });
+        harness.run();
+        assert!(
+            harness
+                .get_by_role_and_label(egui::Role::Dialog, "Translated: Trade with your broker")
+                .accesskit_node()
+                .data()
+                .is_modal()
+        );
+        l10n::clear_translator(&harness.ctx);
+        harness.run();
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Compare brokers")
+            .click();
+        harness.run();
+        assert!(
+            harness
+                .get_by_role_and_label(egui::Role::Dialog, "Compare brokers")
+                .accesskit_node()
+                .data()
+                .is_modal()
+        );
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Compare brokers")
+            .click();
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Paper Trading")
+            .click();
+        harness.run();
+        assert!(
+            harness
+                .get_by_role_and_label(egui::Role::Dialog, "Paper Trading")
+                .accesskit_node()
+                .data()
+                .is_modal()
         );
     }
 }
