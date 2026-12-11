@@ -944,7 +944,7 @@ Terminal,Toolbars and panels,Selected drawing toolbar,incomplete,host,terminal/s
 Terminal,Toolbars and panels,Study script editor,incomplete,host,terminal/src/commands.rs;terminal/src/studies.rs;terminal/src/layouts.rs,4671
 Terminal,Toolbars and panels,Time and sales panel,incomplete,host,terminal/src/panels.rs,1755
 Terminal,Toolbars and panels,Zoom in / zoom out buttons in the drawing toolbar,incomplete,host,terminal/src/drawings.rs,3889
-Terminal,Trading panel,Account manager,incomplete,host,terminal/src/trading.rs,3890
+Terminal,Trading panel,Account manager,incomplete,host,terminal/src/trading.rs;terminal/src/lib.rs;terminal/src/services.rs,3890;4853
 Terminal,Trading panel,Bottom trading panel container,incomplete,host,terminal/src/trading.rs;terminal/src/layout.rs,3890
 Terminal,Trading panel,Buy/Sell buttons on the chart,unverified,host,terminal/src/trading.rs,
 Terminal,Trading panel,Order ticket,incomplete,host,terminal/src/trading.rs,3285
@@ -987,7 +987,7 @@ Trading,Trading panel,Several take-profit levels on one order,verified,host,src/
 Trading,Trading panel,"Show/hide positions, orders and executions",verified,library,src/ui/trading/mod.rs;src/ui/trading/view.rs;src/ui/drawing_toolbar/utilities/hide_menu.rs;src/ui/drawing_toolbar/state.rs;src/ui/drawing_toolbar/toolbar/mod.rs;src/ui/drawing_toolbar/actions.rs;examples/demo/controller.rs,3532;3531
 Trading,Trading panel,Take-profit and stop-loss buttons on working order labels,verified,host,src/chart/rendering/trading_lines/mod.rs;src/ui/trading/view.rs,3283
 Trading,Trading panel,Time in force and order presets,incomplete,library,src/ui/trading/ticket/mod.rs;src/ui/trading/ticket/form.rs;src/ui/trading/widgets.rs;src/ui/trading/ticket/view.rs;src/ui/trading/mod.rs;src/model/trading.rs;src/services/broker.rs;src/ui/trading/view.rs;src/ui/trading/account_panel/mod.rs;src/ui/trading/account_panel/view.rs;src/chart/rendering/trading_lines/mod.rs;src/scales/time_formatter.rs;src/services/paper.rs;src/chart/rendering/legend/quotes.rs,3283;3535;3844;4273;4335;3531;4722
-Trading,Trading panel,Trade button and broker / paper account picker,verified,host,src/ui/top_toolbar/toolbar.rs;src/ui/trading/broker_picker.rs;terminal/src/trading.rs,
+Trading,Trading panel,Trade button and broker / paper account picker,unverified,host,src/ui/top_toolbar/toolbar.rs;src/ui/trading/broker_picker.rs;terminal/src/trading.rs,4853
 Trading,Trading panel,Trading notifications,verified,host,src/ui/trading/mod.rs;src/ui/trading/events.rs;src/ui/trading/format.rs;src/ui_kit/notifications/toast.rs;src/ui_kit/notifications/panel.rs;src/ui/trading/view.rs;src/services/broker.rs,3279;3432;3433;3533;3534
 Workspace,"News, calendar and social",Dividend and IPO calendars,verified,host,src/ui/widget_bar/panels/calendar.rs;src/data/market.rs,
 Workspace,"News, calendar and social",Earnings calendar,verified,host,src/ui/widget_bar/panels/calendar.rs;terminal/src/panels.rs;src/data/market.rs,3586

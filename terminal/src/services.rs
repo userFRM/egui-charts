@@ -2,7 +2,8 @@
 
 use super::Terminal;
 use egui_charts::services::{
-    Alerts, Broker, Chats, Marks, Notifications, Quotes, Signals, Storage, SymbolSearch,
+    Alerts, Broker, Chats, Marks, Notifications, PaperAccount, Quotes, Signals, Storage,
+    SymbolSearch,
 };
 use egui_charts::ui::export::ExportFormat;
 use egui_charts::ui::trading::BrokerTile;
@@ -35,13 +36,37 @@ pub enum ExportContents {
 type Save = Box<dyn FnMut(ExportFile) -> Result<(), String>>;
 type Play = Box<dyn FnMut(&str, f32)>;
 
+/// What a tile of the broker picker connects: the host's broker, or a paper account, whose
+/// settings the terminal opens itself.
+pub(super) enum Offered {
+    Broker(Arc<dyn Broker>),
+    Paper(Arc<PaperAccount>),
+}
+
+impl Offered {
+    pub(super) fn broker(&self) -> Arc<dyn Broker> {
+        match self {
+            Self::Broker(broker) => broker.clone(),
+            Self::Paper(paper) => paper.clone(),
+        }
+    }
+
+    pub(super) fn paper(&self) -> Option<&Arc<PaperAccount>> {
+        match self {
+            Self::Broker(_) => None,
+            Self::Paper(paper) => Some(paper),
+        }
+    }
+}
+
 /// What the host supplied. Each service is handed to the components that consume it.
 #[derive(Default)]
 pub(super) struct Services {
     pub(super) symbol_search: Option<Arc<dyn SymbolSearch>>,
     pub(super) storage: Option<Arc<dyn Storage>>,
     pub(super) alerts: Option<Arc<dyn Alerts>>,
-    pub(super) brokers: Vec<(BrokerTile, Arc<dyn Broker>)>,
+    /// Never reordered or removed: the connected entry is an index into it.
+    pub(super) brokers: Vec<(BrokerTile, Offered)>,
     pub(super) signals: Vec<Arc<dyn Signals>>,
     pub(super) marks: Option<Arc<dyn Marks>>,
     pub(super) quotes: Option<Arc<dyn Quotes>>,
