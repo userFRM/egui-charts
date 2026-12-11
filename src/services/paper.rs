@@ -894,35 +894,44 @@ impl PaperAccount {
         if let Some(events) = state.events.take() {
             events.end();
         }
-        let State {
-            replay_time,
-            next_id,
-            last,
-            rules,
-            quotes,
-            settings,
-            symbol_types,
-            expirations,
-            continuous,
-            ..
-        } = std::mem::take(&mut *state);
-        *state = State {
-            balance: self.initial,
-            replay_time,
-            next_id,
-            last,
-            rules,
-            quotes,
-            settings,
-            symbol_types,
-            expirations,
-            continuous,
-            ..State::default()
-        };
+        *state = state.restarted(self.initial);
+    }
+
+    /// A new account holding `initial_capital` in `currency`, without orders, positions or
+    /// history, that keeps what [`reset`](Self::reset) keeps of this one: its settings, symbol
+    /// rules, symbol types, expiries and continuous contracts, the host's prices, quotes and
+    /// replay clock, and the count its order ids continue from. This account is left as it was.
+    /// A host uses it to start again in another currency or with another initial capital, which
+    /// an account cannot change, and then feeds its prices to the new account.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `initial_capital` is NaN or infinite.
+    pub fn restart_with(&self, currency: impl Into<String>, initial_capital: f64) -> Self {
+        let account = Self::new(currency, initial_capital);
+        *account.lock() = self.lock().restarted(initial_capital);
+        account
     }
 }
 
 impl State {
+    /// An account holding `balance` with what a reset keeps of this one, and nothing else.
+    fn restarted(&self, balance: f64) -> Self {
+        Self {
+            balance,
+            replay_time: self.replay_time,
+            next_id: self.next_id,
+            last: self.last.clone(),
+            rules: self.rules.clone(),
+            quotes: self.quotes.clone(),
+            settings: self.settings.clone(),
+            symbol_types: self.symbol_types.clone(),
+            expirations: self.expirations.clone(),
+            continuous: self.continuous.clone(),
+            ..Self::default()
+        }
+    }
+
     /// The point value and leverage of `symbol`: its rules', else 1 and the leverage of its
     /// class, else the account's. The most specific term wins.
     fn terms_of(&self, symbol: &str) -> (f64, f64) {
@@ -2123,6 +2132,37 @@ mod tests {
         paper.reset();
         rules.leverage = Some(10.0);
         assert_eq!(rules_of(&paper, "SYM"), rules);
+    }
+
+    /// A restart in another currency keeps what a reset keeps, so its first market order fills
+    /// at once, and leaves the old account as it was.
+    #[test]
+    fn restart_with_keeps_the_hosts_terms_in_a_new_account() {
+        let paper = PaperAccount::new("USD", 100_000.0).leverage(4.0);
+        paper.set_price("SYM", 100.0);
+        paper.set_bid_ask("SYM", Some(99.0), Some(101.0));
+        paper.set_symbol_type("ES", Some(SymbolType::Futures));
+        paper.set_continuous("SYM1!", Some("SYM"));
+        let buy = || OrderRequest::new("SYM1!", OrderSide::Buy, 1.0, OrderType::Market);
+        let first = place(&paper, buy()).unwrap();
+
+        let restarted = paper.restart_with("EUR", 50_000.0);
+        assert_eq!(
+            (restarted.currency(), restarted.initial_capital()),
+            ("EUR", 50_000.0)
+        );
+        assert_eq!(restarted.lock().balance, 50_000.0);
+        assert_eq!(restarted.settings(), paper.settings());
+        assert_eq!(restarted.last_change(), None);
+        let second = place(&restarted, buy()).unwrap();
+        assert_ne!(second, first, "order ids continue");
+        let state = restarted.lock();
+        assert_eq!(state.positions["SYM"].average_price, 101.0);
+        assert_eq!(state.positions["SYM"].quantity, 1.0);
+        assert_eq!(state.symbol_types.get("ES"), Some(&SymbolType::Futures));
+        drop(state);
+        assert_eq!(paper.lock().positions["SYM"].quantity, 1.0);
+        assert_eq!(paper.lock().finished.len(), 1);
     }
 
     /// Markets use a usable two-sided quote; missing, invalid and crossed quotes fall back to

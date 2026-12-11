@@ -3,11 +3,12 @@
 
 use super::core::Direction;
 use super::layout::{Region, panel_frame};
+use super::services::Offered;
 use super::{Action, ExportContents, Terminal};
 use egui::{Role, Sense, WidgetInfo, pos2, vec2};
 use egui_charts::localization as l10n;
 use egui_charts::model::{OrderRequest, OrderSide, OrderType, Quote, StrategyReport, Timeframe};
-use egui_charts::services::{Events, SignalEvent, Signals, UserSettings};
+use egui_charts::services::{Events, PaperAccount, SignalEvent, Signals, UserSettings};
 use egui_charts::ui::Control;
 use egui_charts::ui::context_menu::{ChartContextAction, ContextMenuAction};
 use egui_charts::ui::drawing_toolbar::DrawingToolbarAction;
@@ -75,6 +76,8 @@ pub(super) struct State {
     markers: Option<Arc<ReportMarkers>>,
     /// The chart slots whose signal sources already include the report's.
     marked_slots: usize,
+    /// The connected entry of the broker picker, by index into the offered brokers.
+    connected: Option<usize>,
 }
 
 impl Terminal {
@@ -201,16 +204,18 @@ impl Terminal {
             // Opening a broker account is the host's to offer.
             return Some(Action::BrokerPicker(action));
         };
-        let Some((tile, broker)) = self
+        let Some((index, (tile, offered))) = self
             .services
             .brokers
             .iter()
-            .find(|(tile, _)| tile.id == *id)
+            .enumerate()
+            .find(|(_, (tile, _))| tile.id == *id)
         else {
             return Some(Action::BrokerPicker(action));
         };
-        let (name, broker) = (tile.name.clone(), broker.clone());
+        let (name, broker) = (tile.name.clone(), offered.broker());
         let trading = &mut self.trading;
+        trading.connected = Some(index);
         trading.account.set_service(broker);
         trading.account.account_panel.broker = name.clone();
         trading.account.account_panel.accounts = vec![name];
@@ -223,6 +228,7 @@ impl Terminal {
             AccountPanelAction::SelectSymbol(symbol) => self.switch_symbol(&symbol),
             AccountPanelAction::Disconnect => {
                 self.trading.account.disconnect();
+                self.trading.connected = None;
                 self.studies.settings.trading.instant_orders = false;
             }
             AccountPanelAction::Minimize => self.toggle_dock(Dock::Minimised),
@@ -233,8 +239,65 @@ impl Terminal {
                     return Some(Action::Account(AccountPanelAction::Export { name, csv }));
                 }
             }
-            // Account settings and other accounts are the broker's: the host performs them.
-            action => return Some(Action::Account(action)),
+            action => return self.perform_paper(action).map(Action::Account),
+        }
+        None
+    }
+
+    /// The connected paper account: the one passed to
+    /// [`with_paper_account`](Self::with_paper_account), or the account a reset to another
+    /// currency or initial capital put in its place. `None` while no account offered with
+    /// `with_paper_account` is connected: before the user connects one, after a disconnect and
+    /// while another broker is connected. A host that feeds prices keeps the last account this
+    /// returned.
+    pub fn paper_account(&self) -> Option<&Arc<PaperAccount>> {
+        let (_, offered) = self.services.brokers.get(self.trading.connected?)?;
+        offered.paper()
+    }
+
+    /// Opens the settings of the connected paper account and applies what the user confirmed in
+    /// them. A reset to another currency or initial capital replaces the account with a new one
+    /// on the same settings, in the broker picker too, and connects that one. Returns the actions
+    /// it does not perform: another broker's settings, other accounts, a change of broker and a
+    /// reset to a blank currency or to a capital that is not positive and finite are the host's.
+    fn perform_paper(&mut self, action: AccountPanelAction) -> Option<AccountPanelAction> {
+        let Some(paper) = self.paper_account().cloned() else {
+            return Some(action);
+        };
+        match action {
+            AccountPanelAction::Settings => {
+                self.trading
+                    .account
+                    .account_panel
+                    .open_paper_settings(&paper);
+            }
+            AccountPanelAction::PaperSettings(settings) => paper.set_settings(settings),
+            AccountPanelAction::ResetPaper {
+                currency,
+                initial_capital,
+            } if paper.currency().trim().to_uppercase() == currency.trim().to_uppercase()
+                && paper.initial_capital() == initial_capital =>
+            {
+                paper.reset();
+                self.trading.account.set_service(paper);
+            }
+            AccountPanelAction::ResetPaper {
+                currency,
+                initial_capital,
+            } if initial_capital.is_finite()
+                && initial_capital > 0.0
+                && !currency.trim().is_empty() =>
+            {
+                let currency = currency.trim().to_uppercase();
+                let new = Arc::new(paper.restart_with(currency, initial_capital));
+                for (_, offered) in &mut self.services.brokers {
+                    if offered.paper().is_some_and(|old| Arc::ptr_eq(old, &paper)) {
+                        *offered = Offered::Paper(new.clone());
+                    }
+                }
+                self.trading.account.set_service(new);
+            }
+            action => return Some(action),
         }
         None
     }
@@ -614,7 +677,6 @@ mod tests {
     use chrono::{DateTime, TimeDelta, TimeZone, Utc};
     use egui::{Color32, Pos2, RawInput, Rect, Shape, Vec2};
     use egui_charts::model::{StrategyExit, StrategyTrade};
-    use egui_charts::services::PaperAccount;
     use egui_charts::ui::trading::BrokerTile;
     use egui_charts::widget::{ChartBuilder, ChartLayoutMode};
     use std::cell::RefCell;
@@ -835,6 +897,140 @@ mod tests {
             )
             .drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn account_settings_open_apply_and_reset_the_paper_account() {
+        let paper = Arc::new(PaperAccount::new("USD", 100_000.0));
+        paper.set_price("AAPL", 110.0);
+        let mut terminal = Terminal::new(Arc::new(TestFeed))
+            .with_symbol("AAPL")
+            .with_paper_account(BrokerTile::paper(), paper.clone());
+        settle(&mut terminal);
+        connect(&mut terminal);
+        settle(&mut terminal);
+        let buy = |terminal: &mut Terminal| {
+            terminal.studies.settings.trading.instant_orders = true;
+            terminal.trading.account.display.instant_orders = true;
+            terminal
+                .trading
+                .account
+                .trade("AAPL".into(), OrderSide::Buy);
+            settle(terminal);
+        };
+        buy(&mut terminal);
+        assert!(
+            paper.last_change().is_some(),
+            "the order reaches the account"
+        );
+
+        // Account settings opens the paper account's settings, whose Reset starts it again.
+        let open_settings = |terminal: &mut Terminal| {
+            let panel = frame(terminal, SIZE, vec![]);
+            let button = panel.text_at("Account settings").expect("settings button");
+            let actions = click(terminal, SIZE, button);
+            assert!(actions.is_empty(), "returned to the host: {actions:?}");
+            settle(terminal);
+        };
+        open_settings(&mut terminal);
+        let dialog = frame(&mut terminal, SIZE, vec![]);
+        let reset = dialog.text_at("Reset account…").expect("paper settings");
+        click(&mut terminal, SIZE, reset);
+        settle(&mut terminal);
+        let form = frame(&mut terminal, SIZE, vec![]);
+        let actions = click(
+            &mut terminal,
+            SIZE,
+            form.text_at("Reset").expect("reset form"),
+        );
+        assert!(actions.is_empty(), "returned to the host: {actions:?}");
+        assert!(
+            paper.last_change().is_none(),
+            "the same account starts again"
+        );
+        assert!(Arc::ptr_eq(terminal.paper_account().unwrap(), &paper));
+
+        open_settings(&mut terminal);
+        let dialog = frame(&mut terminal, SIZE, vec![]);
+        let actions = click(&mut terminal, SIZE, dialog.text_at("Ok").expect("Ok"));
+        assert!(actions.is_empty(), "returned to the host: {actions:?}");
+        let mut settings = paper.settings();
+        settings.leverage = 10.0;
+        let apply = AccountPanelAction::PaperSettings(settings.clone());
+        assert!(terminal.run(Action::Account(apply)).is_none());
+        assert_eq!(paper.settings(), settings);
+
+        // Another capital or another currency connects a new account on the same settings, which
+        // the broker picker then connects too, and leaves the account before it as it was.
+        buy(&mut terminal);
+        let before = paper.last_change();
+        assert!(before.is_some(), "the order reaches the account");
+        let mut connected = paper.clone();
+        for (currency, capital) in [("USD", 50_000.0), ("EUR", 50_000.0)] {
+            let reset = AccountPanelAction::ResetPaper {
+                currency: currency.into(),
+                initial_capital: capital,
+            };
+            assert!(terminal.run(Action::Account(reset)).is_none());
+            let new = terminal
+                .paper_account()
+                .cloned()
+                .expect("connected paper account");
+            assert!(!Arc::ptr_eq(&new, &connected));
+            assert_eq!((new.currency(), new.initial_capital()), (currency, capital));
+            assert_eq!(new.settings(), settings);
+            // The new account starts empty and keeps the host's prices: an order reaches it
+            // without a new one.
+            assert_eq!(new.last_change(), None);
+            settle(&mut terminal);
+            buy(&mut terminal);
+            assert!(new.last_change().is_some(), "the order reaches it");
+            connected = new;
+        }
+        assert_eq!(
+            paper.last_change(),
+            before,
+            "the first account is as it was"
+        );
+        // A host's spelling of the currency is read as the reset form writes it: the same terms
+        // start the account again, and other terms are stored trimmed and in upper case.
+        for (currency, capital, same) in [(" eur ", 50_000.0, true), (" usd ", 60_000.0, false)] {
+            let reset = AccountPanelAction::ResetPaper {
+                currency: currency.into(),
+                initial_capital: capital,
+            };
+            assert!(terminal.run(Action::Account(reset)).is_none());
+            let now = terminal.paper_account().cloned().unwrap();
+            assert_eq!(Arc::ptr_eq(&now, &connected), same, "{currency}");
+            assert_eq!(now.currency(), currency.trim().to_uppercase());
+            connected = now;
+        }
+        assert!(
+            terminal
+                .run(Action::Account(AccountPanelAction::Disconnect))
+                .is_none()
+        );
+        assert!(terminal.paper_account().is_none());
+        connect(&mut terminal);
+        assert!(Arc::ptr_eq(terminal.paper_account().unwrap(), &connected));
+
+        // A capital that is not positive and finite is the host's to refuse.
+        let reset = AccountPanelAction::ResetPaper {
+            currency: "EUR".into(),
+            initial_capital: f64::NAN,
+        };
+        assert!(terminal.run(Action::Account(reset)).is_some());
+        assert!(Arc::ptr_eq(terminal.paper_account().unwrap(), &connected));
+
+        // A paper account offered with `with_broker` leaves its settings to the host.
+        let mut terminal = paper_terminal();
+        settle(&mut terminal);
+        connect(&mut terminal);
+        let settings = terminal.run(Action::Account(AccountPanelAction::Settings));
+        assert!(matches!(
+            settings,
+            Some(Action::Account(AccountPanelAction::Settings))
+        ));
     }
 
     #[test]

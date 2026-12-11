@@ -26,6 +26,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - The optional Sell x buy profile footprint appearance shows sell x buy numbers over a proportional histogram, with sell, neutral unknown and buy segments, theme colours at half opacity and a thin POC outline. Apply it in footprint display settings or with `ChartTypeParams::apply_sell_buy_profile`; existing defaults and saved colours keep their meaning.
 
+- `Terminal::with_paper_account` offers a paper account in the terminal's broker picker. Account settings in its account panel open the account's leverage and commissions, and Reset account starts it again. A reset to another currency or initial capital connects a new paper account from `PaperAccount::restart_with` in its place, which keeps the old account's settings, symbol rules, types, expiries, continuous contracts, prices, quotes and replay clock; `Terminal::paper_account` returns the connected account for the host to feed. ([#4853](https://github.com/userFRM/egui-charts/issues/4853))
+
 ### Fixed
 
 - Automatic text in Volume Steps footprints chooses the higher-contrast black or white against the painted cell, without changing its fill. ([#4918](https://github.com/userFRM/egui-charts/issues/4918))
