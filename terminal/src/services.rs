@@ -34,6 +34,7 @@ pub enum ExportContents {
 
 type Save = Box<dyn FnMut(ExportFile) -> Result<(), String>>;
 type Play = Box<dyn FnMut(&str, f32)>;
+type FuturesData = Box<dyn FnMut(&str, bool, bool) -> bool>;
 
 /// What the host supplied. Each service is handed to the components that consume it.
 #[derive(Default)]
@@ -51,12 +52,19 @@ pub(super) struct Services {
     pub(super) save: Option<Save>,
     pub(super) sounds: Vec<String>,
     pub(super) play: Option<Play>,
+    pub(super) futures_data: Option<FuturesData>,
+    /// Per chart slot, the symbol and futures data choices last handed to `futures_data`.
+    pub(super) futures_told: Vec<Option<(String, bool, bool)>>,
 }
 
 impl Terminal {
     /// Connects chart slot `index` to the services the chart consumes and to the theme.
     pub(super) fn wire_slot(&mut self, index: usize) {
         let ctx = self.ctx();
+        // The slot may hold another chart now, which the host is told about afresh.
+        if let Some(told) = self.services.futures_told.get_mut(index) {
+            *told = None;
+        }
         let services = &self.services;
         let chart = &mut self.charts[index];
         chart.config_mut().skip_background = true;

@@ -325,6 +325,42 @@ impl Terminal {
         self
     }
 
+    /// Offers back adjustment of continuous futures and settlement as close on the Symbol tab of
+    /// the chart settings, for a chart whose instrument is a
+    /// [`SymbolType::Futures`](egui_charts::model::SymbolType::Futures) contract, and tells the
+    /// host's feed about them.
+    ///
+    /// The terminal calls `set` with a futures chart's symbol, whether to back-adjust and
+    /// whether to use the settlement as the close once the chart's instrument resolves, and then
+    /// whenever the symbol or either choice differs from what `set` was last told for that chart,
+    /// for example after the choices are applied, undone or redone, or after switching to another
+    /// futures symbol. Only the slots within the arrangement's chart count are told; tabs count
+    /// every slot. A slot forgets what `set` was told for it when it takes another chart (a
+    /// layout is opened, a layout tab is shown or the grid adds a slot), when it falls beyond the
+    /// arrangement's chart count and while its chart is not a resolved futures contract, so `set`
+    /// is called again, possibly with unchanged values, once the slot is counted and its chart
+    /// resolved.
+    ///
+    /// Within one frame the active chart is told last. For charts already resolved, as when a
+    /// layout tab is shown again, charts sharing a symbol with the active chart therefore leave
+    /// the feed on its choices. After a layout is opened each new chart is told in the frame its
+    /// instrument resolves, so the feed ends on the choices of the chart that resolves last.
+    /// `set` passes the choices to the host's feed and returns whether that changed the feed's
+    /// history: `true` reloads every chart showing that symbol, `false` leaves the charts'
+    /// history as it is.
+    ///
+    /// History requests carry no futures data choices, so charts showing the same symbol share
+    /// the feed's choices, which are the ones last handed to `set` for that symbol. A chart
+    /// starts with back adjustment off and settlement as close on; a feed that starts on those
+    /// can return `false` for a chart that keeps them.
+    pub fn with_futures_data(
+        mut self,
+        set: impl FnMut(&str, bool, bool) -> bool + 'static,
+    ) -> Self {
+        self.services.futures_data = Some(Box::new(set));
+        self
+    }
+
     /// Returns the actions for which `intercept` is true from [`show`](Self::show) instead of
     /// performing them. [`run`](Self::run) performs an intercepted action.
     pub fn with_intercept(mut self, intercept: impl FnMut(&Action) -> bool + 'static) -> Self {

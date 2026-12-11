@@ -4,7 +4,7 @@ use super::core::Direction;
 use super::layout::Region;
 use super::{Action, Terminal};
 use egui_charts::localization as l10n;
-use egui_charts::model::TimezoneId;
+use egui_charts::model::{SymbolType, TimezoneId};
 use egui_charts::scales::{DefaultPriceFormatter, PriceFormatter, instrument_price_precision};
 use egui_charts::services::{ConflictChoice, StoreKind, UserSettings};
 use egui_charts::studies::{Indicator, IndicatorFactory, InputKind, StudySource};
@@ -24,7 +24,7 @@ use egui_charts::ui::top_toolbar::components::settings_menu::SettingsAction;
 use egui_charts::ui::top_toolbar::{SettingsDialog, SymbolSearchDialog, TopToolbarAction};
 use egui_charts::ui::widget_bar::{RightBarIcon, WidgetBarAction};
 use egui_charts::widget::settings::ChartSettingsState;
-use egui_charts::widget::{ChartElementId, ChartEvent, PointerTarget, SeriesId};
+use egui_charts::widget::{Chart, ChartElementId, ChartEvent, PointerTarget, SeriesId};
 use egui_charts_scripting::Script;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -122,6 +122,7 @@ impl Terminal {
 
     pub(super) fn studies_poll(&mut self, ctx: &egui::Context) {
         self.poll_script_storage(ctx);
+        self.follow_futures_data();
         // Whichever way the symbol changed, the search lists it among the recent ones.
         let instrument = self.chart().instrument().cloned();
         if let Some(instrument) = instrument
@@ -527,7 +528,61 @@ impl Terminal {
         state.alerts = last.alerts.clone();
         state.trading = last.trading.clone();
         state.adjust_for_dividends = last.adjust_for_dividends;
+        let futures = self.futures_data_offered(self.active);
+        self.studies.settings_dialog.offer_futures_data(futures);
         self.studies.settings_dialog.open(state);
+    }
+
+    /// Whether chart slot `slot` offers the futures data choices: the host follows them and the
+    /// chart shows a futures contract.
+    fn futures_data_offered(&self, slot: usize) -> bool {
+        self.services.futures_data.is_some() && shows_futures(&self.charts[slot])
+    }
+
+    /// Hands the host the symbol and futures data choices of every resolved futures chart in the
+    /// slots the arrangement counts (every slot for tabs) for which they differ from what it was
+    /// last told for that slot, and reloads every chart showing a symbol whose history that
+    /// changed. A slot forgets what it was told when it takes another chart, falls beyond the
+    /// arrangement's chart count or shows no resolved futures chart. The host's feed keeps one
+    /// state per symbol; within one frame the active slot is told last, so among charts told in
+    /// the same frame the feed ends on its choices.
+    fn follow_futures_data(&mut self) {
+        let Some(set) = &mut self.services.futures_data else {
+            return;
+        };
+        let told = &mut self.services.futures_told;
+        told.resize(self.charts.len(), None);
+        // Slots beyond the arrangement's chart count are kept, hidden, until it counts them again.
+        let shown = self.layout.mode.chart_count().min(self.charts.len());
+        told[shown..].fill(None);
+        let active = self.active;
+        let order = (0..shown)
+            .filter(|&slot| slot != active)
+            .chain((active < shown).then_some(active));
+        for slot in order {
+            let chart = &self.charts[slot];
+            // A chart off futures, or loading another symbol, is told again once it resolves.
+            if !shows_futures(chart) {
+                told[slot] = None;
+                continue;
+            }
+            let state = ChartSettingsState::from_chart(chart);
+            let choices = (state.back_adjust_futures, state.settlement_as_close);
+            if matches!(&told[slot], Some((symbol, back_adjust, settlement))
+                if symbol == chart.symbol() && (*back_adjust, *settlement) == choices)
+            {
+                continue;
+            }
+            let symbol = chart.symbol().to_owned();
+            if set(&symbol, choices.0, choices.1) {
+                for chart in &mut self.charts {
+                    if chart.symbol() == symbol {
+                        chart.reload_feed();
+                    }
+                }
+            }
+            told[slot] = Some((symbol, choices.0, choices.1));
+        }
     }
 
     /// Opens the settings of series `id`: the chart's for the main series, the study's for a
@@ -775,6 +830,13 @@ enum ZoneEntryLayout {
     Compact(f32),
     /// The field alone, for a narrow side column.
     Tight(f32),
+}
+
+/// Whether `chart` shows a futures contract, whose data choices the host may follow.
+fn shows_futures(chart: &Chart) -> bool {
+    chart
+        .instrument()
+        .is_some_and(|instrument| instrument.symbol_type == Some(SymbolType::Futures))
 }
 
 /// Where the offset entry sits so it never covers the settings dialog: above it, clear of the
@@ -2307,5 +2369,377 @@ mod tests {
             terminal.chart().indicator_inputs(restored_custom_id),
             Some("Interval 60 Ticks")
         );
+    }
+
+    /// A test feed for #4852 on which `ES1!` and `NQ1!` are futures contracts. It records the
+    /// symbol of every initial history load, which a chart also makes when it reloads.
+    #[derive(Default)]
+    struct FuturesFeed {
+        loads: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl egui_charts::data::Datafeed for FuturesFeed {
+        fn resolve(
+            &self,
+            symbol: &str,
+            reply: egui_charts::data::Reply<egui_charts::model::Instrument>,
+        ) {
+            let instrument = egui_charts::model::Instrument::new(symbol);
+            reply.send(Ok(if symbol.ends_with("1!") {
+                instrument.with_symbol_type(SymbolType::Futures)
+            } else {
+                instrument
+            }));
+        }
+        fn history(
+            &self,
+            request: egui_charts::data::HistoryRequest,
+            reply: egui_charts::data::Reply<egui_charts::data::HistoryPage>,
+        ) {
+            if request.before.is_none() {
+                self.loads.lock().unwrap().push(request.symbol.clone());
+            }
+            TestFeed.history(request, reply);
+        }
+    }
+
+    impl FuturesFeed {
+        /// The symbols loaded since the last call.
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut self.loads.lock().unwrap())
+        }
+    }
+
+    /// What a host's `set` was called with, in order.
+    type FuturesCalls = std::rc::Rc<std::cell::RefCell<Vec<(String, bool, bool)>>>;
+
+    /// A terminal on `symbol` whose host, unless `host` is false, records the futures data
+    /// choices it is handed and keeps one state per symbol, starting on the chart defaults. It
+    /// reports a change of that state unless `refuse` is set, when it reports none and keeps it.
+    fn futures_terminal(
+        symbol: &str,
+        host: bool,
+    ) -> (
+        Terminal,
+        Arc<FuturesFeed>,
+        FuturesCalls,
+        std::rc::Rc<std::cell::Cell<bool>>,
+    ) {
+        let feed = Arc::new(FuturesFeed::default());
+        let calls = FuturesCalls::default();
+        let refuse = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut terminal = Terminal::new(feed.clone())
+            .with_symbol(symbol)
+            .with_storage(Arc::new(MemoryStorage::default()));
+        if host {
+            let (calls, refuse) = (calls.clone(), refuse.clone());
+            let mut feeds = std::collections::HashMap::new();
+            terminal = terminal.with_futures_data(move |symbol, back_adjust, settlement| {
+                calls
+                    .borrow_mut()
+                    .push((symbol.to_owned(), back_adjust, settlement));
+                if refuse.get() {
+                    return false;
+                }
+                let current = feeds.entry(symbol.to_owned()).or_insert((false, true));
+                let changed = *current != (back_adjust, settlement);
+                *current = (back_adjust, settlement);
+                changed
+            });
+        }
+        settle_futures(&mut terminal);
+        (terminal, feed, calls, refuse)
+    }
+
+    fn settle_futures(terminal: &mut Terminal) {
+        for _ in 0..6 {
+            frame(terminal, SIZE, vec![]);
+        }
+    }
+
+    /// The futures data choices of chart slot `slot`.
+    fn futures_choices(terminal: &Terminal, slot: usize) -> (bool, bool) {
+        let state = ChartSettingsState::from_chart(&terminal.charts[slot]);
+        (state.back_adjust_futures, state.settlement_as_close)
+    }
+
+    /// Gives chart slot `slot` the futures data choices `choices` as a user edit.
+    fn set_futures_choices(terminal: &mut Terminal, slot: usize, choices: (bool, bool)) {
+        let mut state = ChartSettingsState::from_chart(&terminal.charts[slot]);
+        (state.back_adjust_futures, state.settlement_as_close) = choices;
+        terminal.charts[slot]
+            .user_action(|chart| state.apply_to_chart(chart))
+            .unwrap();
+    }
+
+    fn told(symbol: &str, back_adjust: bool, settlement: bool) -> Vec<(String, bool, bool)> {
+        vec![(symbol.to_owned(), back_adjust, settlement)]
+    }
+
+    /// Guards #4852: the chart settings offer the futures data choices only on a futures
+    /// contract of a host that follows them. The host hears a futures chart's choices whenever
+    /// they or its symbol differ from what it was last told, whether they changed through the
+    /// settings, undo, redo, a layout or a symbol switch, and its answer decides the reload.
+    #[test]
+    fn futures_data_choices_reach_the_host_and_reload_history() {
+        use egui_charts::ui::top_toolbar::LayoutAction;
+
+        const ROWS: [&str; 2] = ["Back-adjust continuous futures", "Settlement as close"];
+
+        // The Symbol tab scrolls; search it from the top for a row shown above the footer.
+        let find = |terminal: &mut Terminal, label: &str| -> Option<Pos2> {
+            let wheel = |dy: f32| {
+                vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
+                    delta: egui::vec2(0.0, dy),
+                    modifiers: Default::default(),
+                }]
+            };
+            frame(
+                terminal,
+                SIZE,
+                vec![Event::PointerMoved((SIZE / 2.0).to_pos2())],
+            );
+            frame(terminal, SIZE, wheel(5000.0));
+            for _ in 0..20 {
+                // Wheel scrolling animates over several frames.
+                for _ in 0..10 {
+                    frame(terminal, SIZE, vec![]);
+                }
+                let screen = frame(terminal, SIZE, vec![]);
+                if let (Some(pos), Some(ok)) = (screen.text_at(label), screen.text_at("Ok"))
+                    && (label == "Ok" || pos.y < ok.y - 40.0)
+                {
+                    return Some(pos);
+                }
+                frame(terminal, SIZE, wheel(-150.0));
+            }
+            None
+        };
+        let open = |terminal: &mut Terminal| {
+            terminal.run(Action::TopToolbar(TopToolbarAction::OpenSettings));
+            frame(terminal, SIZE, vec![]);
+        };
+
+        for (symbol, host, offered) in [
+            ("AAPL", true, false),
+            ("ES1!", false, false),
+            ("ES1!", true, true),
+        ] {
+            let (mut terminal, _, calls, _) = futures_terminal(symbol, host);
+            // The host hears a futures chart's choices as soon as its instrument resolves.
+            if host {
+                let startup = if offered {
+                    told(symbol, false, true)
+                } else {
+                    vec![]
+                };
+                assert_eq!(calls.take(), startup, "{symbol}");
+            }
+            open(&mut terminal);
+            assert!(
+                find(&mut terminal, "Adjust data for dividends").is_some(),
+                "{symbol}"
+            );
+            for row in ROWS {
+                assert_eq!(
+                    find(&mut terminal, row).is_some(),
+                    offered,
+                    "{symbol} {host}: {row}"
+                );
+            }
+            terminal.studies.settings_dialog.close();
+            // Applying unchanged choices tells the host nothing new.
+            open(&mut terminal);
+            let state = terminal.studies.settings_dialog.settings().clone();
+            settings(&mut terminal, state);
+            settle_futures(&mut terminal);
+            if host {
+                assert_eq!(calls.take(), vec![], "{symbol}");
+            }
+        }
+
+        let (mut terminal, feed, calls, refuse) = futures_terminal("ES1!", true);
+        assert_eq!(calls.take(), told("ES1!", false, true));
+        feed.take();
+
+        open(&mut terminal);
+        let at = find(&mut terminal, ROWS[0]).expect(ROWS[0]);
+        click(&mut terminal, SIZE, at);
+        let ok = find(&mut terminal, "Ok").expect("Ok");
+        click(&mut terminal, SIZE, ok);
+        settle_futures(&mut terminal);
+        assert_eq!(futures_choices(&terminal, 0), (true, true));
+        assert_eq!(calls.take(), told("ES1!", true, true));
+        assert_eq!(feed.take(), ["ES1!"], "a changed choice reloads history");
+
+        for (step, expected) in [
+            (TopToolbarAction::Undo, (false, true)),
+            (TopToolbarAction::Redo, (true, true)),
+        ] {
+            terminal.run(Action::TopToolbar(step.clone()));
+            settle_futures(&mut terminal);
+            assert_eq!(futures_choices(&terminal, 0), expected, "{step:?}");
+            assert_eq!(
+                calls.take(),
+                told("ES1!", expected.0, expected.1),
+                "{step:?}"
+            );
+            assert_eq!(feed.take(), ["ES1!"], "{step:?} reloads history");
+        }
+
+        // Ok without a change, and undoing an edit that leaves the choices, tell the host
+        // nothing and keep the history.
+        open(&mut terminal);
+        let ok = find(&mut terminal, "Ok").expect("Ok");
+        click(&mut terminal, SIZE, ok);
+        settle_futures(&mut terminal);
+        terminal.run(Action::TopToolbar(TopToolbarAction::ChartStyleSelected(
+            egui_charts::model::ChartType::Line,
+        )));
+        terminal.run(Action::TopToolbar(TopToolbarAction::Undo));
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), vec![]);
+        assert_eq!(feed.take(), Vec::<String>::new());
+
+        // A host that reports no change of history keeps the chart's.
+        refuse.set(true);
+        set_futures_choices(&mut terminal, 0, (true, false));
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), told("ES1!", true, false));
+        assert_eq!(feed.take(), Vec::<String>::new());
+        refuse.set(false);
+
+        // Opening a layout tells the host the choices it stored, without Apply.
+        set_futures_choices(&mut terminal, 0, (true, true));
+        settle_futures(&mut terminal);
+        assert!(terminal.run(Action::Layout(LayoutAction::Save)).is_none());
+        settle_futures(&mut terminal);
+        set_futures_choices(&mut terminal, 0, (false, false));
+        settle_futures(&mut terminal);
+        assert_eq!(
+            calls.take(),
+            [told("ES1!", true, true), told("ES1!", false, false)].concat()
+        );
+        let open_layout = Action::Layout(LayoutAction::Open("Unnamed".into()));
+        assert!(terminal.run(open_layout).is_none());
+        settle_futures(&mut terminal);
+        assert_eq!(futures_choices(&terminal, 0), (true, true));
+        assert_eq!(calls.take(), told("ES1!", true, true));
+
+        // Another futures symbol keeps the chart's choices, which the host hears for it.
+        terminal.switch_symbol("NQ1!");
+        settle_futures(&mut terminal);
+        assert_eq!(futures_choices(&terminal, 0), (true, true));
+        assert_eq!(calls.take(), told("NQ1!", true, true));
+    }
+
+    /// Guards #4852 with two chart slots: a change in either reaches the host with that slot's
+    /// symbol and choices, and reloads only the charts that show that symbol, all of them. A
+    /// layout tab switch tells the host every chart it shows again, the active one last, a slot
+    /// the arrangement hides is told only once shown, and a slot that leaves futures is told
+    /// again when it returns.
+    #[test]
+    fn futures_data_choices_follow_each_slot_and_reload_its_symbol() {
+        use egui_charts::ui::top_toolbar::LayoutAction;
+        use egui_charts::widget::ChartLayoutMode;
+
+        let (mut terminal, feed, calls, _) = futures_terminal("ES1!", true);
+        let grid = LayoutAction::SelectGrid(ChartLayoutMode::TwoHorizontal);
+        assert!(terminal.run(Action::Layout(grid)).is_none());
+        settle_futures(&mut terminal);
+        assert_eq!(terminal.active, 0);
+        // The new slot is a chart the host has not heard about.
+        assert_eq!(
+            calls.take(),
+            [told("ES1!", false, true), told("ES1!", false, true)].concat()
+        );
+        feed.take();
+
+        // Both slots show ES1!: a change in the inactive one reloads both, and leaves the
+        // other slot's choices as they were.
+        set_futures_choices(&mut terminal, 1, (true, true));
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), told("ES1!", true, true));
+        assert_eq!(feed.take(), ["ES1!", "ES1!"]);
+        assert_eq!(futures_choices(&terminal, 0), (false, true));
+
+        // The inactive slot switches to NQ1! with its choices, which the host hears for it.
+        terminal.charts[1].set_symbol("NQ1!");
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), told("NQ1!", true, true));
+        feed.take();
+
+        // A change there reloads NQ1! only.
+        set_futures_choices(&mut terminal, 1, (false, false));
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), told("NQ1!", false, false));
+        assert_eq!(feed.take(), ["NQ1!"]);
+
+        // Layout tab A: slot 1 returns to ES1! with back adjustment, slot 0 keeps it off.
+        terminal.charts[1].set_symbol("ES1!");
+        set_futures_choices(&mut terminal, 1, (true, true));
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), told("ES1!", true, true));
+        // Tab B opens with one copy of the active chart, back adjustment off.
+        let tab = |terminal: &mut Terminal, action: LayoutAction| {
+            assert!(terminal.run(Action::Layout(action)).is_none());
+            settle_futures(terminal);
+        };
+        tab(&mut terminal, LayoutAction::CreateNew(String::new()));
+        assert_eq!(terminal.charts.len(), 1);
+        assert_eq!(calls.take(), told("ES1!", false, true));
+        // Back on tab A the host hears both slots again, the active one last.
+        tab(&mut terminal, LayoutAction::Open("Unnamed".into()));
+        assert_eq!(terminal.active, 0);
+        assert_eq!(
+            calls.take(),
+            [told("ES1!", true, true), told("ES1!", false, true)].concat()
+        );
+        // A change in the inactive slot reaches the host when it happens. Slot 0 was last told
+        // back adjustment off, the host now serves it on.
+        set_futures_choices(&mut terminal, 1, (true, false));
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), told("ES1!", true, false));
+        feed.take();
+        // Tab B's chart, in slot 0, has what slot 0 was told, but the host serves other choices.
+        tab(&mut terminal, LayoutAction::Open("Unnamed 2".into()));
+        assert_eq!(futures_choices(&terminal, 0), (false, true));
+        assert_eq!(calls.take(), told("ES1!", false, true));
+        assert_eq!(feed.take(), ["ES1!"]);
+        // Back on tab A the active slot's choices are the ones the host ends on.
+        tab(&mut terminal, LayoutAction::Open("Unnamed".into()));
+        assert_eq!(
+            calls.take(),
+            [told("ES1!", true, false), told("ES1!", false, true)].concat()
+        );
+
+        // A slot the arrangement hides is not told, and is told once shown again.
+        let grid = |mode| LayoutAction::SelectGrid(mode);
+        tab(&mut terminal, grid(ChartLayoutMode::Single));
+        set_futures_choices(&mut terminal, 1, (false, false));
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), vec![]);
+        tab(&mut terminal, grid(ChartLayoutMode::TwoHorizontal));
+        assert_eq!(calls.take(), told("ES1!", false, false));
+
+        // Slot 0 was last told settlement as close on for ES1!, slot 1 on ES1! has it off, which
+        // is what the host serves. Slot 0 leaves for a stock, slot 1 for NQ1!, and slot 0 returns
+        // to ES1! with its own choices: the host must hear them and reload ES1!.
+        assert_eq!(futures_choices(&terminal, 0), (false, true));
+        terminal.charts[0].set_symbol("AAPL");
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), vec![]);
+        terminal.charts[1].set_symbol("NQ1!");
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), told("NQ1!", false, false));
+        feed.take();
+        terminal.charts[0].set_symbol("ES1!");
+        settle_futures(&mut terminal);
+        assert_eq!(calls.take(), told("ES1!", false, true));
+        // One load for the symbol switch, one for the host's change of history.
+        assert_eq!(feed.take(), ["ES1!", "ES1!"]);
     }
 }
