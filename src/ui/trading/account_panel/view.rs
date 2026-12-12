@@ -844,6 +844,13 @@ impl Trading {
                                             Sense::click(),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::Button,
+                                            ui.is_enabled(),
+                                            &cell.text,
+                                        )
+                                    });
                                     cells.rect_filled(chip, 4.0, fill);
                                     let galley = ui.painter().layout_job(semibold(
                                         &cell.text,

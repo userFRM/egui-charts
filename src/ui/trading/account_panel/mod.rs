@@ -1084,6 +1084,37 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
     }
 
     #[test]
+    fn account_symbol_buttons_select_the_symbol_even_when_read_only() {
+        let (trading, _) = working_order_account(Capabilities {
+            read_only: true,
+            ..Default::default()
+        });
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1000.0, 400.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, state: &mut (Trading, Option<AccountPanelAction>)| {
+                    if let Some(action) = state.0.show_account_panel(ui, "OTHER") {
+                        state.1 = Some(action);
+                    }
+                },
+                (trading, None),
+            );
+        h.run();
+        for tab in ["Positions 1", "Orders 1"] {
+            h.get_by_label(tab).click();
+            h.run();
+            h.get_by_role_and_label(egui::Role::Button, "SYM")
+                .click_accesskit();
+            h.run();
+            assert_eq!(
+                h.state_mut().1.take(),
+                Some(AccountPanelAction::SelectSymbol("SYM".into()))
+            );
+        }
+    }
+
+    #[test]
     fn read_only_account_shows_working_rows_and_still_requests_history() {
         let (trading, broker) = working_order_account(Capabilities {
             read_only: true,
