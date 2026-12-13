@@ -28,6 +28,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- The terminal's Copy price copies the text its menu row shows, on the clicked pane's or series' scale, where it wrote the price at the instrument's precision, and the series menu of a compared series opens its alert on that series' symbol, where it named the chart's. ([#4898](https://github.com/userFRM/egui-charts/issues/4898))
+
 - Automatic text in Volume Steps footprints chooses the higher-contrast black or white against the painted cell, without changing its fill. ([#4918](https://github.com/userFRM/egui-charts/issues/4918))
 
 - Small price and volume values in the chart legend keep their direction colour when readable and adjust the text, not the candle, on low-contrast backgrounds. ([#4911](https://github.com/userFRM/egui-charts/issues/4911))
