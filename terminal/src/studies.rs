@@ -571,6 +571,10 @@ impl Terminal {
     }
 
     fn copy_price(&mut self, price: f64) {
+        // A picked row copies the text it showed, on the clicked pane's or series' scale.
+        if let Some(text) = self.menus.copy_price_text() {
+            return self.ctx().copy_text(text.to_owned());
+        }
         let decimals = self
             .chart()
             .instrument()
@@ -2084,8 +2088,8 @@ mod tests {
         }
     }
 
-    /// Guards that the copied price follows the instrument's precision, from the chart menu
-    /// and from the series menu, which the demo showed but never performed.
+    /// Guards that a Copy price action without a picked row follows the instrument's precision,
+    /// from the chart menu and from the series menu, which the demo showed but never performed.
     #[test]
     fn copy_price_uses_the_selected_instruments_precision() {
         let mut terminal = terminal();
@@ -2120,6 +2124,95 @@ mod tests {
         )));
         let text = copied(&terminal).pop().expect("the series menu copies");
         assert_eq!(text, format!("{close:.2}"));
+    }
+
+    /// Guards that a picked Copy price row copies the text it showed, from the chart menu and
+    /// from the series menu, where the terminal wrote the instrument's precision: #4898.
+    #[test]
+    fn copy_price_copies_the_text_of_the_picked_row() {
+        let mut terminal = terminal();
+        terminal
+            .chart_mut()
+            .price_scale_mut()
+            .set_price_precision(Some(4));
+        for _ in 0..4 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        // One frame, returning the text it asked the host to copy.
+        let step = |terminal: &mut Terminal, event| {
+            let ctx = terminal.ctx();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE)),
+                    time: Some(ctx.input(|input| input.time) + 0.1),
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ui| drop(terminal.show(ui)),
+            );
+            let text = output
+                .platform_output
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                });
+            output.drop_without_applying_deltas();
+            text
+        };
+        for menu in ["chart", "series"] {
+            let on = on_series(&terminal);
+            let rect = terminal.chart().get_chart_mapping().rect;
+            // Away from the bar, so the click opens the chart's menu, not the series'.
+            let off = if on.y > rect.center().y {
+                rect.top() + 20.0
+            } else {
+                rect.bottom() - 20.0
+            };
+            let pos = if menu == "chart" {
+                Pos2::new(on.x, off)
+            } else {
+                on
+            };
+            secondary_click(&mut terminal, pos);
+            let shown = frame(&mut terminal, SIZE, vec![]);
+            assert_eq!(
+                shown.text_at("Add indicator on AAPL…").is_some(),
+                menu == "series",
+                "{menu}"
+            );
+            let row = shown
+                .text_starting_with("Copy price ")
+                .unwrap_or_else(|| panic!("{menu}: no Copy price row"));
+            step(&mut terminal, Event::PointerMoved(row));
+            let texts: Vec<_> = [true, false]
+                .into_iter()
+                .filter_map(|pressed| {
+                    let event = Event::PointerButton {
+                        pos: row,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    };
+                    step(&mut terminal, event)
+                })
+                .collect();
+            let [text] = <[_; 1]>::try_from(texts).expect("one copy");
+            assert!(
+                shown.text_at(&format!("Copy price {text}")).is_some(),
+                "{menu}: {text} is not the row's text"
+            );
+            assert_eq!(
+                text.split_once('.').map(|(_, decimals)| decimals.len()),
+                Some(4),
+                "{menu}: {text}"
+            );
+            // Clicks this soon after the menu's would be a double click on the chart.
+            for _ in 0..20 {
+                frame(&mut terminal, SIZE, vec![]);
+            }
+        }
     }
 
     /// Guards that starred studies are saved with the settings and restored on the next start.
