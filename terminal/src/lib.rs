@@ -427,6 +427,42 @@ mod tests {
     }
 
     #[test]
+    fn drawing_bar_picker_offers_colour_emoji() {
+        let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("AAPL");
+        for _ in 0..6 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let screen = frame(&mut terminal, SIZE, vec![]);
+        click(
+            &mut terminal,
+            SIZE,
+            screen.text_at("Icons/Emojis").expect("Icons/Emojis button"),
+        );
+        let screen = frame(&mut terminal, SIZE, vec![]);
+        click(
+            &mut terminal,
+            SIZE,
+            screen.text_input.expect("glyph picker search"),
+        );
+        frame(
+            &mut terminal,
+            SIZE,
+            vec![egui::Event::Text("flag: france".into())],
+        );
+        let screen = frame(&mut terminal, SIZE, vec![]);
+        assert!(
+            screen.text_at("Flag: France").is_some(),
+            "the drawing bar picker must offer emoji outside the monochrome set"
+        );
+        assert!(
+            screen
+                .painted_colour_text_at("\u{1f1eb}\u{1f1f7}")
+                .is_some(),
+            "the drawing bar picker must draw emoji in colour"
+        );
+    }
+
+    #[test]
     fn intercepted_actions_are_returned_not_performed() {
         let is_undo =
             |action: &Action| matches!(action, Action::TopToolbar(TopToolbarAction::Undo));
