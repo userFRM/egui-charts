@@ -835,17 +835,20 @@ impl Terminal {
         match direction {
             Direction::Save => {
                 settings.watchlists = watchlist.lists().to_vec();
+                settings.unlisted_flags = watchlist.unlisted_flags();
                 settings.market_heatmap = self.panels.market.heatmap.selection.clone();
             }
-            Direction::Load if !settings.watchlists.is_empty() => {
-                let selected = self.charts[self.active].symbol().to_owned();
-                *watchlist = WatchlistPanel::new(std::mem::take(&mut settings.watchlists));
-                if let Some(quotes) = &self.services.quotes {
-                    watchlist.set_service(quotes.clone());
+            Direction::Load => {
+                if !settings.watchlists.is_empty() {
+                    let selected = self.charts[self.active].symbol().to_owned();
+                    *watchlist = WatchlistPanel::new(std::mem::take(&mut settings.watchlists));
+                    if let Some(quotes) = &self.services.quotes {
+                        watchlist.set_service(quotes.clone());
+                    }
+                    watchlist.set_selected(&selected);
                 }
-                watchlist.set_selected(&selected);
+                watchlist.set_unlisted_flags(std::mem::take(&mut settings.unlisted_flags));
             }
-            Direction::Load => {}
         }
     }
 
@@ -935,8 +938,9 @@ fn seasonality(bars: &[Bar]) -> Seasonality {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{MemoryStorage, SIZE, TestFeed, frame};
+    use super::super::test_support::{MemoryStorage, SIZE, TestFeed, click, frame};
     use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2};
     use egui_charts::data::{
         Datafeed, HistoryPage, HistoryRequest, Reply, TradePage, TradeRequest,
     };
@@ -1074,6 +1078,66 @@ mod tests {
             lists.iter().any(|list: &Watchlist| list.name == "Mine"),
             "{} lists",
             lists.len()
+        );
+    }
+
+    #[test]
+    fn unlisted_watchlist_flags_survive_a_restart() {
+        use egui_charts::model::WatchlistFlag;
+
+        let storage = Arc::new(MemoryStorage::default());
+        let start = |storage: &Arc<MemoryStorage>| {
+            let mut terminal = terminal().with_storage(storage.clone());
+            frame(&mut terminal, SIZE, vec![]);
+            terminal
+        };
+        let secondary_click = |terminal: &mut Terminal, pos: Pos2| {
+            frame(terminal, SIZE, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    terminal,
+                    SIZE,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        let mut first = start(&storage);
+        first.panels_mut().watchlist.import("Mine", "MSFT");
+
+        let screen = frame(&mut first, SIZE, vec![]);
+        let row = screen.text_at("MSFT").expect("MSFT row");
+        secondary_click(&mut first, row);
+        let menu = frame(&mut first, SIZE, vec![]);
+        let red = menu.text_at("Red").expect("Red flag");
+        click(&mut first, SIZE, red);
+        frame(&mut first, SIZE, vec![]);
+
+        let screen = frame(&mut first, SIZE, vec![]);
+        let row = screen.text_at("MSFT").expect("MSFT row");
+        secondary_click(&mut first, row);
+        let menu = frame(&mut first, SIZE, vec![]);
+        let remove = menu.text_at("Remove from list").expect("Remove from list");
+        click(&mut first, SIZE, remove);
+        frame(&mut first, SIZE, vec![]);
+        assert_eq!(
+            first.panels_mut().watchlist.unlisted_flags(),
+            [("MSFT".to_owned(), WatchlistFlag::Red)]
+        );
+        drop(first);
+
+        let mut second = start(&storage);
+        second
+            .panels_mut()
+            .watchlist
+            .set_flag_filter(Some(WatchlistFlag::Red));
+        assert_eq!(
+            second.panels_mut().watchlist.symbols().collect::<Vec<_>>(),
+            ["MSFT"]
         );
     }
 
