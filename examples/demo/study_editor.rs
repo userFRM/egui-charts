@@ -175,6 +175,8 @@ impl SampleStudyEditor {
 /// The native sample: the close less the close a number of bars before, 10 by default.
 fn sample(title: &str, color: egui::Color32) -> CustomIndicator {
     CustomIndicator::new(title, |bars| difference(bars, 10))
+        // Saving a script rebuilds the catalogue, but leaves this calculation unchanged.
+        .with_layout_version(1)
         .with_overlay(false)
         .with_color(color)
         .with_inputs(

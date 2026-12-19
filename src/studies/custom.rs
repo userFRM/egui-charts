@@ -436,6 +436,8 @@ pub struct CustomIndicator {
     // cannot identify a closure across processes and is never written into a layout.
     #[cfg(feature = "ui")]
     pub(crate) registration: Option<Arc<()>>,
+    #[cfg(feature = "ui")]
+    pub(crate) layout_version: Option<u64>,
 }
 
 impl std::fmt::Debug for CustomIndicator {
@@ -490,6 +492,8 @@ impl CustomIndicator {
             definition: None,
             #[cfg(feature = "ui")]
             registration: None,
+            #[cfg(feature = "ui")]
+            layout_version: None,
         }
     }
 
@@ -703,6 +707,15 @@ impl CustomIndicator {
     /// Set display names for each line (used in legends).
     pub fn with_line_names(mut self, names: Vec<String>) -> Self {
         self.line_names = names;
+        self
+    }
+
+    /// Identify a native calculation across factory rebuilds and application restarts.
+    /// Increment the version when the calculation under this name changes. Layouts compare
+    /// this version only when no [`definition`](Indicator::definition) is supplied.
+    #[cfg(feature = "ui")]
+    pub fn with_layout_version(mut self, version: u64) -> Self {
+        self.layout_version = Some(version);
         self
     }
 

@@ -9,7 +9,9 @@ use crate::drawings::persistence::{DrawingStorage, SaveError, SkippedDrawing};
 use crate::model::{
     ChartType, ChartTypeParams, Marker, MarkerOptions, PriceLine, SeriesStyle, Timeframe,
 };
-use crate::studies::{IndicatorFactory, StudyTemplate};
+use crate::studies::{
+    ConfiguredStudy, CustomIndicator, Indicator, IndicatorFactory, StudyTemplate,
+};
 use crate::widget::settings::{ChartSettingsState, WatermarkMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -22,10 +24,9 @@ pub struct SavedStudy {
     pub id: usize,
     /// Its name, inputs, styles and visibility.
     pub study: StudyTemplate,
-    /// The applied study's definition, such as script source. Older layouts only store
-    /// the factory name and settings.
+    // Absent in older layouts, which restore by name and settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition: Option<String>,
+    calculation: Option<SavedCalculation>,
     /// The host's caption after its title in the legend, empty where the chart derives one.
     pub caption: String,
     /// Whether it widens the automatic range of the price scale.
@@ -278,10 +279,11 @@ impl Chart {
 
     /// Captures the chart's state like [`snapshot`](Self::snapshot), checking through `factory`
     /// that each study can be built again, so that custom studies it registers are accepted.
-    /// A custom closure with no definition must come from the current registration: matching
-    /// names and settings cannot establish that two closures captured the same values.
-    /// A study with a definition stores that text in the layout. Opening the layout fails
-    /// if the factory now supplies a different definition.
+    ///
+    /// Layouts store [`Indicator::definition`] (including script source) or a native
+    /// [`CustomIndicator::with_layout_version`] and refuse a mismatch on open. Without
+    /// either, a custom closure must come from this registration to save. The host must
+    /// then keep that name's calculation stable between launches.
     pub fn snapshot_with(&self, factory: &IndicatorFactory) -> Result<ChartSnapshot, SaveError> {
         if self
             .drawing_store
@@ -311,7 +313,7 @@ impl Chart {
             .map(|(index, (id, study))| SavedStudy {
                 id: id.0,
                 study: StudyTemplate::from_study(study),
-                definition: study.definition().map(str::to_owned),
+                calculation: SavedCalculation::capture(self.studies.indicators()[index].as_ref()),
                 caption: self
                     .host_indicator_inputs(id)
                     .unwrap_or_default()
@@ -448,11 +450,20 @@ impl Chart {
         let (rebuilt, _) = check(&snapshot, factory, self.main_series_scale)
             .map_err(|error| SaveError::Json(serde::ser::Error::custom(error)))?;
         for (applied, registered) in self.studies.indicators().iter().zip(rebuilt) {
-            if applied.definition().is_none()
-                && !same_registration(applied.as_ref(), registered.as_ref())
+            if let Some(custom) = custom_study(applied.as_ref())
+                && custom.definition().is_none()
+                && custom.layout_version.is_none()
+                && !custom
+                    .registration
+                    .as_ref()
+                    .zip(
+                        custom_study(registered.as_ref())
+                            .and_then(|other| other.registration.as_ref()),
+                    )
+                    .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b))
             {
                 return Err(SaveError::Json(serde::ser::Error::custom(format!(
-                    "Cannot verify the calculation of {:?}. Create the study through this factory or supply a matching definition.",
+                    "Cannot verify the calculation of {:?}. Use this factory to create it or supply a layout version.",
                     applied.registered_name()
                 ))));
             }
@@ -892,26 +903,27 @@ fn saved_style(mut style: SeriesStyle) -> SeriesStyle {
     style
 }
 
-// Two closures can have the same type, name and input shape but capture different values.
-// Compare their registration at save time, while the original calculation is still available.
-fn same_registration(
-    applied: &(dyn crate::studies::Indicator + 'static),
-    registered: &(dyn crate::studies::Indicator + 'static),
-) -> bool {
-    use crate::studies::{ConfiguredStudy, CustomIndicator, Indicator};
-    fn custom(mut study: &(dyn Indicator + 'static)) -> Option<&CustomIndicator> {
-        while let Some(wrapper) = study.concrete::<ConfiguredStudy>() {
-            study = wrapper.declared_study();
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum SavedCalculation {
+    Definition(String),
+    // None is a native closure whose factory name the host promises to keep stable.
+    Custom(Option<u64>),
+}
+
+impl SavedCalculation {
+    fn capture(study: &(dyn Indicator + 'static)) -> Option<Self> {
+        if let Some(definition) = study.definition() {
+            return Some(Self::Definition(definition.to_owned()));
         }
-        study.concrete()
+        custom_study(study).map(|custom| Self::Custom(custom.layout_version))
     }
-    match (custom(applied), custom(registered)) {
-        (None, None) => true,
-        (Some(a), Some(b)) => {
-            matches!((&a.registration, &b.registration), (Some(x), Some(y)) if std::sync::Arc::ptr_eq(x, y))
-        }
-        _ => false,
+}
+
+fn custom_study<'a>(mut study: &'a (dyn Indicator + 'static)) -> Option<&'a CustomIndicator> {
+    while let Some(wrapper) = study.concrete::<ConfiguredStudy>() {
+        study = wrapper.declared_study();
     }
+    study.concrete()
 }
 
 /// The studies of a checked snapshot, built in order, and its drawings document.
@@ -933,7 +945,9 @@ fn check(
                 .study
                 .create_with(factory)
                 .map_err(|error| RestoreError::Study { index, error })?;
-            if saved.definition.is_some() && saved.definition.as_deref() != study.definition() {
+            if saved.calculation.is_some()
+                && saved.calculation != SavedCalculation::capture(study.as_ref())
+            {
                 return Err(RestoreError::Calculation(saved.study.name.clone()));
             }
             Ok(study)
@@ -1297,6 +1311,27 @@ mod tests {
         chart.snapshot_with(&factory).unwrap();
         factory.register("Local delta", move || study(2.0));
         assert!(chart.snapshot_with(&factory).is_err());
+        factory.register("Local delta", || {
+            Box::new(CustomIndicator::new("Local delta", |_| vec![]).with_definition("plot(3)"))
+        });
+        assert!(chart.restore_with(&saved, &factory).is_err());
+    }
+
+    #[test]
+    fn layout_accepts_the_same_native_version_in_a_rebuilt_factory() {
+        let catalog = |version| {
+            let mut factory = IndicatorFactory::new();
+            factory.register("Delta", move || {
+                Box::new(CustomIndicator::new("Delta", |_| vec![]).with_layout_version(version))
+            });
+            factory
+        };
+        let mut chart = Chart::new(BarData::default());
+        chart.add_indicator(catalog(1).create("Delta").unwrap());
+        let saved = chart.snapshot_with(&catalog(1)).unwrap();
+        chart.restore_with(&saved, &catalog(1)).unwrap();
+        assert!(chart.restore_with(&saved, &catalog(2)).is_err());
+        assert!(chart.snapshot_with(&catalog(2)).is_err());
     }
 
     #[test]
@@ -1329,7 +1364,7 @@ mod tests {
         json["studies"][0]
             .as_object_mut()
             .unwrap()
-            .remove("definition");
+            .remove("calculation");
         fresh
             .restore_with(&serde_json::from_value(json).unwrap(), &factory)
             .unwrap();
