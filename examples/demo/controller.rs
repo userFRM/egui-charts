@@ -21041,7 +21041,7 @@ mod tests {
                 );
             }
             assert!(text.iter().any(|text| text == "Gap: Missing"), "{text:?}");
-            assert!(text.iter().any(|text| text == "∅"), "{text:?}");
+            assert!(text.iter().any(|text| text == "\u{2013}"), "{text:?}");
             assert!(
                 !text
                     .iter()
