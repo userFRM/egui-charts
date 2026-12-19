@@ -548,7 +548,6 @@ mod tests {
             chart.config_mut().pane_buttons = visibility;
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(800.0, 600.0))
-                .allow_missing_glyphs()
                 .with_accessibility_check(false)
                 .build_ui_state(
                     |ui, chart: &mut Chart| {
@@ -635,7 +634,6 @@ mod tests {
             };
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(800.0, 600.0))
-                .allow_missing_glyphs()
                 .with_accessibility_check(false)
                 .build_ui_state(
                     |ui, chart: &mut Chart| {
@@ -1060,7 +1058,7 @@ mod tests {
     #[test]
     fn top_pane_menu_opens_beside_the_layout_corner_menu() {
         use crate::studies::RSI;
-        use crate::widget::layout::ChartLayout;
+        use crate::widget::layout::{ChartLayout, ChartLink, ChartLinkGroups};
         use egui_kittest::{Harness, kittest::Queryable};
 
         for (top, entry, moved_to) in [(false, "Move pane up", 0), (true, "Move pane down", 1)] {
@@ -1070,18 +1068,29 @@ mod tests {
             if top {
                 assert!(chart.move_pane(pane, 0));
             }
+            // Named groups avoid the layout menu's separate unlinked-circle glyph.
+            let mut layout = ChartLayout::default();
+            layout.set_link_groups(
+                0,
+                ChartLinkGroups {
+                    symbol: ChartLink::Group("A".into()),
+                    interval: ChartLink::Group("B".into()),
+                },
+                true,
+            );
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(800.0, 600.0))
-                // The RSI legend writes a missing value as "∅", and the text field of the layout
-                // menu has no accessible name.
-                .allow_missing_glyphs()
+                .with_context_setup(|ctx| {
+                    crate::theme::apply_to_egui(ctx, &crate::theme::Theme::default());
+                })
+                // The text field of the layout menu has no accessible name.
                 .with_accessibility_check(false)
                 .build_ui_state(
                     |ui, state: &mut (ChartLayout, Chart)| {
                         let (layout, chart) = state;
                         layout.show(ui, &mut [chart]);
                     },
-                    (ChartLayout::default(), chart),
+                    (layout, chart),
                 );
             let rect = harness.state().1.pane_layout.panes[usize::from(!top)].rect;
             harness.hover_at(rect.center());

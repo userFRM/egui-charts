@@ -1511,7 +1511,7 @@ mod tests {
             let empty = shapes
                 .iter()
                 .filter(
-                    |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "∅"),
+                    |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "\u{2013}"),
                 )
                 .count();
             assert_eq!(empty, empty_values, "{name} legend");
