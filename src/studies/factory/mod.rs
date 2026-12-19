@@ -560,6 +560,15 @@ impl IndicatorFactory {
         }
         self.defaults.remove(&name);
         self.hosts.insert(name.clone());
+        #[cfg(feature = "ui")]
+        let constructor = {
+            let registration = std::sync::Arc::new(());
+            move || {
+                let mut study = constructor();
+                ConfiguredStudy::mark_registration(study.as_mut(), &registration);
+                study
+            }
+        };
         self.constructors
             .insert(name, (Some(category), Box::new(constructor)));
         true

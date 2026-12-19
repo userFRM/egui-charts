@@ -1138,6 +1138,18 @@ impl ConfiguredStudy {
         self.study.as_ref()
     }
 
+    #[cfg(feature = "ui")]
+    pub(super) fn mark_registration(
+        study: &mut (dyn Indicator + 'static),
+        registration: &std::sync::Arc<()>,
+    ) {
+        if let Some(custom) = study.concrete_mut::<super::CustomIndicator>() {
+            custom.registration = Some(registration.clone());
+        } else if let Some(wrapper) = study.concrete_mut::<Self>() {
+            Self::mark_registration(wrapper.study.as_mut(), registration);
+        }
+    }
+
     #[cfg(all(feature = "widget", feature = "studies"))]
     pub(crate) fn rebind_historical_option_chain(
         &mut self,

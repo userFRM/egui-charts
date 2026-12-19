@@ -175,6 +175,8 @@ impl SampleStudyEditor {
 /// The native sample: the close less the close a number of bars before, 10 by default.
 fn sample(title: &str, color: egui::Color32) -> CustomIndicator {
     CustomIndicator::new(title, |bars| difference(bars, 10))
+        // Saving a script rebuilds the catalogue, but leaves this calculation unchanged.
+        .with_layout_version(1)
         .with_overlay(false)
         .with_color(color)
         .with_inputs(
@@ -976,6 +978,21 @@ mod tests {
                 .iter()
                 .any(|(text, _)| *text == coloured)
         );
+        // Save changed the registered script, but the chart still runs the opposite calculation.
+        let error = app.capture_layout().unwrap_err();
+        assert!(error.contains("the calculation registered for \"Close difference\" differs"));
+        assert_eq!(values(&app.chart, id), [None, Some(-3.0), Some(-5.0)]);
+
+        // Apply the saved text before checkpointing the workspace. Keep a non-default input.
+        click(&mut app, &ctx, "Apply");
+        calculated(&mut app, &ctx);
+        let id = study_id(&app.chart, "Close difference");
+        assert_eq!(values(&app.chart, id), [None, Some(3.0), Some(5.0)]);
+        app.chart
+            .indicator_mut(id)
+            .unwrap()
+            .set_input("lookback", InputValue::Length(2))
+            .unwrap();
         // The restarted application has storage: its first-visit choice is already answered.
         let answered = super::super::owndata::store::Saved {
             asked: true,
@@ -1009,7 +1026,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let saved_version = ("Lookback bars".to_owned(), InputValue::Length(1));
+        let saved_version = ("Lookback bars".to_owned(), InputValue::Length(2));
         assert_eq!(
             restored_study(&restored),
             std::slice::from_ref(&saved_version)
@@ -1017,9 +1034,24 @@ mod tests {
         restored.paste_drawing_text(&app.chart.copy_indicator(id).unwrap());
         assert_eq!(restored_study(&restored).len(), 2);
         restored.load_study_template(&app.chart.study_template_set());
+        assert_eq!(
+            restored_study(&restored),
+            std::slice::from_ref(&saved_version)
+        );
+        // A layout from before the edits opens only with the script it was saved with.
+        assert!(!restored.restore_layout(
+            "Before the edits".into(),
+            layout.clone(),
+            Ok(Vec::new())
+        ));
         assert_eq!(restored_study(&restored), [saved_version]);
-        // A layout saved before those edits opens too.
+        edit(&mut restored, &ctx, &coloured, negated);
+        click(&mut restored, &ctx, "Save");
         assert!(restored.restore_layout("Before the edits".into(), layout, Ok(Vec::new())));
+        assert_eq!(
+            restored_study(&restored),
+            [("Bars back".to_owned(), InputValue::Length(1))]
+        );
 
         // A template saved on 9e84e7444 keeps the Offset of a script that discovers histories.
         let (source, saved) = (
