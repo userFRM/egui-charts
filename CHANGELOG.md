@@ -28,6 +28,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- The terminal keeps starred drawing tools, cursor modes and registered tool favourites, and the favourites strip's visibility and position, across restarts. ([#3765](https://github.com/userFRM/egui-charts/issues/3765))
 - In short windows, the Go to date calendar scrolls without moving the title, Go or Cancel. This also applies to custom ranges. ([#4967](https://github.com/userFRM/egui-charts/issues/4967))
 
 - Automatic text in Volume Steps footprints chooses the higher-contrast black or white against the painted cell, without changing its fill. ([#4918](https://github.com/userFRM/egui-charts/issues/4918))
