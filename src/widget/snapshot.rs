@@ -147,6 +147,12 @@ pub struct ChartSnapshot {
     trade_profile_edits: TradeProfiles,
     /// Whether the main series is drawn.
     pub main_series_visible: bool,
+    /// The main series' labels, price line, base line and click tolerance; absent in older
+    /// layouts, which restore the defaults. [`main_series_alerts`](Self::main_series_alerts) and
+    /// [`main_series_display_format`](Self::main_series_display_format) hold its alert levels
+    /// and number format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_series_style: Option<SeriesStyle>,
     /// Visibility and style of the main series' alert levels; absent in older layouts.
     #[serde(default)]
     pub main_series_alerts: crate::model::SeriesAlerts,
@@ -338,6 +344,7 @@ impl Chart {
             chart_type_params: self.chart_type_params.clone(),
             trade_profile_edits: self.trade_profiles.clone(),
             main_series_visible: self.main_series_visible,
+            main_series_style: Some(saved_style(self.main_series_style.clone())),
             main_series_alerts: self.main_series_style.alerts,
             main_series_display_format: saved_style(self.main_series_style.clone()).display_format,
             settings: {
@@ -531,6 +538,11 @@ impl Chart {
         self.set_chart_type_params(snapshot.chart_type_params.clone());
         self.trade_profiles = snapshot.trade_profile_edits.clone();
         self.set_main_series_visible(snapshot.main_series_visible);
+        // A function is not saved, so the chart keeps its own.
+        self.main_series_style = SeriesStyle {
+            autoscale: self.main_series_style.autoscale.take(),
+            ..snapshot.main_series_style.clone().unwrap_or_default()
+        };
         self.main_series_style.alerts = snapshot.main_series_alerts;
         self.main_series_style.display_format = snapshot.main_series_display_format;
         let mut settings = snapshot.settings.clone();
@@ -863,6 +875,17 @@ fn saved_style(mut style: SeriesStyle) -> SeriesStyle {
     }
     if !style.base_line_width.is_finite() {
         style.base_line_width = 0.0;
+    }
+    if !style.price_line_width.is_finite() {
+        style.price_line_width = 0.0;
+    }
+    if !style.hit_tolerance.is_finite() {
+        // An infinite distance reaches every bar, and no distance is within NaN.
+        style.hit_tolerance = if style.hit_tolerance == f32::INFINITY {
+            f32::MAX
+        } else {
+            -1.0
+        };
     }
     style
 }
@@ -3108,6 +3131,55 @@ mod tests {
             document["main_series_alerts"] = serde_json::from_str(saved).unwrap();
             assert_eq!(restored(document.clone()), loaded, "{saved}");
         }
+    }
+
+    /// A layout keeps the main series' style, restored into a new chart or one with other values,
+    /// and one saved without it restores the defaults. The restored chart keeps its own autoscale
+    /// function, which a layout does not hold.
+    #[test]
+    fn layouts_keep_the_main_series_style() {
+        use crate::model::{LineStyle, SeriesStyle};
+        use crate::widget::SeriesId;
+        use crate::widget::test_frames::chart;
+        let mut source = chart(&[10.0], &[11.0]);
+        let style = source.series_style_mut(SeriesId::MAIN).unwrap();
+        style.last_value_visible = false;
+        style.price_line_visible = false;
+        style.base_line_visible = false;
+        style.base_line_color = egui::Color32::GREEN;
+        style.base_line_width = 3.0;
+        style.base_line_style = LineStyle::Dotted;
+        style.hit_tolerance = 17.0;
+        let expected = style.clone();
+        assert_ne!(expected, SeriesStyle::default());
+        let saved = serde_json::to_value(source.snapshot().unwrap()).unwrap();
+        let mut older = saved.clone();
+        older.as_object_mut().unwrap().remove("main_series_style");
+
+        let mut other = chart(&[20.0], &[21.0]);
+        let style = other.series_style_mut(SeriesId::MAIN).unwrap();
+        style.base_line_color = egui::Color32::RED;
+        style.base_line_width = 5.0;
+        style.hit_tolerance = 1.0;
+        for (document, expected) in [(saved, expected), (older, SeriesStyle::default())] {
+            let snapshot = serde_json::from_value(document).unwrap();
+            for restored in [&mut Chart::new(BarData::new()), &mut other] {
+                restored.restore(&snapshot).unwrap();
+                assert_eq!(restored.series_style(SeriesId::MAIN), Some(&expected));
+            }
+        }
+
+        // Values JSON cannot hold are saved as finite ones that act alike.
+        let style = source.series_style_mut(SeriesId::MAIN).unwrap();
+        style.price_line_width = f32::NAN;
+        style.hit_tolerance = f32::INFINITY;
+        let document = serde_json::to_string(&source.snapshot().unwrap()).unwrap();
+        let mut restored = Chart::new(BarData::new());
+        restored
+            .restore(&serde_json::from_str(&document).unwrap())
+            .unwrap();
+        let style = restored.series_style(SeriesId::MAIN).unwrap();
+        assert_eq!(style.hit_tolerance, f32::MAX);
     }
 
     /// A layout keeps the session volume profile's merges and splits with the symbol and calendar
