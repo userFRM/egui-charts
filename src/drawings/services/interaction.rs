@@ -133,6 +133,18 @@ pub fn hit_test(point: Pos2, drawings: &[Drawing], timeframe: &str) -> Option<us
                     return Some(drawing.id);
                 }
             }
+            // Inside the turned image frame, or within hit distance of its edges.
+            DrawingToolType::Image => {
+                if let Some(corners) = drawing.image_corners()
+                    && (convex_contains(&corners, point)
+                        || (0..4).any(|i| {
+                            point_to_segment_distance(point, corners[i], corners[(i + 1) % 4])
+                                <= hit_distance
+                        }))
+                {
+                    return Some(drawing.id);
+                }
+            }
             _ => {
                 // Lines that run to the chart's edge are cut at a box around the anchors and
                 // the point, which holds every part of a line within reach of the point.
@@ -241,12 +253,14 @@ fn hit_shape(point: Pos2, shape: &egui::Shape) -> bool {
             )
         }
         Shape::Rect(r) => {
+            // A turned rectangle is hit over its own turned outline.
             let corners = [
                 r.rect.left_top(),
                 r.rect.right_top(),
                 r.rect.right_bottom(),
                 r.rect.left_bottom(),
-            ];
+            ]
+            .map(|p| crate::drawings::rendering::turned(p, r.rect.center(), r.angle));
             path(
                 &corners,
                 true,

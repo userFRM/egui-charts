@@ -2,11 +2,14 @@
 
 use super::inbox::{RebuildPoint, RestoreRefused};
 use super::{
-    Datafeed, DepthHistory, DepthPage, DepthRequest, FeedError, HistoryPage, HistoryRequest,
-    OrderEvent, RecordingReader, Reply, RestingOrder, Sink, Subscription, SubscriptionId,
+    Datafeed, DepthHistory, DepthPage, DepthRequest, FeedCapabilities, FeedError, HistoryPage,
+    HistoryRequest, OrderEvent, RecordingReader, Reply, RestingOrder, Sink, Subscription,
+    SubscriptionId,
 };
 use crate::model::session::WindowKind;
-use crate::model::{ExchangeSessionProvider, Instrument, Level1Quote, OrderBook, Tick, TimezoneId};
+use crate::model::{
+    ExchangeSessionProvider, FeedService, Instrument, Level1Quote, OrderBook, Tick, TimezoneId,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
@@ -115,6 +118,27 @@ impl ReplayEvent {
             } => Some(trade),
             _ => None,
         }
+    }
+
+    /// The services this event supplies when played.
+    fn services(&self) -> impl Iterator<Item = FeedService> {
+        use FeedService::*;
+        let book: &[FeedService] = match self.event {
+            MarketEvent::DepthSnapshot { .. } | MarketEvent::DepthDelta { .. } => {
+                &[Depth, DepthHistory]
+            }
+            MarketEvent::OrderSnapshot { .. } | MarketEvent::Order { .. } => {
+                &[Depth, DepthHistory, OrderDepth]
+            }
+            MarketEvent::Quote(_) => &[BestBidAsk],
+            MarketEvent::Trade(_) => &[],
+        };
+        let trade: &[FeedService] = match self.trade() {
+            Some(trade) if trade.side.is_some() => &[LiveTrades, TradeSides],
+            Some(_) => &[LiveTrades],
+            None => &[],
+        };
+        book.iter().chain(trade).copied()
     }
 
     /// An execution a subscription folds into bars, including an order's fill.
@@ -348,6 +372,8 @@ impl ReplayClock {
 /// A subscription receives the executions inside the instrument's session windows that
 /// [`Subscription::extended_hours`] and [`Subscription::overnight_hours`] select; book events
 /// and quotes apply at every hour, so the book stays continuous.
+/// It answers [`capabilities`](Datafeed::capabilities) with the services of all its symbols, so
+/// depth, footprint and order flow controls stay offered for the symbols whose events supply them.
 ///
 /// ```
 /// use egui_charts::data::{MarketEvent, RecordingWriter, ReplayDriver, ReplayEvent};
@@ -434,6 +460,16 @@ struct Playback {
     stats: ReplayCheckpointStats,
 }
 
+/// The services a recording can supply, in the order the driver reports them.
+const RECORDED_SERVICES: [FeedService; 6] = [
+    FeedService::LiveTrades,
+    FeedService::TradeSides,
+    FeedService::BestBidAsk,
+    FeedService::Depth,
+    FeedService::DepthHistory,
+    FeedService::OrderDepth,
+];
+
 /// Where one subscription's events go.
 #[derive(Clone)]
 struct Route {
@@ -450,9 +486,14 @@ impl ReplayDriver {
     /// Validates a complete recording and its host-supplied instrument metadata. Every recorded
     /// symbol must have exactly one instrument; its tick size is needed for price-based bars.
     /// Playback starts at the first event, with none consumed, at normal speed.
+    ///
+    /// Each instrument's [`services`](Instrument::services) are replaced by those its recorded
+    /// events supply: executions give live trades, with trade sides when any execution has an
+    /// aggressor side, quotes give the best bid and ask, and book events give depth and depth
+    /// history, with order depth for per-order events. A symbol without events supplies none.
     pub fn new(events: Vec<ReplayEvent>, instruments: Vec<Instrument>) -> Result<Self, FeedError> {
         let count = instruments.len();
-        let instruments: HashMap<_, _> = instruments
+        let mut instruments: HashMap<_, _> = instruments
             .into_iter()
             .map(|instrument| (instrument.symbol.clone(), instrument))
             .collect();
@@ -464,6 +505,25 @@ impl ReplayDriver {
             return Err(FeedError::InvalidData(
                 "missing or duplicate replay instrument".into(),
             ));
+        }
+        // One pass over the events, as a host may load many symbols.
+        let mut supplied: HashMap<&str, [bool; RECORDED_SERVICES.len()]> = HashMap::new();
+        for event in &events {
+            let flags = supplied.entry(event.symbol.as_str()).or_default();
+            for service in event.services() {
+                if let Some(i) = RECORDED_SERVICES.iter().position(|s| *s == service) {
+                    flags[i] = true;
+                }
+            }
+        }
+        for instrument in instruments.values_mut() {
+            let flags = supplied.get(instrument.symbol.as_str());
+            let services = RECORDED_SERVICES
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| flags.is_some_and(|flags| flags[*i]))
+                .map(|(_, service)| service);
+            instrument.services = Some(services.collect());
         }
         Ok(Self {
             state: Mutex::new(Playback {
@@ -820,6 +880,18 @@ impl Route {
 }
 
 impl Datafeed for ReplayDriver {
+    fn capabilities(&self, reply: Reply<FeedCapabilities>) {
+        // Each instrument holds the services its own events supply; the feed reports them all.
+        let capabilities = {
+            let state = self.state();
+            FeedCapabilities::new().with_services(RECORDED_SERVICES.into_iter().filter(|service| {
+                (state.instruments.values())
+                    .any(|i| i.services.as_ref().is_some_and(|s| s.contains(service)))
+            }))
+        };
+        reply.send(Ok(capabilities));
+    }
+
     fn resolve(&self, symbol: &str, reply: Reply<Instrument>) {
         let instrument = self
             .state()

@@ -60,6 +60,33 @@ type MadeFor = (usize, usize, Option<(usize, usize)>);
 /// are.
 type ProfileEdits<T> = (Option<MadeFor>, Vec<T>);
 
+fn profile_edits<T>(
+    text: &str,
+    parse: fn(&str) -> Option<Vec<T>>,
+    format: &str,
+) -> Result<ProfileEdits<T>, String> {
+    let (made_for, list) = if let Some((header, list)) = text.split_once('|') {
+        let mut fields = header.split(',').map(str::parse::<usize>);
+        let header = match (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) {
+            (Some(Ok(minutes)), Some(Ok(ticks)), None, None, None) => (minutes, ticks, None),
+            (Some(Ok(minutes)), Some(Ok(ticks)), Some(Ok(period)), Some(Ok(count)), None) => {
+                (minutes, ticks, Some((period, count)))
+            }
+            _ => return Err("use two or four whole numbers before |".into()),
+        };
+        (Some(header), list)
+    } else {
+        (None, text)
+    };
+    Ok((made_for, parse(list).ok_or(format)?))
+}
+
 /// Each session's TPO profile on the price pane, starting at the session's first bar, with its
 /// point of control, value area and initial balance.
 ///
@@ -73,7 +100,8 @@ type ProfileEdits<T> = (Option<MadeFor>, Vec<T>);
 /// pre-market or post-market alone, counting only the bars of those hours, and custom hours keep
 /// whole periods on the period grid. Split extended hours divides the trading day into its
 /// pre-market, regular and post-market profiles. Profiles longer than one day keep the trading
-/// day, whatever Hours says.
+/// day, whatever Hours says, so the study then hides Hours and the inputs that depend on it,
+/// which keep their values for one-day profiles.
 ///
 /// Ticks per row 0 sizes rows automatically: from the price range of the latest 300 bars up to
 /// the last visible bar, aiming at about 80 rows, with the ticks per row rounded up to a multiple
@@ -164,6 +192,22 @@ impl TimePriceOpportunity {
             ),
             ("splits".into(), text(splits.iter().map(instant).collect())),
         ]
+    }
+
+    fn composites(text: &str) -> Result<ProfileEdits<RangeInclusive<DateTime<Utc>>>, String> {
+        profile_edits(
+            text,
+            Self::parse_composites,
+            "use ordered RFC 3339 start/end pairs separated by semicolons",
+        )
+    }
+
+    fn splits(text: &str) -> Result<ProfileEdits<DateTime<Utc>>, String> {
+        profile_edits(
+            text,
+            Self::parse_splits,
+            "use RFC 3339 timestamps separated by semicolons",
+        )
     }
 
     /// Ranges of a `composites` list, or `None` when one is not `<start>/<end>` in order.
@@ -474,7 +518,8 @@ impl Indicator for TimePriceOpportunity {
                     "Post-market only".into(),
                 ]),
             )
-            .with_default(InputValue::Choice(0)),
+            .with_default(InputValue::Choice(0))
+            .shown_when("one_day_profiles", [1]),
             StudyInput::new(
                 "session_start",
                 "Session start",
@@ -896,6 +941,22 @@ impl Indicator for TimePriceOpportunity {
             .unwrap()
             + 1;
         inputs.splice(position..position, custom_inputs);
+        // Listed only while each profile covers one trading day, the only profiles Hours and the
+        // inputs that depend on it apply to. An editor hides those inputs while this switch is
+        // missing and keeps their values.
+        if !self.config.joins_sessions() {
+            let position = inputs.iter().position(|input| input.id == "hours").unwrap();
+            inputs.insert(
+                position,
+                StudyInput::new(
+                    "one_day_profiles",
+                    "One-day profiles",
+                    InputValue::Toggle(true),
+                    InputKind::Toggle,
+                )
+                .shown_when("display", Vec::new()),
+            );
+        }
         let (mut rows, mut default_rows) = (self.config.statistics_rows, defaults.statistics_rows);
         let statistics_rows = rows
             .switches()
@@ -931,13 +992,19 @@ impl Indicator for TimePriceOpportunity {
         for (id, value) in
             Self::profile_edit_inputs(Some(made_for), &self.config.composites, &self.config.splits)
         {
-            let label = if id == "composites" {
+            let merged = id == "composites";
+            let label = if merged {
                 "Merged profiles"
             } else {
                 "Profile splits"
             };
             inputs.push(
                 StudyInput::new(id, label, value, InputKind::Text)
+                    .with_text_validator(if merged {
+                        |text, _| Self::composites(text).map(drop)
+                    } else {
+                        |text, _| Self::splits(text).map(drop)
+                    })
                     .with_default(InputValue::Text(String::new()))
                     .shown_when("display", Vec::new()),
             );
@@ -965,6 +1032,11 @@ impl Indicator for TimePriceOpportunity {
         inputs
     }
     fn set_input(&mut self, id: &str, value: InputValue) -> Result<(), crate::studies::StudyError> {
+        // Follows the profile period and length, so it is accepted whatever they are: an input
+        // list read before they changed still holds it.
+        if id == "one_day_profiles" && matches!(value, InputValue::Toggle(_)) {
+            return Ok(());
+        }
         let schema = self
             .inputs()
             .into_iter()
@@ -1115,33 +1187,16 @@ impl Indicator for TimePriceOpportunity {
                 }
             }
             ("composites" | "splits", InputValue::Text(text)) => {
-                let rejected = || crate::studies::StudyError::rejected(&self.inputs(), id);
-                let (made_for, text) = match text.split_once('|') {
-                    Some((made_for, list)) => {
-                        let fields = made_for
-                            .split(',')
-                            .map(str::parse::<usize>)
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|_| rejected())?;
-                        let made_for = match fields.as_slice() {
-                            [minutes, ticks] => (*minutes, *ticks, None),
-                            [minutes, ticks, period, count] => {
-                                (*minutes, *ticks, Some((*period, *count)))
-                            }
-                            _ => return Err(rejected()),
-                        };
-                        (Some(made_for), list)
-                    }
-                    None => (None, text.as_str()),
+                let rejected = |reason| crate::studies::StudyError::InvalidInput {
+                    id: id.into(),
+                    reason,
                 };
                 if id == "composites" {
-                    self.composites =
-                        (made_for, Self::parse_composites(text).ok_or_else(rejected)?);
+                    self.composites = Self::composites(&text).map_err(rejected)?;
                 } else {
-                    let mut instants = Self::parse_splits(text).ok_or_else(rejected)?;
-                    instants.sort_unstable();
-                    instants.dedup();
-                    self.splits = (made_for, instants);
+                    self.splits = Self::splits(&text).map_err(rejected)?;
+                    self.splits.1.sort_unstable();
+                    self.splits.1.dedup();
                 }
             }
             _ => return Err(crate::studies::StudyError::rejected(&self.inputs(), id)),
@@ -1200,7 +1255,8 @@ mod tests {
     use super::*;
     use crate::studies::StudyTemplate;
 
-    /// Caption switches survive templates; omitted fields retain the older caption choices.
+    /// Caption switches survive templates; omitted fields retain the older caption choices, and
+    /// a weekly save from before Hours followed the profile period keeps its values.
     #[test]
     fn caption_switches_reach_the_profile_and_restore() {
         let mut study = TimePriceOpportunity::default();
@@ -1314,6 +1370,16 @@ mod tests {
                 );
             }
         }
+        // A weekly study saved with custom hours before Hours followed the profile period restores
+        // every value and hides Hours (#4869).
+        let weekly: StudyTemplate = serde_json::from_str(r#"{"name":"Time Price Opportunity","inputs":[["period",{"Length":30}],["profile_period",{"Choice":1}],["profile_periods",{"Length":1}],["row_ticks",{"Length":0}],["auto_rows_nearest",{"Toggle":false}],["value_area",{"Number":70.0}],["hours",{"Choice":2}],["session_start",{"TimeOfDay":"09:30"}],["session_end",{"TimeOfDay":"00:00"}],["session_zone",{"TimeZone":""}],["custom_sessions",{"Choice":0}],["session_2_start",{"TimeOfDay":"00:00"}],["session_2_end",{"TimeOfDay":"00:00"}],["session_2_zone",{"TimeZone":""}],["session_3_start",{"TimeOfDay":"00:00"}],["session_3_end",{"TimeOfDay":"00:00"}],["session_3_zone",{"TimeZone":""}],["session_4_start",{"TimeOfDay":"00:00"}],["session_4_end",{"TimeOfDay":"00:00"}],["session_4_zone",{"TimeZone":""}],["session_5_start",{"TimeOfDay":"00:00"}],["session_5_end",{"TimeOfDay":"00:00"}],["session_5_zone",{"TimeZone":""}],["session_overlap",{"Choice":0}],["clip_hours",{"Toggle":false}],["split_sessions",{"Toggle":false}],["single_prints",{"Toggle":false}],["midpoint",{"Toggle":false}],["statistics",{"Toggle":false}],["statistics_high_low_range",{"Toggle":false}],["statistics_poc",{"Toggle":true}],["statistics_value_area_high",{"Toggle":true}],["statistics_value_area_low",{"Toggle":true}],["statistics_value_area_range",{"Toggle":false}],["statistics_initial_balance_high",{"Toggle":false}],["statistics_initial_balance_low",{"Toggle":false}],["statistics_initial_balance_range",{"Toggle":true}],["statistics_tpos_above",{"Toggle":true}],["statistics_tpos_below",{"Toggle":true}],["statistics_total_tpos",{"Toggle":false}],["statistics_total_volume",{"Toggle":false}],["statistics_rotation_factor",{"Toggle":true}],["statistics_range_extension",{"Toggle":true}],["display",{"Choice":0}],["letters_color",{"Color":[64,254,0,128]}],["sessions",{"Choice":0}],["split_periods",{"Toggle":false}],["coloring",{"Choice":0}],["period_color_1",{"Color":[214,56,100,255]}],["period_color_2",{"Color":[90,197,97,255]}],["period_color_3",{"Color":[84,185,209,255]}],["period_color_4",{"Color":[93,36,245,255]}],["block_color",{"Color":[189,189,189,255]}],["outside_value_area_opacity",{"Length":45}],["poc",{"Toggle":true}],["poc_color",{"Color":[64,254,0,128]}],["value_area_levels",{"Toggle":true}],["value_area_high",{"Toggle":true}],["value_area_low",{"Toggle":true}],["initial_balance",{"Toggle":true}],["initial_balance_minutes",{"Length":60}],["initial_balance_periods",{"Length":0}],["initial_balance_extensions",{"Toggle":false}],["open_price",{"Toggle":true}],["close_price",{"Toggle":false}],["label_open",{"Toggle":false}],["label_close",{"Toggle":false}],["label_poor_high",{"Toggle":false}],["label_poor_low",{"Toggle":false}],["label_single_prints",{"Toggle":false}],["label_ibh",{"Toggle":false}],["label_ibl",{"Toggle":false}],["poor_high",{"Toggle":false}],["poor_low",{"Toggle":false}],["extend_poor",{"Toggle":false}],["extend_poc",{"Toggle":false}],["extend_vah",{"Toggle":false}],["extend_val",{"Toggle":false}],["extend_single_prints",{"Toggle":false}],["volume_profile",{"Toggle":false}],["volume_poc",{"Toggle":false}],["volume_poc_color",{"Color":[64,254,0,128]}],["volume_poc_style",{"Choice":0}],["volume_value_area_high",{"Toggle":false}],["volume_value_area_high_color",{"Color":[64,254,0,128]}],["volume_value_area_high_style",{"Choice":0}],["volume_value_area_low",{"Toggle":false}],["volume_value_area_low_color",{"Color":[64,254,0,128]}],["volume_value_area_low_style",{"Choice":0}],["volume_values",{"Toggle":false}],["volume_values_color",{"Color":[64,254,0,128]}],["volume_profile_color",{"Color":[64,254,0,128]}],["volume_value_area_color",{"Color":[64,254,0,128]}],["volume_placement",{"Choice":1}],["volume_tpo_value_area",{"Toggle":false}],["composites",{"Text":""}],["splits",{"Text":""}],["include_extreme_single_prints",{"Toggle":false}],["join_disjoint_custom_sessions",{"Toggle":true}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TimePriceOpportunity.html","plots":[],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,16,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"}"#).unwrap();
+        let inputs = weekly.create().unwrap().inputs();
+        for (id, value) in &weekly.inputs {
+            let input = inputs.iter().find(|input| input.id == *id).unwrap();
+            assert_eq!(&input.value, value, "{id}");
+        }
+        let hours = inputs.iter().find(|input| input.id == "hours").unwrap();
+        assert!(!hours.is_shown(&inputs));
         #[cfg(all(feature = "ui", feature = "drawings"))]
         {
             let layout = crate::widget::SavedLayout::from_json(r#"{"version":3,"mode":"Single","charts":[{"main_scale":"Right","symbol":"","interval":"Min30","extended_hours":false,"overnight_hours":false,"chart_type":"TimePriceOpportunity","chart_type_params":{"footprint_modes":["Ladder"],"footprint_profile":false,"footprint_color_by":"VolumeSteps","footprint_intensity":"Bar","footprint_colors":[null,null,null,null],"footprint_imbalance_colors":[null,null],"footprint_step_colors":[[null,null,null,null],[null,null,null,null]],"footprint_row_ticks":0,"footprint_row_atr":false,"footprint_row_atr_length":14,"footprint_auto_row_height":16.0,"footprint_min_text_height":12.0,"footprint_imbalance":true,"footprint_poc":true,"footprint_value_area":0.7,"footprint_imbalance_ratio":3.0,"footprint_imbalance_min_volume":0.0,"footprint_diagonal":true,"footprint_stacked_imbalances":false,"footprint_stack":3,"footprint_zones_until_broken":false,"footprint_naked_poc":false,"footprint_delta_poc":false,"footprint_unfinished_auctions":false,"footprint_cluster_share":null,"footprint_single_print_max":null,"footprint_delta_percent":null,"footprint_ratio":null,"footprint_extend_bars":null,"footprint_extreme_ratio":false,"footprint_pullback":false,"footprint_abbreviate":true,"footprint_show_zero":true,"footprint_font_size":[10.0,10.0],"footprint_info_box":true,"footprint_statistics":false,"footprint_statistics_rows":["Volume","Delta","DeltaPercent"],"footprint_session_cumulative_delta":false,"profile":{"session":"Chart","rows":{"Count":24},"mode":"BidAsk","developing_poc":false,"developing_value_area":false,"extend_poc":false,"extend_vah":false,"extend_val":false,"nodes":null,"value_area":0.7,"value_area_guides":false,"poc":true,"poc_color":null,"value_area_high":true,"value_area_high_color":null,"value_area_low":true,"value_area_low_color":null,"up_volume_color":null,"down_volume_color":null,"value_area_up_color":null,"value_area_down_color":null,"right_aligned":false,"width":1.0,"values":false,"values_color":null,"session_box":true,"session_box_color":null},"styles":{"line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"line_gradient":false,"line_gradient_start":[41,98,255,255],"line_gradient_end":[156,39,176,255],"step_line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"line_with_markers":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":3.0,"area":{"line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":0.0,"top_fill":[18,44,115,115],"bottom_fill":[0,0,0,0],"relative_gradient":true,"invert_filled_area":false},"baseline":{"above":{"color":[8,153,129,255],"width":2.0,"style":"Solid","line_type":"Simple"},"below":{"color":[242,54,69,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":0.0,"above_fill":[2,43,36,71],"below_fill":[67,15,19,71],"above_fill_at_base":[0,8,7,13],"below_fill_at_base":[12,3,4,13]},"line_price_source":null,"step_line_price_source":null,"line_with_markers_price_source":null,"area_price_source":null,"baseline_price_source":null,"hlc_area":{"high_line_visible":true,"high_line":{"color":[8,153,129,255],"width":2.0,"style":"Solid","line_type":"Simple"},"low_line_visible":true,"low_line":{"color":[242,54,69,255],"width":2.0,"style":"Solid","line_type":"Simple"},"close_line":{"color":[134,137,147,255],"width":2.0,"style":"Solid","line_type":"Simple"},"high_to_close_fill_visible":true,"high_to_close_fill":[2,31,26,51],"close_to_low_fill_visible":true,"close_to_low_fill":[48,11,14,51]},"candles":{"body_visible":true,"wick_visible":true,"color_by_previous_close":false},"hollow":{"body_visible":true,"border_visible":true,"wick_visible":true,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"volume_candles":{"body_visible":true,"border_visible":true,"wick_visible":true,"color_by_previous_close":false,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"heikin":{"body_visible":true,"border_visible":true,"wick_visible":true,"color_by_previous_close":false,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255],"real_price_only":false},"bars":{"open_visible":true,"thin_bars":true,"color_by_previous_close":false},"columns":{"price_source":"Close","color_by_previous_close":true,"up_color":[4,77,65,128],"down_color":[121,27,35,128]},"high_low":{"bar_color":[41,98,255,255],"labels_visible":true,"label_color":[64,254,0,128],"label_font_size":7.0},"renko":{"border_visible":true,"border_up":null,"border_down":null,"wick_up":null,"wick_down":null},"line_break":{"border_visible":true,"border_up":null,"border_down":null},"kagi":{"thick_width":2.5,"thin_width":1.5,"up_color":[8,153,129,255],"down_color":[242,54,69,255]},"point_figure":{"up_color":[8,153,129,255],"down_color":[242,54,69,255]},"range":{"thin_bars":true,"blocks":false,"phantom_bars":false,"legacy_gap_bars":false,"up_color":[8,153,129,255],"down_color":[242,54,69,255],"forming_up":[169,220,195,255],"forming_down":[245,166,174,255]},"tpo_line":{"color":[64,254,0,128],"width":1.0,"style":"Solid","line_type":"Simple"},"tpo_price_source":"Close","crosshair_marker_radius":0.0,"crosshair_marker_fill":null,"crosshair_marker_border_color":null,"crosshair_marker_border_width":2.0,"last_price_animation":"Disabled"},"renko_size_method":"Fixed","kagi_size_method":"Fixed","range_size_method":"Fixed","pnf_size_method":"Fixed","renko_source":"Close","kagi_source":"Close","line_break_source":"Close","pnf_source":"HighLow","renko_wicks":false,"renko_brick_size":1.0,"kagi_reversal":1.0,"range_size":1.0,"pnf_box_size":1.0,"pnf_reversal":3,"line_break_count":3,"pnf_one_step_back":false,"renko_real_price":true,"kagi_real_price":true,"line_break_real_price":true,"pnf_real_price":true,"baseline":{"PercentOfPane":50.0},"columns_base":null,"tpo_period_minutes":30,"tpo_initial_balance_minutes":60,"tpo_initial_balance_periods":0,"tpo_poor_highs_lows":false,"tpo_poor_high":false,"tpo_poor_low":false,"tpo_extend_poor":false,"tpo_extend_poc":false,"tpo_extend_vah":false,"tpo_extend_val":false,"tpo_extend_single_prints":true,"tpo_initial_balance_extensions":false,"tpo_row_ticks":1,"tpo_auto_rows_nearest":false,"tpo_value_area":70.0,"tpo_split_sessions":false,"tpo_session":"Chart","tpo_single_prints":true,"tpo_midpoint":false,"tpo_letters":true,"tpo_blocks":true,"tpo_statistics":false,"tpo_statistics_rows":{"high_low_range":false,"poc":true,"value_area_high":true,"value_area_low":true,"value_area_range":false,"initial_balance_high":false,"initial_balance_low":false,"initial_balance_range":true,"tpos_above":true,"tpos_below":true,"total_tpos":false,"total_volume":false,"rotation_factor":true,"range_extension":true},"tpo_colored_blocks":true,"tpo_block_colors":[[214,56,100,255],[90,197,97,255],[84,185,209,255],[93,36,245,255]],"tpo_block_color":[189,189,189,255],"tpo_outside_value_area_opacity":45,"tpo_profile_period":"Session","tpo_profile_periods":1,"tpo_split_periods":false,"tpo_initial_balance":true,"tpo_labels":{"poc":true,"value_area_high":true,"value_area_low":true,"midpoint":true,"initial_balance_high":false,"initial_balance_low":false,"opening_price":false,"closing_price":false,"poor_high":false,"poor_low":false,"single_prints":true,"prices":true},"tpo_level_tags":false,"tpo_poc":true,"tpo_value_area_levels":true,"tpo_open_price":true,"tpo_close_price":false,"tpo_volume_profile":false,"tpo_volume":{"poc":false,"poc_color":null,"poc_style":"Solid","value_area_high":false,"value_area_high_color":null,"value_area_high_style":"Solid","value_area_low":false,"value_area_low_color":null,"value_area_low_style":"Solid","values":false,"values_color":null,"color":null,"value_area_color":null,"left":false,"tpo_value_area_rows":false},"tpo_composites":[],"tpo_splits":[]},"main_series_visible":true,"main_series_alerts":{"visible":true,"labels":true},"settings":{"chart_type":"TimePriceOpportunity","chart_type_params":{"footprint_modes":["Ladder"],"footprint_profile":false,"footprint_color_by":"VolumeSteps","footprint_intensity":"Bar","footprint_colors":[null,null,null,null],"footprint_imbalance_colors":[null,null],"footprint_step_colors":[[null,null,null,null],[null,null,null,null]],"footprint_row_ticks":0,"footprint_row_atr":false,"footprint_row_atr_length":14,"footprint_auto_row_height":16.0,"footprint_min_text_height":12.0,"footprint_imbalance":true,"footprint_poc":true,"footprint_value_area":0.7,"footprint_imbalance_ratio":3.0,"footprint_imbalance_min_volume":0.0,"footprint_diagonal":true,"footprint_stacked_imbalances":false,"footprint_stack":3,"footprint_zones_until_broken":false,"footprint_naked_poc":false,"footprint_delta_poc":false,"footprint_unfinished_auctions":false,"footprint_cluster_share":null,"footprint_single_print_max":null,"footprint_delta_percent":null,"footprint_ratio":null,"footprint_extend_bars":null,"footprint_extreme_ratio":false,"footprint_pullback":false,"footprint_abbreviate":true,"footprint_show_zero":true,"footprint_font_size":[10.0,10.0],"footprint_info_box":true,"footprint_statistics":false,"footprint_statistics_rows":["Volume","Delta","DeltaPercent"],"footprint_session_cumulative_delta":false,"profile":{"session":"Chart","rows":{"Count":24},"mode":"BidAsk","developing_poc":false,"developing_value_area":false,"extend_poc":false,"extend_vah":false,"extend_val":false,"nodes":null,"value_area":0.7,"value_area_guides":false,"poc":true,"poc_color":null,"value_area_high":true,"value_area_high_color":null,"value_area_low":true,"value_area_low_color":null,"up_volume_color":null,"down_volume_color":null,"value_area_up_color":null,"value_area_down_color":null,"right_aligned":false,"width":1.0,"values":false,"values_color":null,"session_box":true,"session_box_color":null},"styles":{"line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"line_gradient":false,"line_gradient_start":[41,98,255,255],"line_gradient_end":[156,39,176,255],"step_line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"line_with_markers":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":3.0,"area":{"line":{"color":[41,98,255,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":0.0,"top_fill":[18,44,115,115],"bottom_fill":[0,0,0,0],"relative_gradient":true,"invert_filled_area":false},"baseline":{"above":{"color":[8,153,129,255],"width":2.0,"style":"Solid","line_type":"Simple"},"below":{"color":[242,54,69,255],"width":2.0,"style":"Solid","line_type":"Simple"},"marker_radius":0.0,"above_fill":[2,43,36,71],"below_fill":[67,15,19,71],"above_fill_at_base":[0,8,7,13],"below_fill_at_base":[12,3,4,13]},"line_price_source":null,"step_line_price_source":null,"line_with_markers_price_source":null,"area_price_source":null,"baseline_price_source":null,"hlc_area":{"high_line_visible":true,"high_line":{"color":[8,153,129,255],"width":2.0,"style":"Solid","line_type":"Simple"},"low_line_visible":true,"low_line":{"color":[242,54,69,255],"width":2.0,"style":"Solid","line_type":"Simple"},"close_line":{"color":[134,137,147,255],"width":2.0,"style":"Solid","line_type":"Simple"},"high_to_close_fill_visible":true,"high_to_close_fill":[2,31,26,51],"close_to_low_fill_visible":true,"close_to_low_fill":[48,11,14,51]},"candles":{"body_visible":true,"wick_visible":true,"color_by_previous_close":false},"hollow":{"body_visible":true,"border_visible":true,"wick_visible":true,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"volume_candles":{"body_visible":true,"border_visible":true,"wick_visible":true,"color_by_previous_close":false,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"heikin":{"body_visible":true,"border_visible":true,"wick_visible":true,"color_by_previous_close":false,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255],"real_price_only":false},"bars":{"open_visible":true,"thin_bars":true,"color_by_previous_close":false},"columns":{"price_source":"Close","color_by_previous_close":true,"up_color":[4,77,65,128],"down_color":[121,27,35,128]},"high_low":{"bar_color":[41,98,255,255],"labels_visible":true,"label_color":[64,254,0,128],"label_font_size":7.0},"renko":{"border_visible":true,"border_up":null,"border_down":null,"wick_up":null,"wick_down":null},"line_break":{"border_visible":true,"border_up":null,"border_down":null},"kagi":{"thick_width":2.5,"thin_width":1.5,"up_color":[8,153,129,255],"down_color":[242,54,69,255]},"point_figure":{"up_color":[8,153,129,255],"down_color":[242,54,69,255]},"range":{"thin_bars":true,"blocks":false,"phantom_bars":false,"legacy_gap_bars":false,"up_color":[8,153,129,255],"down_color":[242,54,69,255],"forming_up":[169,220,195,255],"forming_down":[245,166,174,255]},"tpo_line":{"color":[64,254,0,128],"width":1.0,"style":"Solid","line_type":"Simple"},"tpo_price_source":"Close","crosshair_marker_radius":0.0,"crosshair_marker_fill":null,"crosshair_marker_border_color":null,"crosshair_marker_border_width":2.0,"last_price_animation":"Disabled"},"renko_size_method":"Fixed","kagi_size_method":"Fixed","range_size_method":"Fixed","pnf_size_method":"Fixed","renko_source":"Close","kagi_source":"Close","line_break_source":"Close","pnf_source":"HighLow","renko_wicks":false,"renko_brick_size":1.0,"kagi_reversal":1.0,"range_size":1.0,"pnf_box_size":1.0,"pnf_reversal":3,"line_break_count":3,"pnf_one_step_back":false,"renko_real_price":true,"kagi_real_price":true,"line_break_real_price":true,"pnf_real_price":true,"baseline":{"PercentOfPane":50.0},"columns_base":null,"tpo_period_minutes":30,"tpo_initial_balance_minutes":60,"tpo_initial_balance_periods":0,"tpo_poor_highs_lows":false,"tpo_poor_high":false,"tpo_poor_low":false,"tpo_extend_poor":false,"tpo_extend_poc":false,"tpo_extend_vah":false,"tpo_extend_val":false,"tpo_extend_single_prints":true,"tpo_initial_balance_extensions":false,"tpo_row_ticks":1,"tpo_auto_rows_nearest":false,"tpo_value_area":70.0,"tpo_split_sessions":false,"tpo_session":"Chart","tpo_single_prints":true,"tpo_midpoint":false,"tpo_letters":true,"tpo_blocks":true,"tpo_statistics":false,"tpo_statistics_rows":{"high_low_range":false,"poc":true,"value_area_high":true,"value_area_low":true,"value_area_range":false,"initial_balance_high":false,"initial_balance_low":false,"initial_balance_range":true,"tpos_above":true,"tpos_below":true,"total_tpos":false,"total_volume":false,"rotation_factor":true,"range_extension":true},"tpo_colored_blocks":true,"tpo_block_colors":[[214,56,100,255],[90,197,97,255],[84,185,209,255],[93,36,245,255]],"tpo_block_color":[189,189,189,255],"tpo_outside_value_area_opacity":45,"tpo_profile_period":"Session","tpo_profile_periods":1,"tpo_split_periods":false,"tpo_initial_balance":true,"tpo_labels":{"poc":true,"value_area_high":true,"value_area_low":true,"midpoint":true,"initial_balance_high":false,"initial_balance_low":false,"opening_price":false,"closing_price":false,"poor_high":false,"poor_low":false,"single_prints":true,"prices":true},"tpo_level_tags":false,"tpo_poc":true,"tpo_value_area_levels":true,"tpo_open_price":true,"tpo_close_price":false,"tpo_volume_profile":false,"tpo_volume":{"poc":false,"poc_color":null,"poc_style":"Solid","value_area_high":false,"value_area_high_color":null,"value_area_high_style":"Solid","value_area_low":false,"value_area_low_color":null,"value_area_low_style":"Solid","values":false,"values_color":null,"color":null,"value_area_color":null,"left":false,"tpo_value_area_rows":false},"tpo_composites":[],"tpo_splits":[]},"price_source":"Close","candle_colors":{"color_by_previous_close":false,"show_body":true,"show_border":false,"show_wick":true,"body_up":[8,153,129,255],"body_down":[242,54,69,255],"border_up":[8,153,129,255],"border_down":[242,54,69,255],"wick_up":[8,153,129,255],"wick_down":[242,54,69,255]},"precision":"Default","timezone":"UTC","show_price_targets":false,"price_target_positive_color":[64,254,0,128],"price_target_negative_color":[64,254,0,128],"adjust_for_dividends":false,"session_background":{"show_extended_hours":true,"extended_hours_color":[64,254,0,128],"premarket_color":[20,12,0,20],"postmarket_color":[3,8,20,20],"shade_premarket":true,"shade_postmarket":true,"shade_overnight":true,"overnight_hours_color":[17,0,20,20]},"back_adjust_futures":false,"settlement_as_close":true,"order_flow":{"show_heatmap":false,"heatmap":{"brightness":1.0,"lower_cutoff":0.0,"full_intensity_size":null},"heatmap_retention":null,"show_order_book":false,"order_book":{"filter":{"min_size":0.0,"min_age":null,"max_age":null,"exclude_participants":[]},"profile":"Total","quantity_unit":null,"tiers":null,"tier_colors":null},"show_volume_bubbles":false,"volume_bubbles":{"min_diameter":4.0,"max_diameter":40.0,"opacity":128,"buy_color":[8,153,129,255],"sell_color":[242,54,69,255],"neutral_color":[150,150,150,255],"color_by":"Side","scaling_mode":"Area","clamp_std_devs":null,"show_border":false,"border_color":[100,100,100,100],"min_size_filter":null,"grouping":"Ungrouped","shaded":true}},"status_line":{"show_logo":true,"show_symbol":true,"title_as_description":true,"show_market_status":true,"show_quote_boxes":true,"quote_panel":false,"show_indicator_titles":true,"show_indicator_inputs":true,"show_indicator_values":true,"show_ohlc":true,"show_change":true,"show_change_percent":true,"show_volume":false,"show_last_day_change":false,"compact_legend":true,"compact_legend_day_change":true,"show_indicator_background":true,"indicator_background_opacity":60},"scales_and_lines":{"axis_layout":{"side":null,"hide_unused":true},"show_currency":true,"show_unit":true,"currency_unit_on_hover":true,"show_scale_mode_buttons":true,"show_plus_button":true,"allow_label_overlap":false,"lock_price_to_bar_ratio":false,"price_to_bar_ratio":1.0,"symbol_price_color":null,"price_line_width":1.0,"price_line_style":"Dashed","show_last_price_change":false,"show_study_values":true,"study_value_color":null,"show_symbol_name":false,"show_study_names":false,"show_extended_session_price":true,"extended_session_price_color":[251,142,1,255],"auto_scale":true,"log_scale":false,"percentage_scale":false,"indexed_to_100":false,"invert_scale":false,"price_scale_left":false,"show_last_price_label":true,"show_prev_close_label":false,"show_price_line":true,"price_line_source":"LastBar","thousands_sep":"Comma","date_format":"Default","use_24_hour":true,"weekday_names":"Default","keep_left_edge_on_interval_change":false,"show_countdown":true,"show_bid_ask":false,"show_bid_ask_lines":null,"show_high_low":false,"show_high_low_lines":null,"show_prev_close":false,"prev_close_line":{"color":null,"width":1.0,"style":"Dotted"}},"chart_basic_styles":{"background_type":"Solid","background_color":[0,0,0,255],"background_gradient_top":[0,0,0,255],"background_gradient_bottom":[0,0,0,255]},"grid_lines":{"mode":"Both","horizontal_color":[34,34,34,255],"vertical_color":[34,34,34,255]},"crosshair":{"color":[64,254,0,128],"line_width":1.0,"line_style":"Dashed"},"crosshair_lines":{"vertical_line":true,"horizontal_line":true,"time_label":true,"price_label":true},"conflation":{"Threshold":1.0},"watermark":{"mode":"ReplayMode","color":[34,34,34,255]},"scales_appearance":{"text_color":[255,255,255,255],"font_size":12,"font_family":"Proportional","lines_color":[0,0,0,0]},"btns":{"navigation":"VisibleOnMouseOver","pane":"VisibleOnMouseOver"},"margins":{"top_percent":10.0,"bottom_percent":8.0,"right_bars":2.5},"trading":{"instant_orders":false,"compact_ticket":false,"undocked_ticket":false,"bid_ask_labels":false,"play_execution_sound":false,"execution_sound":"","execution_sound_volume":1.0,"notifications":"All","show_positions":true,"position_pnl":true,"position_pnl_unit":"Money","reverse_button":true,"extend_lines":true,"label_alignment":"Right","separate_labels":false,"include_in_image":false,"show_orders":true,"bracket_pnl":true,"bracket_pnl_unit":"Money","show_executions":true,"show_execution_labels":true,"show_execution_prices":false},"alerts":{"sound":"","sound_volume":1.0,"show_alerts":true,"show_alert_labels":true,"alert_color":[255,152,0,255],"show_active_only":true,"notification_seconds":20,"close_toasts":true,"desktop_notifications":false},"events":{"show_dividends":true,"show_splits":true,"show_earnings":false,"show_earnings_breaks":false,"show_economic_events":false,"show_news":true,"show_news_notifications":false,"show_ideas":true},"show_session_breaks":false},"config":{"bullish_color":[8,153,129,255],"bearish_color":[242,54,69,255],"bullish_border_color":null,"bearish_border_color":null,"bullish_wick_color":null,"bearish_wick_color":null,"price_source":"Close","conflation_threshold":1.0,"background_color":[0,0,0,255],"background_style":"Solid","grid_color":[34,34,34,255],"vertical_grid_color":null,"grid_line_style":"Dotted","vertical_grid_line_style":null,"text_color":[255,255,255,255],"axis_font_size":null,"axis_font_family":"Proportional","thousands_sep":",","candle_width":0.6,"wick_width":1.0,"candle_border_width":0.0,"show_grid":true,"show_horizontal_grid":true,"show_vertical_grid":true,"show_volume":true,"volume_height_fraction":0.12,"volume_baseline_inset":12.0,"padding":0.0,"show_time_labels":true,"show_ohlc_info":true,"title_as_description":true,"show_quote_boxes":true,"quote_panel":false,"show_ohlc_change":true,"show_ohlc_change_percent":true,"show_legend_volume":false,"show_indicator_inputs":true,"show_legend_badge":true,"show_market_status":true,"show_last_day_change":false,"compact_legend":true,"compact_legend_day_change":true,"show_indicator_backdrop":true,"indicator_backdrop_opacity":0.6,"show_currency":true,"show_unit":true,"currency_unit_on_hover":true,"show_scale_mode_buttons":true,"show_plus_button":true,"show_extended_session_price":true,"extended_session_price_color":[251,142,1,255],"show_right_axis":true,"show_left_axis":false,"right_axis_width":70.0,"left_axis_width":70.0,"price_axis":{"allow_label_overlap":false,"show_study_values":true,"study_value_color":null,"show_symbol_name":false,"show_study_names":false,"border_visible":false,"border_color":null,"ticks_visible":false,"edge_ticks_visible":false,"hide_clipped_labels":true},"right_axis_scale_mode":"Normal","left_axis_scale_mode":"Normal","show_symbol_labels":true,"show_symbol_last_val":true,"show_symbol_last_change":false,"show_price_line":true,"show_prev_close_line":false,"prev_close_line":{"color":null,"width":1.0,"style":"Dotted"},"show_symbol_prev_close":false,"show_indicator_labels":true,"show_indicator_last_val":true,"lock_price_to_bar_ratio":false,"scale_price_chart_only":false,"show_bid_ask":false,"show_bid_ask_lines":null,"bid_line":{"color":null,"width":1.0,"style":"Dotted"},"ask_line":{"color":null,"width":1.0,"style":"Dotted"},"show_high_low":false,"show_high_low_lines":null,"high_line":{"color":null,"width":1.0,"style":"Dotted"},"low_line":{"color":null,"width":1.0,"style":"Dotted"},"show_average_close_line":false,"show_average_close_label":false,"average_close_line":{"color":null,"width":1.0,"style":"Dotted"},"show_countdown":true,"show_realtime_btn":true,"realtime_button_pos":"BottomRight","realtime_button_text":null,"realtime_button_size":[28.0,28.0],"realtime_button_color":[64,254,0,128],"realtime_button_hover_color":[64,254,0,128],"realtime_button_text_color":[64,254,0,128],"navigation_buttons":"OnHover","pane_buttons":"OnHover","show_session_breaks":false,"session_break_color":[73,133,231,255],"session_break_style":"Dashed","session_break_width":1.0,"session_config":null,"show_extended_hours":true,"extended_hours_color":[64,254,0,128],"price_target_positive_color":[64,254,0,128],"price_target_negative_color":[64,254,0,128],"premarket_color":[20,12,0,20],"postmarket_color":[3,8,20,20],"shade_premarket":true,"shade_postmarket":true,"overnight_hours_color":[17,0,20,20],"shade_overnight":true,"show_watermark":false,"watermark_text":null,"watermark_description":false,"watermark_color":[34,34,34,255],"watermark_font_size":48.0,"watermark_pos":"Center","skip_background":false},"palette":{"bullish_color":[8,153,129,255],"bearish_color":[242,54,69,255],"bullish_border_color":null,"bearish_border_color":null,"bullish_wick_color":null,"bearish_wick_color":null,"price_source":"Close","conflation_threshold":1.0,"background_color":[0,0,0,255],"background_style":"Solid","grid_color":[34,34,34,255],"vertical_grid_color":null,"grid_line_style":"Dotted","vertical_grid_line_style":null,"text_color":[255,255,255,255],"axis_font_size":null,"axis_font_family":"Proportional","thousands_sep":",","candle_width":0.6,"wick_width":1.0,"candle_border_width":0.0,"show_grid":true,"show_horizontal_grid":true,"show_vertical_grid":true,"show_volume":true,"volume_height_fraction":0.12,"volume_baseline_inset":12.0,"padding":0.0,"show_time_labels":true,"show_ohlc_info":true,"title_as_description":true,"show_quote_boxes":true,"quote_panel":false,"show_ohlc_change":true,"show_ohlc_change_percent":true,"show_legend_volume":false,"show_indicator_inputs":true,"show_legend_badge":true,"show_market_status":true,"show_last_day_change":false,"compact_legend":true,"compact_legend_day_change":true,"show_indicator_backdrop":true,"indicator_backdrop_opacity":0.6,"show_currency":true,"show_unit":true,"currency_unit_on_hover":true,"show_scale_mode_buttons":true,"show_plus_button":true,"show_extended_session_price":true,"extended_session_price_color":[251,142,1,255],"show_right_axis":true,"show_left_axis":false,"right_axis_width":70.0,"left_axis_width":70.0,"price_axis":{"allow_label_overlap":false,"show_study_values":true,"study_value_color":null,"show_symbol_name":false,"show_study_names":false,"border_visible":false,"border_color":null,"ticks_visible":false,"edge_ticks_visible":false,"hide_clipped_labels":true},"right_axis_scale_mode":"Normal","left_axis_scale_mode":"Normal","show_symbol_labels":true,"show_symbol_last_val":true,"show_symbol_last_change":false,"show_price_line":true,"show_prev_close_line":false,"prev_close_line":{"color":null,"width":1.0,"style":"Dotted"},"show_symbol_prev_close":false,"show_indicator_labels":true,"show_indicator_last_val":true,"lock_price_to_bar_ratio":false,"scale_price_chart_only":false,"show_bid_ask":false,"show_bid_ask_lines":null,"bid_line":{"color":null,"width":1.0,"style":"Dotted"},"ask_line":{"color":null,"width":1.0,"style":"Dotted"},"show_high_low":false,"show_high_low_lines":null,"high_line":{"color":null,"width":1.0,"style":"Dotted"},"low_line":{"color":null,"width":1.0,"style":"Dotted"},"show_average_close_line":false,"show_average_close_label":false,"average_close_line":{"color":null,"width":1.0,"style":"Dotted"},"show_countdown":true,"show_realtime_btn":true,"realtime_button_pos":"BottomRight","realtime_button_text":null,"realtime_button_size":[28.0,28.0],"realtime_button_color":[64,254,0,128],"realtime_button_hover_color":[64,254,0,128],"realtime_button_text_color":[64,254,0,128],"navigation_buttons":"OnHover","pane_buttons":"OnHover","show_session_breaks":false,"session_break_color":[73,133,231,255],"session_break_style":"Dashed","session_break_width":1.0,"session_config":null,"show_extended_hours":true,"extended_hours_color":[64,254,0,128],"price_target_positive_color":[64,254,0,128],"price_target_negative_color":[64,254,0,128],"premarket_color":[20,12,0,20],"postmarket_color":[3,8,20,20],"shade_premarket":true,"shade_postmarket":true,"overnight_hours_color":[17,0,20,20],"shade_overnight":true,"show_watermark":false,"watermark_text":null,"watermark_description":false,"watermark_color":[34,34,34,255],"watermark_font_size":48.0,"watermark_pos":"Center","skip_background":false},"options":{"time_scale":{"right_offset":2.5,"right_offset_pixels":null,"bar_spacing":6.0,"min_bar_spacing":0.5,"max_bar_spacing":0.0,"fix_left_edge":false,"fix_right_edge":false,"lock_visible_time_range_on_resize":false,"keep_left_edge_on_interval_change":false,"right_bar_stays_on_scroll":false,"shift_visible_range_on_new_bar":true,"allow_shift_visible_range_on_whitespace_replacement":false,"ignore_whitespace_indices":false,"ignore_hidden_indices":false,"time_visible":true,"seconds_visible":true,"use_24_hour":true,"weekday_names":"Default","ticks_visible":false,"uniform_distribution":false,"allow_bold_labels":true,"tick_mark_max_character_length":8,"minimum_height":0.0,"border_visible":false,"border_color":null,"timezone":"Utc"},"handle_scroll":{"enabled":true,"mouse_wheel":true,"pressed_mouse_move":true,"horz_touch_drag":true,"vert_touch_drag":true},"handle_scale":{"enabled":true,"mouse_wheel":true,"pinch":true,"axis_pressed_mouse_move":{"time":true,"price":true},"axis_double_click_reset":{"time":true,"price":true}},"kinetic_scroll":{"enabled":true,"mouse":false,"min_scroll_speed":0.2,"max_scroll_speed":50.0,"damping_coeff":0.95,"scroll_min_move":15.0},"keyboard":{"enabled":true,"pan_amount":1.0,"zoom_step":0.2},"crosshair":{"mode":"Normal","style":"Full","vert_line_style":"Dashed","horz_line_style":"Dashed","vert_line_visible":true,"horz_line_visible":true,"vert_line_color":[64,254,0,128],"horz_line_color":[64,254,0,128],"vert_line_width":1.0,"horz_line_width":1.0,"label_visible":true,"vert_label_visible":true,"horz_label_visible":true,"vert_label_background_color":[64,254,0,128],"horz_label_background_color":[64,254,0,128],"label_text_color":[64,254,0,128]},"tracking_mode":{"exit_mode":"OnNextTap"},"tooltip":{"enabled":true,"on_long_press":false,"touch_long_press":true,"long_press_delay":{"secs":0,"nanos":500000000},"touch_exit_mode":"OnNextTap","long_press_order":false,"mode":"Floating","show_ohlc":true,"show_volume":true,"show_volume_details":false,"show_change":true,"show_time":true,"show_indicators":true,"magnifier_zoom":2.0,"magnifier_size":120.0,"background_color":[64,254,0,128],"text_color":[64,254,0,128],"border_color_bullish":[64,254,0,128],"border_color_bearish":[64,254,0,128],"font_size":11.0,"price_precision":8,"tracking_bar_height":24.0,"tracking_bar_background":[64,254,0,128]},"hovered_series_on_top":false},"price_scale":{"options":{"mode":"Normal","invert_scale":false,"scale_margins":{"top":0.1,"bottom":0.08},"tick_marks":{"min_spacing":20.0,"max_marks":100,"target_density":2.5,"min_price_step":null}},"range":{"min":0.0,"max":100.0},"transform":{"mode":"Normal","base":0.0},"manual":false,"level":0.0,"price_precision":null,"tick_size":null,"bar_ratio":null},"maximized":null,"studies":[{"id":2,"study":{"name":"Time Price Opportunity","inputs":[["period",{"Length":30}],["profile_period",{"Choice":0}],["profile_periods",{"Length":1}],["row_ticks",{"Length":1}],["auto_rows_nearest",{"Toggle":false}],["value_area",{"Number":70.0}],["hours",{"Choice":0}],["session_start",{"TimeOfDay":"00:00"}],["session_end",{"TimeOfDay":"00:00"}],["session_zone",{"TimeZone":""}],["custom_sessions",{"Choice":0}],["session_2_start",{"TimeOfDay":"00:00"}],["session_2_end",{"TimeOfDay":"00:00"}],["session_2_zone",{"TimeZone":""}],["session_3_start",{"TimeOfDay":"00:00"}],["session_3_end",{"TimeOfDay":"00:00"}],["session_3_zone",{"TimeZone":""}],["session_4_start",{"TimeOfDay":"00:00"}],["session_4_end",{"TimeOfDay":"00:00"}],["session_4_zone",{"TimeZone":""}],["session_5_start",{"TimeOfDay":"00:00"}],["session_5_end",{"TimeOfDay":"00:00"}],["session_5_zone",{"TimeZone":""}],["session_overlap",{"Choice":0}],["clip_hours",{"Toggle":false}],["split_sessions",{"Toggle":false}],["single_prints",{"Toggle":true}],["midpoint",{"Toggle":false}],["statistics",{"Toggle":false}],["statistics_high_low_range",{"Toggle":false}],["statistics_poc",{"Toggle":true}],["statistics_value_area_high",{"Toggle":true}],["statistics_value_area_low",{"Toggle":true}],["statistics_value_area_range",{"Toggle":false}],["statistics_initial_balance_high",{"Toggle":false}],["statistics_initial_balance_low",{"Toggle":false}],["statistics_initial_balance_range",{"Toggle":true}],["statistics_tpos_above",{"Toggle":true}],["statistics_tpos_below",{"Toggle":true}],["statistics_total_tpos",{"Toggle":false}],["statistics_total_volume",{"Toggle":false}],["statistics_rotation_factor",{"Toggle":true}],["statistics_range_extension",{"Toggle":true}],["display",{"Choice":0}],["letters_color",{"Color":[64,254,0,128]}],["sessions",{"Choice":0}],["split_periods",{"Toggle":false}],["coloring",{"Choice":0}],["period_color_1",{"Color":[214,56,100,255]}],["period_color_2",{"Color":[90,197,97,255]}],["period_color_3",{"Color":[84,185,209,255]}],["period_color_4",{"Color":[93,36,245,255]}],["block_color",{"Color":[189,189,189,255]}],["outside_value_area_opacity",{"Length":45}],["poc",{"Toggle":true}],["poc_color",{"Color":[64,254,0,128]}],["value_area_levels",{"Toggle":true}],["value_area_high",{"Toggle":true}],["value_area_low",{"Toggle":true}],["initial_balance",{"Toggle":true}],["initial_balance_minutes",{"Length":60}],["initial_balance_periods",{"Length":0}],["initial_balance_extensions",{"Toggle":false}],["open_price",{"Toggle":true}],["close_price",{"Toggle":false}],["label_open",{"Toggle":false}],["label_close",{"Toggle":false}],["label_poor_high",{"Toggle":false}],["label_poor_low",{"Toggle":false}],["label_single_prints",{"Toggle":true}],["label_ibh",{"Toggle":false}],["label_ibl",{"Toggle":false}],["poor_high",{"Toggle":false}],["poor_low",{"Toggle":false}],["extend_poor",{"Toggle":false}],["extend_poc",{"Toggle":false}],["extend_vah",{"Toggle":false}],["extend_val",{"Toggle":false}],["extend_single_prints",{"Toggle":true}],["volume_profile",{"Toggle":false}],["volume_poc",{"Toggle":false}],["volume_poc_color",{"Color":[64,254,0,128]}],["volume_poc_style",{"Choice":0}],["volume_value_area_high",{"Toggle":false}],["volume_value_area_high_color",{"Color":[64,254,0,128]}],["volume_value_area_high_style",{"Choice":0}],["volume_value_area_low",{"Toggle":false}],["volume_value_area_low_color",{"Color":[64,254,0,128]}],["volume_value_area_low_style",{"Choice":0}],["volume_values",{"Toggle":false}],["volume_values_color",{"Color":[64,254,0,128]}],["volume_profile_color",{"Color":[64,254,0,128]}],["volume_value_area_color",{"Color":[64,254,0,128]}],["volume_placement",{"Choice":1}],["volume_tpo_value_area",{"Toggle":false}],["composites",{"Text":""}],["splits",{"Text":""}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.TimePriceOpportunity.html","plots":[],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[16,16,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Main"},"caption":"","autoscale":true,"pane":0}],"series":[],"main_annotations":{"markers":[],"options":{"auto_scale":true,"z_order":"Normal"},"price_lines":[]},"panes":[{"main":true,"stretch":3.0,"collapsed":null,"preserve":false,"members":[0,2],"scale":null,"scales":[],"axes":{"side":null,"hide_unused":true}}],"bar_spacing":6.0,"right_offset":2.5,"drawings":{"drawings":[],"metadata":{"app_version":null,"created_at":1796285617261,"modified_at":1796285617261},"saved_by":1897056169992352963,"symbol":"","timeframe":"30min","version":11},"saved_by":1897056169992352963}]}"#).unwrap();
@@ -1414,6 +1480,70 @@ mod tests {
                     .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "IBH"))
             );
             output.textures_delta.clear();
+        }
+    }
+
+    /// Hours, Split extended hours and the custom session inputs apply only while each profile
+    /// covers one trading day, as in the TPO chart type: weeks, months and profiles of two days
+    /// hide them, and one-day profiles show them again with the values they held (#4869).
+    #[test]
+    fn hours_inputs_show_only_for_one_day_profiles() {
+        use InputValue::{Choice, Length, TimeOfDay, Toggle};
+        let ids = [
+            "hours",
+            "session_start",
+            "session_end",
+            "session_zone",
+            "custom_sessions",
+            "session_2_start",
+            "session_2_end",
+            "session_2_zone",
+            "session_overlap",
+            "clip_hours",
+            "split_sessions",
+        ];
+        let nine = TimeOfDay(NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        for hours in [0, 2] {
+            let mut study = TimePriceOpportunity::default();
+            for (id, value) in [
+                ("hours", Choice(hours)),
+                ("split_sessions", Toggle(true)),
+                ("session_start", nine.clone()),
+                ("custom_sessions", Choice(1)),
+                ("session_2_end", nine.clone()),
+                ("clip_hours", Toggle(true)),
+            ] {
+                study.set_input(id, value).unwrap();
+            }
+            let saved = study.tpo().unwrap().clone();
+            let values = |study: &TimePriceOpportunity| {
+                let inputs = study.inputs();
+                ids.map(|id| {
+                    let input = inputs.iter().find(|input| input.id == id).unwrap();
+                    (input.value.clone(), input.is_shown(&inputs))
+                })
+            };
+            let one_day = values(&study);
+            let shown = one_day.clone().map(|(_, shown)| shown);
+            let expected = ids.map(|id| match hours {
+                0 => matches!(id, "hours" | "split_sessions"),
+                _ => id != "split_sessions",
+            });
+            assert_eq!(shown, expected, "hours {hours}");
+            // (profile period, length, one-day profiles)
+            for (period, length, kept) in
+                [(1, 1, false), (2, 1, false), (0, 2, false), (0, 1, true)]
+            {
+                study.set_input("profile_period", Choice(period)).unwrap();
+                study.set_input("profile_periods", Length(length)).unwrap();
+                let expected = one_day.clone().map(|(value, shown)| (value, shown && kept));
+                assert_eq!(
+                    values(&study),
+                    expected,
+                    "hours {hours}, period {period} x {length}"
+                );
+            }
+            assert_eq!(study.tpo(), Some(&saved), "hours {hours}");
         }
     }
 }

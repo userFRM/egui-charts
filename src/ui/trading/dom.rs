@@ -1552,6 +1552,7 @@ impl Ladder {
                     };
                     let mut options = crate::chart::TradingLineOptions::new(market.currency, tick);
                     options.tick_tiers = market.tick_tiers;
+                    options.pip_size = pip_size(market);
                     pnl_text(
                         &ctx,
                         market.pnl_unit,
@@ -1667,7 +1668,9 @@ impl Ladder {
                 }
             }
             field(&mut thirds[1], |ui| {
-                number(ui, "dom_quantity", quantity, quantity_decimals);
+                // No caption sits next to the field, so it carries its name itself.
+                number(ui, "dom_quantity", quantity, quantity_decimals)
+                    .accessible_name(l10n::text(ui.ctx(), "Quantity"));
             });
         });
 
@@ -1719,6 +1722,15 @@ impl Ladder {
         }
         action
     }
+}
+
+/// The price of one pip of the market's symbol: its pip value over the value of one price
+/// unit, which is the instrument's pip size unless the broker's rules set the pip value.
+pub(super) fn pip_size(market: &Market<'_>) -> Option<f64> {
+    market
+        .pip_value
+        .map(|value| value / market.rules.point_value)
+        .filter(|pip| pip.is_finite() && *pip > 0.0)
 }
 
 /// `label` centred in a bordered box the width of `ui`.
@@ -2198,6 +2210,166 @@ mod tests {
         assert!(labels.iter().any(|text| text == "5"), "{labels:?}");
         assert!(labels.iter().any(|text| text == "4"), "{labels:?}");
         assert!(labels.iter().any(|text| text == "17 | 2"), "{labels:?}");
+    }
+
+    /// A recorded session declares, per symbol, the services its events supply, so the depth
+    /// panel and the volume footprint chart type stay offered during playback.
+    #[test]
+    fn recorded_replay_declares_the_services_its_events_supply() {
+        use crate::data::{MarketEvent, OrderEvent, ReplayDriver, ReplayEvent, RestingOrder};
+        use crate::model::{
+            BarData, ChartType, FeedService::*, Instrument, Level1Quote, OrderBook, OrderBookLevel,
+            Timeframe,
+        };
+        use crate::ui::top_toolbar::components::chart_type_selector::ChartTypeSelector;
+
+        struct Row {
+            symbol: &'static str,
+            services: &'static [crate::model::FeedService],
+            depth: bool,
+            footprint: bool,
+        }
+        let t0 = DateTime::<Utc>::UNIX_EPOCH;
+        let t1 = t0 + chrono::TimeDelta::seconds(1);
+        let level = |price, size| OrderBookLevel {
+            price,
+            size,
+            order_cnt: None,
+        };
+        let events = vec![
+            (
+                t0,
+                "A",
+                MarketEvent::DepthSnapshot {
+                    sequence: 1,
+                    book: OrderBook {
+                        ts: t0,
+                        symbol: "A".into(),
+                        bids: vec![level(99.0, 5.0)],
+                        asks: vec![level(101.0, 5.0)],
+                    },
+                },
+            ),
+            (
+                t0,
+                "D",
+                MarketEvent::OrderSnapshot {
+                    sequence: 1,
+                    orders: vec![RestingOrder::new(1, OrderSide::Buy, 20.0, 5.0)],
+                },
+            ),
+            (
+                t1,
+                "A",
+                MarketEvent::Trade(Tick::new(t1, 100.0, 2.0, Some(OrderSide::Buy)).with_id(1)),
+            ),
+            (
+                t1,
+                "B",
+                MarketEvent::Trade(Tick::new(t1, 50.0, 1.0, None).with_id(2)),
+            ),
+            (
+                t1,
+                "C",
+                MarketEvent::Quote(Level1Quote {
+                    ts: t1,
+                    symbol: "C".into(),
+                    bid: 9.0,
+                    bid_size: 1.0,
+                    ask: 11.0,
+                    ask_size: 1.0,
+                }),
+            ),
+            (
+                t1,
+                "D",
+                MarketEvent::Order {
+                    sequence: 2,
+                    event: OrderEvent::Execute {
+                        id: 1,
+                        size: 2.0,
+                        trade: Some(Tick::new(t1, 20.0, 2.0, Some(OrderSide::Sell))),
+                    },
+                },
+            ),
+        ];
+        let events = (events.into_iter().enumerate())
+            .map(|(seq, (time, symbol, event))| ReplayEvent::new(symbol, time, seq as u64, event))
+            .collect();
+        let mut instruments: Vec<_> = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|symbol| Instrument::new(symbol).with_tick_size(1.0))
+            .collect();
+        instruments.push(
+            Instrument::new("E")
+                .with_tick_size(1.0)
+                .with_services([News]),
+        );
+        let driver = std::sync::Arc::new(ReplayDriver::new(events, instruments).unwrap());
+        let ctx = egui::Context::default();
+        for row in [
+            Row {
+                symbol: "A",
+                services: &[LiveTrades, TradeSides, Depth, DepthHistory],
+                depth: true,
+                footprint: true,
+            },
+            Row {
+                symbol: "B",
+                services: &[LiveTrades],
+                depth: false,
+                footprint: true,
+            },
+            Row {
+                symbol: "C",
+                services: &[BestBidAsk],
+                depth: false,
+                footprint: false,
+            },
+            Row {
+                symbol: "D",
+                services: &[LiveTrades, TradeSides, Depth, DepthHistory, OrderDepth],
+                depth: true,
+                footprint: true,
+            },
+            Row {
+                symbol: "E",
+                services: &[],
+                depth: false,
+                footprint: false,
+            },
+        ] {
+            let symbol = row.symbol;
+            let mut chart = crate::widget::Chart::new(BarData::new());
+            chart.set_symbol(symbol);
+            chart.set_timeframe(Timeframe::Min1);
+            chart.set_market_replay(Some(driver.clone()));
+            for _ in 0..4 {
+                if chart.instrument().is_some_and(|i| i.services.is_some()) {
+                    break;
+                }
+                chart.pump(&ctx);
+            }
+            let services = chart.instrument().and_then(|i| i.services.clone());
+            assert_eq!(services.as_deref(), Some(row.services), "{symbol}");
+            assert_eq!(DepthPanel::is_available(&chart), row.depth, "{symbol}");
+            let mut selector = ChartTypeSelector::default();
+            selector.set_feed_capabilities(chart.feed_capabilities(), chart.instrument());
+            let offered = selector.offers(ChartType::VolumeFootprint);
+            assert_eq!(offered, row.footprint, "{symbol}");
+            if symbol == "A" {
+                let all = vec![
+                    LiveTrades,
+                    TradeSides,
+                    BestBidAsk,
+                    Depth,
+                    DepthHistory,
+                    OrderDepth,
+                ];
+                let declared = chart.feed_capabilities().and_then(|c| c.services.clone());
+                assert_eq!(declared, Some(all));
+            }
+        }
     }
 
     /// Full prices, totals and paired quantities fit their grid cells, including in a narrow ticket.
@@ -3716,31 +3888,40 @@ mod tests {
             assert!(ladder.locked);
         }
     }
-    /// Both position displays write the same money, tick or percentage result, including below zero.
+    /// Both position displays write the same money, pip, tick or percentage result, including
+    /// below zero, and write pips as ticks without a pip size.
     #[test]
     fn ladder_position_profit_follows_the_position_line_unit() {
-        use crate::chart::{PnlUnit, TradingLineOptions, render_trading_lines};
+        use crate::chart::PnlUnit::{self, Money, Percent, Pips, Ticks};
+        use crate::chart::{TradingLineOptions, render_trading_lines};
         use crate::model::{Capabilities, Position, TradingRules};
-        for (quantity, average, last, unit, broker_pnl, expected) in [
-            (2.0, 99.0, Some(100.0), PnlUnit::Money, None, "+2.00 USD"),
-            (2.0, 99.0, Some(100.0), PnlUnit::Ticks, None, "+4 ticks"),
-            (2.0, 99.0, Some(100.0), PnlUnit::Percent, None, "+1.01%"),
-            (-2.0, 99.0, Some(100.0), PnlUnit::Money, None, "-2.00 USD"),
-            (-2.0, 99.0, Some(100.0), PnlUnit::Ticks, None, "-4 ticks"),
-            (-2.0, 99.0, Some(100.0), PnlUnit::Percent, None, "-1.01%"),
-            (1.0, -10.0, Some(-9.0), PnlUnit::Money, None, "+1.00 USD"),
-            (1.0, -10.0, Some(-9.0), PnlUnit::Ticks, None, "+4 ticks"),
-            (1.0, -10.0, Some(-9.0), PnlUnit::Percent, None, "+10.00%"),
-            (1.0, 0.0, Some(0.25), PnlUnit::Percent, None, "-"),
+        let (es, fx, pips) = (0.25, 0.00001, Some(0.0001));
+        for (quantity, average, last, tick, pip, unit, broker_pnl, expected) in [
+            (2.0, 99.0, Some(100.0), es, None, Money, None, "+2.00 USD"),
+            (2.0, 99.0, Some(100.0), es, None, Ticks, None, "+4 ticks"),
+            (2.0, 99.0, Some(100.0), es, None, Percent, None, "+1.01%"),
+            (-2.0, 99.0, Some(100.0), es, None, Money, None, "-2.00 USD"),
+            (-2.0, 99.0, Some(100.0), es, None, Ticks, None, "-4 ticks"),
+            (-2.0, 99.0, Some(100.0), es, None, Percent, None, "-1.01%"),
+            (1.0, -10.0, Some(-9.0), es, None, Money, None, "+1.00 USD"),
+            (1.0, -10.0, Some(-9.0), es, None, Ticks, None, "+4 ticks"),
+            (1.0, -10.0, Some(-9.0), es, None, Percent, None, "+10.00%"),
+            (1.0, 0.0, Some(0.25), es, None, Percent, None, "-"),
             (
                 2.0,
                 99.0,
                 Some(100.0),
-                PnlUnit::Money,
+                es,
+                None,
+                Money,
                 Some(12.5),
                 "+12.50 USD",
             ),
-            (2.0, 99.0, None, PnlUnit::Ticks, Some(12.5), "+25 ticks"),
+            (2.0, 99.0, None, es, None, Ticks, Some(12.5), "+25 ticks"),
+            (1.0, 1.1, Some(1.101), fx, pips, Pips, None, "+10 pips"),
+            (-1.0, 1.1, Some(1.101), fx, pips, Pips, None, "-10 pips"),
+            (1.0, 1.1, Some(1.10105), fx, pips, Pips, None, "+10.5 pips"),
+            (2.0, 99.0, Some(100.0), es, None, Pips, None, "+4 ticks"),
         ] {
             let mut position = Position::new("ES", quantity, average);
             position.unrealized_pnl = broker_pnl;
@@ -3749,11 +3930,11 @@ mod tests {
             let market = Market {
                 symbol: "ES",
                 formatter: None,
-                pip_value: None,
+                pip_value: pip.map(|pip| pip * rules.point_value),
                 last,
                 bid: None,
                 ask: None,
-                tick: 0.25,
+                tick,
                 tick_tiers: &[],
                 decimals: 2,
                 currency: "USD",
@@ -3799,7 +3980,8 @@ mod tests {
                 chart.show(ui);
             })
             .drop_without_applying_deltas();
-            let mut options = TradingLineOptions::new("USD", 0.25);
+            let mut options = TradingLineOptions::new("USD", tick);
+            options.pip_size = pip;
             options.pnl = Some(unit);
             options.last_price = last;
             let line = labels(ctx.run_ui(input(), |ui| {
@@ -3820,7 +4002,7 @@ mod tests {
             let draw_ladder = |market: &Market<'_>| {
                 labels(ctx.run_ui(input(), |ui| {
                     Ladder {
-                        centre: Some((average / 0.25).round() as i64),
+                        centre: Some((average / tick).round() as i64),
                         ..Default::default()
                     }
                     .draw(
@@ -3844,9 +4026,12 @@ mod tests {
             });
             assert!(ladder.contains(&quantity.to_string()));
             assert!(!ladder.iter().any(|s| s.contains(" @ ") || s == "Flat"));
-            let pnl = ladder
-                .iter()
-                .find(|s| s.ends_with(" USD") || s.ends_with(" ticks") || s.ends_with('%'));
+            let pnl = ladder.iter().find(|s| {
+                s.ends_with(" USD")
+                    || s.ends_with(" ticks")
+                    || s.ends_with(" pips")
+                    || s.ends_with('%')
+            });
             assert_eq!(
                 pnl.map(String::as_str),
                 (unit == PnlUnit::Money && broker_pnl.is_some()).then_some(expected)

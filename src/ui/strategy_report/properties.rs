@@ -14,12 +14,7 @@ pub(super) fn validate(settings: &BacktestSettings) -> Result<(), &'static str> 
     let commission = match settings.commission {
         Commission::Fraction(v) | Commission::PerOrder(v) | Commission::PerUnit(v) => v,
     };
-    let slippage = match settings.slippage {
-        Slippage::Fraction(v) => v,
-        Slippage::Ticks { tick_size, .. } => tick_size,
-        // Its tick is the price increment, checked below.
-        Slippage::Increments(_) => 0.0,
-    };
+    settings.slippage.validate_fraction()?;
     if [settings.long_funding, settings.short_funding]
         .into_iter()
         .flatten()
@@ -43,8 +38,7 @@ pub(super) fn validate(settings: &BacktestSettings) -> Result<(), &'static str> 
         || size <= 0.0
         || !commission.is_finite()
         || commission < 0.0
-        || !slippage.is_finite()
-        || slippage < 0.0
+        || matches!(settings.slippage, Slippage::Ticks { tick_size, .. } if !tick_size.is_finite() || tick_size < 0.0)
     {
         return Err(
             "Use finite account values, a positive size, leverage at least one and nonnegative costs",
@@ -228,7 +222,15 @@ pub(super) fn show(
         );
         match (kind, settings.slippage) {
             (0, Slippage::Fraction(mut amount)) => {
-                number(ui, "Slippage fraction", &mut amount, 0.0);
+                let label = ui.label(l10n::text(ui.ctx(), "Slippage fraction"));
+                ui.add(
+                    egui::DragValue::new(&mut amount)
+                        .speed(0.01)
+                        .update_while_editing(false)
+                        .custom_formatter(|value, _| value.to_string()),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
                 settings.slippage = Slippage::Fraction(amount);
             }
             (0, _) => settings.slippage = Slippage::Fraction(0.0),

@@ -28,6 +28,29 @@ impl super::Chart {
             study.set_colors(vec![chart.volume_up(), chart.volume_down()]);
             let id = self.add_indicator(Box::new(study));
             self.volume_study = Some(id);
+            // The chart's volume goes beneath the first study over the main series, as when it
+            // is added before the studies.
+            #[cfg(feature = "drawings")]
+            let stack = self.pane_stack(id);
+            self.sync_panes();
+            let order = &self.pane_layout.main;
+            let from = order
+                .iter()
+                .position(|item| *item == super::SeriesId::MAIN)
+                .map_or(0, |main| main + 1);
+            if let Some(at) = order.iter().position(|item| *item == id)
+                && let Some(to) = order[from.min(at)..at]
+                    .iter()
+                    .position(|item| self.study_ids.contains(item))
+                    .map(|first| from.min(at) + first)
+            {
+                let item = self.pane_layout.main.remove(at);
+                self.pane_layout.main.insert(to, item);
+            }
+            #[cfg(feature = "drawings")]
+            if let Some(stack) = stack {
+                self.keep_stack(stack);
+            }
         } else if let Some(id) = self.volume_study.take() {
             self.remove_series(id);
         }

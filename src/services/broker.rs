@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use super::Events;
 use crate::data::{FeedError, FeedStatus, MaybeSend, Reply};
 use crate::model::{
-    Account, BalanceChange, ClosedPosition, Execution, JournalEntry, Order, OrderId, OrderPreview,
-    OrderRequest, Position, TradingRules,
+    Account, BalanceChange, Capabilities, ClosedPosition, Execution, JournalEntry, Order, OrderId,
+    OrderPreview, OrderRequest, Position, TradingRules,
 };
 
 /// One trading account at the host's broker, real or simulated. The library holds no balances or
@@ -91,8 +91,9 @@ use crate::model::{
 /// }
 /// ```
 pub trait Broker: MaybeSend + 'static {
-    /// Pushes the account (balance, currency, capabilities) first, then the working orders and
-    /// open positions, then orders, positions, executions and connection status as they change.
+    /// Pushes the account (balance, currency, capabilities), or just
+    /// [`AccountEvent::Capabilities`] if the balance is unknown, then the working orders and
+    /// open positions, then updates as they change.
     /// A broker that keeps history pushes it after the open state: the finished orders, the
     /// closed positions, the balance changes and the journal, oldest first, which the account
     /// panel lists.
@@ -125,8 +126,8 @@ pub trait Broker: MaybeSend + 'static {
     /// again for those that were on their way when it stopped being live, or that failed meanwhile
     /// or with a [recoverable](FeedError::is_recoverable) error.
     ///
-    /// To keep a live account visible without allowing trades, push an account with
-    /// [`Capabilities::read_only`](crate::model::Capabilities::read_only) set. Its orders,
+    /// To keep a live account visible without allowing trades, set
+    /// [`Capabilities::read_only`] in either report. Its orders,
     /// positions and history remain available. The terminal sends no order, change or
     /// cancellation, even if the user opened its confirmation before the account became read-only.
     fn connect(&self, events: Events<AccountEvent>);
@@ -196,12 +197,12 @@ pub trait Broker: MaybeSend + 'static {
     /// fills without ids, match by value, so repeat them unchanged. Answer for the account
     /// `connect` last served; a consumer drops an answer after the account changed.
     ///
-    /// The account panel asks once the account arrived, while the broker is live, and the user
-    /// scrolls to the end of a history: first for the range that ends one second after the oldest
-    /// entry it lists (for an order or closed position, when it closed), so entries sharing that
-    /// time are not skipped, then for each `next` until it is `None` or the history lists 1,000
-    /// entries. After an error, which it shows unless it is `NotSupported`, it asks for that
-    /// history again only after the next `connect`; after a
+    /// Once the broker reports the account or its capabilities, the account panel asks for
+    /// history when the user scrolls to the end of the list and the broker is live. The first
+    /// range ends one second after the oldest listed entry (for an order or closed position,
+    /// when it closed), so entries sharing that time are not skipped. It then asks for each
+    /// `next` until it is `None` or the history lists 1,000 entries. After an error, which it
+    /// shows unless it is `NotSupported`, it asks again only after the next `connect`; after a
     /// [recoverable](FeedError::is_recoverable) error or one that arrives while the broker reports
     /// that it is not live, it asks again once the broker reports that it is live again.
     fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
@@ -279,6 +280,9 @@ impl HistoryPage {
 pub enum AccountEvent {
     /// The account's balance, currency or capabilities.
     Account(Account),
+    /// Replaces the account's permissions without reporting or changing any financial figures.
+    /// A later [`Account`](Self::Account) report replaces these permissions as well as the figures.
+    Capabilities(Capabilities),
     /// Adds the order, or replaces the one with its id.
     Order(Order),
     /// Adds the position in its symbol, or replaces it; a quantity of 0 removes it.

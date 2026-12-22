@@ -118,12 +118,21 @@ impl Indicator for EMA {
         ))
     }
 
+    fn offset_range(&self) -> std::ops::RangeInclusive<i32> {
+        -500..=500
+    }
+
+    // The smoothing average and its bands stay on the bars they are calculated on.
+    fn moves_with_offset(&self, line: usize) -> bool {
+        line == 0
+    }
+
     crate::studies::inputs::study_inputs!(self;
-        period: length("Period", 1, usize::MAX),
+        period: length("Length", 1, usize::MAX),
         smoothing: choice("Smoothing", SmoothingType::ALL),
         smoothing_length: length("Smoothing length", 1, usize::MAX)
             if smoothing in SmoothingType::WITH_LENGTH,
-        smoothing_deviation: number("Band deviation", 0.0, f64::MAX)
+        smoothing_deviation: number("BB StdDev", 0.001, 50.0, 0.5)
             if smoothing in SmoothingType::WITH_BANDS
     ; changed => {
         if changed == "smoothing" {
@@ -236,7 +245,7 @@ impl Indicator for EMA {
 
     fn line_names(&self) -> Vec<String> {
         let mut names = vec![format!("EMA({})", self.period)];
-        names.extend(self.smoothing.line_names("MA-based MA"));
+        names.extend(self.smoothing.line_names("EMA-based MA"));
         names
     }
 }

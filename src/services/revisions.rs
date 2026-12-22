@@ -170,6 +170,32 @@ impl Revisions {
         }
     }
 
+    /// Writes the new layout, using its destination revision when the store keeps revisions.
+    pub(crate) fn save_renamed_layout(
+        &self,
+        storage: &dyn Storage,
+        source: &str,
+        name: &str,
+        document: String,
+        inbox: &Arc<Inbox>,
+        key: u64,
+    ) {
+        if source == name {
+            self.save(storage, name, document, inbox, key);
+        } else if self.versioned == Some(false) {
+            storage.save_renamed_layout(source, name, document, inbox.reply(key));
+        } else {
+            let expected = self.read.get(name).cloned();
+            storage.save_renamed_layout_versioned(
+                source,
+                name,
+                document,
+                expected,
+                inbox.reply(key),
+            );
+        }
+    }
+
     /// What became of the write of `document` as `name` that a [`save`](Self::save) answered,
     /// with the new revision remembered. Returns `None` once a host that keeps no revisions
     /// refused the versioned write: it is then sent again with [`Storage::save`], answering `key`
@@ -183,6 +209,15 @@ impl Revisions {
         inbox: &Arc<Inbox>,
         key: u64,
     ) -> Option<Written> {
+        let written = self.write_result(name, answer);
+        if written.is_none() {
+            self.save(storage, name, document.to_owned(), inbox, key);
+        }
+        written
+    }
+
+    /// Records a write to `name`. `None` means repeat the same operation without revisions.
+    pub(crate) fn write_result(&mut self, name: &str, answer: Answer) -> Option<Written> {
         let answer = match answer.downcast::<Result<SaveOutcome, FeedError>>() {
             Ok(answer) => *answer,
             Err(answer) => {
@@ -195,7 +230,6 @@ impl Revisions {
         match answer {
             Err(FeedError::NotSupported) if self.versioned != Some(true) => {
                 self.versioned = Some(false);
-                self.save(storage, name, document.to_owned(), inbox, key);
                 None
             }
             Ok(SaveOutcome::Saved(revision)) => {

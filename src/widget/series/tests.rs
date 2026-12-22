@@ -432,13 +432,15 @@ fn appended_bars_keep_the_view() {
 /// Only filling a whitespace tail may use the whitespace shift policy. Ordinary updates keep
 /// the offset and pending start; appends still follow the new-bar policy. Without following,
 /// one appended bar subtracts one from the offset to keep the same time at the right edge,
-/// also when a window of the same length moves forward by that bar.
+/// also when a window of the same length moves forward by that bar. A view that shows only
+/// future whitespace never follows: the 800 point placeholder width holds 799 / 6 slots, so the
+/// plot's left edge still cuts the last bar at an offset of 133 but not at 400.
 #[test]
 fn bar_updates_obey_live_edge_policies() {
     for (replace, rolling) in [(false, false), (true, false), (true, true)] {
         for shift in [false, true] {
             for allow_whitespace in [false, true] {
-                for offset in [19.0, -1.5, -2.0, -30.0] {
+                for offset in [19.0, -1.5, -2.0, -30.0, 133.0, 400.0] {
                     for (name, old_whitespace, new_whitespace, close, append) in [
                         ("close rises", false, false, 11.0, false),
                         ("close falls", false, false, 9.0, false),
@@ -485,7 +487,7 @@ fn bar_updates_obey_live_edge_policies() {
                             chart.update(SeriesId::MAIN, incoming);
                         }
                         let follow = shift
-                            && offset >= -1.5
+                            && (-1.5..799.0 / 6.0).contains(&offset)
                             && (append || old_whitespace && !new_whitespace && allow_whitespace);
                         let expected = if follow {
                             20.0

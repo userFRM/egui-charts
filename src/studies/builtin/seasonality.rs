@@ -5,7 +5,8 @@
 //! the month would close if it behaved like an average year.
 //!
 //! # Calculation
-//! The change of a month is `(close of its last bar / close of the last bar before it - 1) * 100`.
+//! The change of a month is `(close of its last bar - close of the last bar before it) / |close
+//! of the last bar before it| * 100`, so a month on negative prices keeps the sign of its move.
 //! For every bar of month `m` in year `y`, over the changes of month `m` in the complete years
 //! from the starting year to `y - 1`:
 //!
@@ -13,7 +14,7 @@
 //! - Standard deviation = sample standard deviation of the changes, dividing by one less than
 //!   their number; a single change has none
 //! - Months = number of changes
-//! - Expected = previous month's close * (1 + Average / 100)
+//! - Expected = previous month's close + |previous month's close| * Average / 100
 //!
 //! The values are constant within a month, so the Expected and Previous close lines draw a box
 //! over the month from the previous close to the projected close, filled in the positive
@@ -229,6 +230,14 @@ fn month_end_index(data: &[Bar], end: chrono::DateTime<chrono::Utc>) -> f64 {
     right as f64 + (end - data[right].time).as_seconds_f64() / step
 }
 
+/// A month's change in percent from the previous month's close, divided by the close's
+/// magnitude so a month on negative prices keeps the sign of its move. A previous close of 0
+/// gives an infinite or undefined change, which the callers leave out.
+fn month_change(base: f64, last: f64) -> f64 {
+    // Same operations as `last / base - 1.0` for a positive close, so its values are unchanged.
+    (last / base.abs() - base.signum()) * 100.0
+}
+
 impl Default for Seasonality {
     fn default() -> Self {
         Self::new()
@@ -302,7 +311,7 @@ impl Indicator for Seasonality {
 
     crate::studies::inputs::study_inputs!(self;
         start_year: integer("Starting year", 0, 9999),
-        ignored_months: text("Ignored months"),
+        ignored_months: text("Ignored months", |text, _| ignored_months(text).map(drop)),
         positive_color: color("Positive colour"),
         negative_color: color("Negative colour"),
         color_cutoff: number("Colour intensity cutoff (%)", 0.01, f64::MAX),
@@ -394,7 +403,7 @@ impl Indicator for Seasonality {
                 }
                 let new_month = state.month.is_none_or(|(other, _)| other != key);
                 if let Some((done, last)) = state.month.filter(|(other, _)| *other != key) {
-                    let change = state.previous_close.map(|base| (last / base - 1.0) * 100.0);
+                    let change = state.previous_close.map(|base| month_change(base, last));
                     if let Some(change) =
                         change.filter(|c| c.is_finite() && done.0 >= self.start_year)
                     {
@@ -423,8 +432,13 @@ impl Indicator for Seasonality {
                             } else {
                                 f64::NAN
                             };
-                            state.row =
-                                [base * (1.0 + average / 100.0), base, average, deviation, n];
+                            state.row = [
+                                base * (1.0 + base.signum() * average / 100.0),
+                                base,
+                                average,
+                                deviation,
+                                n,
+                            ];
                         }
                     }
                 }
@@ -440,7 +454,7 @@ impl Indicator for Seasonality {
             .and_then(|((year, month), last)| {
                 state
                     .previous_close
-                    .map(|base| (last / base - 1.0) * 100.0)
+                    .map(|base| month_change(base, last))
                     .filter(|c| c.is_finite())
                     .map(|change| (month as usize, year, change))
             });
@@ -1369,6 +1383,26 @@ mod tests {
         let mut study = ConfiguredStudy::new(Box::new(Seasonality::new()));
         study.set_bar_clock(&crate::model::BarClock::new(crate::model::Timeframe::Day1));
         study.calculate(&bars);
+        let negative: Vec<_> = [
+            (2022, 12, 28, -100.0),
+            (2023, 1, 28, -90.0),
+            (2023, 2, 28, -100.0),
+            (2023, 12, 28, -100.0),
+            (2024, 1, 28, -90.0),
+            (2024, 2, 10, -100.0),
+        ]
+        .into_iter()
+        .map(|(y, m, d, c)| {
+            Bar::new(
+                Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap(),
+                c,
+                c,
+                c,
+                c,
+                1.0,
+            )
+        })
+        .collect();
         let unchanged: Vec<_> = [
             (2020, 12, 100.0),
             (2021, 1, 100.0),
@@ -1416,6 +1450,29 @@ mod tests {
                 ]
                 .as_slice(),
             ),
+            // A rise from -100 to -90 is +10% and a fall from -90 to -100 is -11.11%, for a
+            // complete month and for the month in progress.
+            (
+                &negative[..5],
+                [
+                    ("2023", 1, Some(10.0)),
+                    ("2023", 2, Some(-100.0 / 9.0)),
+                    ("2024", 1, Some(10.0)),
+                    ("Average", 1, Some(10.0)),
+                    ("Positive", 1, Some(100.0)),
+                    ("Positive", 2, Some(0.0)),
+                ]
+                .as_slice(),
+            ),
+            (
+                &negative[..],
+                [
+                    ("2024", 1, Some(10.0)),
+                    ("2024", 2, Some(-100.0 / 9.0)),
+                    ("Average", 2, Some(-100.0 / 9.0)),
+                ]
+                .as_slice(),
+            ),
         ] {
             study.calculate(data);
             let table = study.table().expect("Seasonality heatmap");
@@ -1438,6 +1495,22 @@ mod tests {
                     ),
                     None => assert_eq!(percent(label, month), None, "{label}"),
                 }
+            }
+        }
+        // Each box starts at the previous close and moves the way its caption reads.
+        let january: [(f64, f64, &str); 1] = [(-100.0, -90.0, "+10.00%")];
+        let february: [(f64, f64, &str); 2] =
+            [(-100.0, -90.0, "+10.00%"), (-90.0, -100.0, "-11.11%")];
+        for (data, boxes) in [
+            (&negative[..5], january.as_slice()),
+            (&negative[..], february.as_slice()),
+        ] {
+            study.calculate(data);
+            assert_eq!(study.projections().len(), boxes.len());
+            for (band, &(base, expected, caption)) in study.projections().iter().zip(boxes) {
+                assert!((band.top - expected.max(base)).abs() < 1e-9);
+                assert!((band.bottom - expected.min(base)).abs() < 1e-9);
+                assert_eq!(study.projection_text(band), Some(caption));
             }
         }
         study.calculate(&bars);
@@ -1501,7 +1574,7 @@ mod tests {
         monthly.calculate(&history[..4]);
         assert!(monthly.projections().is_empty());
         assert_eq!(monthly.projection_text(&stale), None);
-        // The average's sign is independent of the base price and price-box orientation.
+        // A positive average applied to a negative previous close projects above it.
         let mut negative_base = monthly_box_bars();
         for bar in &mut negative_base[3..] {
             bar.open = -bar.open;
@@ -1510,8 +1583,8 @@ mod tests {
             bar.close = -bar.close;
         }
         monthly.calculate(&negative_base);
-        assert_eq!(monthly.projections()[0].top, -200.0);
-        assert!((monthly.projections()[0].bottom + 202.0).abs() < 1e-9);
+        assert!((monthly.projections()[0].top + 198.0).abs() < 1e-9);
+        assert_eq!(monthly.projections()[0].bottom, -200.0);
         assert_eq!(
             monthly.projection_text(&monthly.projections()[0]),
             Some("+1.00%")

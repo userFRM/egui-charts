@@ -698,7 +698,7 @@ fn dialogs_expose_titles_and_label_their_fields() {
                 dialog.show(ctx, &ctx.active_theme());
             },
             &[
-                (Role::SpinButton, "Period"),
+                (Role::SpinButton, "Length"),
                 (Role::Tab, "Inputs"),
                 (Role::ComboBox, "Source"),
                 (Role::TextInput, "Symbol"),

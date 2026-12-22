@@ -1083,20 +1083,9 @@ impl DemoApp {
                             [self.live_comparisons().count() % COMPARISON_COLORS.len()],
                     );
                 let scale = match placement {
-                    // The lowest additional scale id no series or study uses yet.
-                    ComparePlacement::NewPriceScale => {
-                        (1..).map(SeriesScale::Separate).find(|scale| {
-                            self.chart.series_scale(SeriesId::MAIN) != Some(*scale)
-                                && !self
-                                    .chart
-                                    .series()
-                                    .any(|(_, series)| series.scale == *scale)
-                                && !self.chart.indicators().any(|(_, study)| {
-                                    study.scale()
-                                        == egui_charts::studies::StudyScale::Shared(*scale)
-                                })
-                        })
-                    }
+                    ComparePlacement::NewPriceScale => self
+                        .chart
+                        .next_separate_series_scale(self.chart.series_pane(SeriesId::MAIN)),
                     ComparePlacement::NewPane => Some(SeriesScale::Right),
                     _ => None,
                 };
@@ -1709,6 +1698,49 @@ mod tests {
             assert!(app.chart.series_order(id).is_none(), "{placement:?}");
             assert_eq!(app.chart.series_pane(SeriesId::MAIN), Some(pane));
         }
+    }
+
+    #[test]
+    fn new_comparison_price_scale_reserves_the_pane_axis_after_main_removal() {
+        use egui_charts::scales::PriceScaleMode;
+        use egui_charts::studies::{EMA, StudyScale};
+        use egui_charts::widget::PaneScale;
+
+        let mut app = DemoApp::new(&eframe::CreationContext::_new_kittest(
+            egui::Context::default(),
+        ));
+        let main_scale = SeriesScale::Separate(1);
+        assert!(app.chart.set_series_scale(SeriesId::MAIN, main_scale));
+        let study = app.chart.add_indicator(Box::new(EMA::new(5)));
+        assert!(app.chart.set_indicator_scale(study, StudyScale::Main));
+        assert!(app.chart.remove_series(SeriesId::MAIN));
+        assert_eq!(app.chart.series_scale(SeriesId::MAIN), None);
+        let pane = app
+            .chart
+            .series_pane(study)
+            .expect("study stays in the pane");
+
+        app.handle_comparison(CompareAction::AddSymbol(
+            "STOCKA".into(),
+            ComparePlacement::NewPriceScale,
+        ));
+        let comparison = app.comparisons[0].1;
+        assert_eq!(app.chart.series_pane(comparison), Some(pane));
+        assert_eq!(
+            app.chart.series_scale(comparison),
+            Some(SeriesScale::Separate(2))
+        );
+        let axis = PaneScale::Named(main_scale);
+        let original_mode = app.chart.pane_scale(pane, axis).unwrap().options().mode;
+        app.chart
+            .series_price_scale_mut(comparison)
+            .unwrap()
+            .options_mut()
+            .mode = PriceScaleMode::Percentage;
+        assert_eq!(
+            app.chart.pane_scale(pane, axis).unwrap().options().mode,
+            original_mode
+        );
     }
 
     /// Pointer frames keep loaded comparisons intact; trades and view changes still refresh

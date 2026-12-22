@@ -418,6 +418,12 @@ impl Drawing {
                     &mut path,
                     egui::epaint::RoundedRect::new(r.rect, r.corner_radius),
                 );
+                if r.angle != 0.0 {
+                    let center = r.rect.center();
+                    for point in &mut path {
+                        *point = super::turned(*point, center, r.angle);
+                    }
+                }
                 if let Some(&first) = path.first() {
                     path.push(first);
                 }

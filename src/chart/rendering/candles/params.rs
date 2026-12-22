@@ -45,7 +45,8 @@ pub struct CandleDataContext<'a> {
     pub range_phantoms: &'a [bool],
     /// Whether the newest valued bar of `visible_data` is the main series' element in progress,
     /// drawn in the forming colours of its chart type: the Range bar in progress, the Line Break
-    /// line the bar in progress made, or the Candles bar in progress on a range interval.
+    /// line the bar in progress made, the Kagi line or Point and Figure column parts the bar in
+    /// progress made, or the Candles bar in progress on a range interval.
     pub range_forming: bool,
     /// Index of the first visible bar within `full_data`.
     pub start_idx: usize,

@@ -1,11 +1,12 @@
 //! Pivot Points High Low.
 //!
 //! Marks swing highs and lows: a pivot high is a bar whose high is the highest of a window of
-//! `left` bars before it and `right` bars after it, a pivot low mirrors it with lows. Each
-//! pivot is labelled with its price, at the instrument's price precision or the precision chosen
-//! in the study's settings, and with two decimals when neither is known. These values only place
-//! the marks and their labels: the legend lists neither, and the price scale starts without their
-//! tags.
+//! `left` bars before it and `right` bars after it, a pivot low mirrors it with lows. Each of
+//! the newest 500 pivots, by the bar that confirms it, is labelled with its price: rounded to the
+//! instrument's tick at that price and written at its price precision, or written at the
+//! precision chosen in the study's settings without rounding, and with two decimals when neither
+//! is known. Older pivots keep their value and mark. These values only place the marks and their
+//! labels: the legend lists neither, and the price scale starts without their tags.
 //! High and low label text colours are independent Style inputs, both defaulting to `#363A45`.
 //!
 //! # Rule
@@ -46,6 +47,10 @@ use crate::studies::{Indicator, IndicatorValues, InputKind, InputValue, StudyErr
 use egui::Color32;
 
 const LABEL_TEXT_COLOR: Color32 = Color32::from_rgb(54, 58, 69);
+
+/// The most pivots labelled with their price: the newest by the bar that confirms each, where a
+/// pivot low confirmed on a bar is newer than a pivot high confirmed on the same bar.
+const MAX_LABELS: usize = 500;
 
 /// Whether each value is a pivot: at least each of the `left` values before it and above each
 /// of the `right` values after it, every value of that window finite. `high` false finds
@@ -127,6 +132,12 @@ pub struct PivotPointsHighLow {
     /// The instrument's price decimals and those of the study's presentation settings.
     precision: Option<usize>,
     label_precision: Option<usize>,
+    /// The instrument's tick size and tick tiers, without its other details, for
+    /// `Instrument::tick_at` to give each label's price step.
+    ticks: Option<crate::model::Instrument>,
+    /// The first bar of each line whose pivot keeps its label: older pivots keep their value
+    /// and mark without the price.
+    labelled_from: [usize; 2],
 }
 
 impl PivotPointsHighLow {
@@ -146,6 +157,8 @@ impl PivotPointsHighLow {
             visible: true,
             precision: None,
             label_precision: None,
+            ticks: None,
+            labelled_from: [0, 0],
         }
     }
 
@@ -172,6 +185,45 @@ impl PivotPointsHighLow {
             }
         }
         values
+    }
+
+    /// [`labelled_from`](Self::labelled_from) for the current values over `data`: each line's
+    /// pivots from the newest, ranked by the finite bars after each less the line's right length,
+    /// which counts back to the bar that confirmed it, and merged until `MAX_LABELS` are taken.
+    // shortcut: rescans from the newest bar on each update; keep counts per update window if long
+    // lengths on very long histories show in tick timings.
+    fn label_starts(&self, data: &[Bar]) -> [usize; 2] {
+        let len = self.values.len().min(data.len());
+        let pivots = |line: usize, right: usize| {
+            let mut after = 0usize;
+            (0..len)
+                .rev()
+                .filter_map(move |bar| {
+                    let age = self
+                        .values
+                        .value(line, bar)
+                        .map(|_| (after.saturating_sub(right), bar));
+                    after += usize::from(data[bar].high.is_finite() && data[bar].low.is_finite());
+                    age
+                })
+                .peekable()
+        };
+        let mut sides = [pivots(0, self.high_right), pivots(1, self.low_right)];
+        let mut starts = [len; 2];
+        for _ in 0..MAX_LABELS {
+            let [highs, lows] = &mut sides;
+            let line = match (highs.peek(), lows.peek()) {
+                // The low label of a confirming bar is created after its high label.
+                (Some(high), Some(low)) => usize::from(low.0 <= high.0),
+                (Some(_), None) => 0,
+                (None, Some(_)) => 1,
+                (None, None) => break,
+            };
+            if let Some((_, bar)) = sides[line].next() {
+                starts[line] = bar;
+            }
+        }
+        starts
     }
 }
 
@@ -278,6 +330,7 @@ impl Indicator for PivotPointsHighLow {
             },
         );
         self.values = values;
+        self.labelled_from = self.label_starts(data);
     }
 
     fn is_incremental(&self) -> bool {
@@ -324,8 +377,19 @@ impl Indicator for PivotPointsHighLow {
         let precision = instrument
             .and_then(crate::scales::instrument_price_precision)
             .map(usize::from);
-        // Refresh the study copies drawn by price-based chart types when the decimals change.
-        std::mem::replace(&mut self.precision, precision) != precision
+        let ticks = instrument
+            .filter(|instrument| instrument.tick_at(0.0).is_some())
+            .map(|instrument| {
+                let mut ticks = crate::model::Instrument::new("");
+                ticks.tick_size = instrument.tick_size;
+                ticks.tick_tiers = instrument.tick_tiers.clone();
+                ticks
+            });
+        // Refresh the study copies drawn by price-based chart types when the labels change.
+        let changed = precision != self.precision || ticks != self.ticks;
+        self.precision = precision;
+        self.ticks = ticks;
+        changed
     }
 
     fn set_label_precision(&mut self, precision: Option<usize>) {
@@ -333,11 +397,22 @@ impl Indicator for PivotPointsHighLow {
     }
 
     fn plot_text(&self, line: usize, bar: usize) -> Option<String> {
+        if self.labelled_from.get(line).is_none_or(|&from| bar < from) {
+            return None;
+        }
         let value = self.values.value(line, bar)?;
-        Some(
-            crate::scales::StudyFormat::Price
-                .format(value, self.label_precision.or(self.precision)),
-        )
+        if let Some(precision) = self.label_precision {
+            return Some(crate::scales::StudyFormat::Price.format(value, Some(precision)));
+        }
+        // The nearest multiple of the tick at the price, halfway values away from zero.
+        let stepped = self
+            .ticks
+            .as_ref()
+            .and_then(|ticks| ticks.tick_at(value))
+            .map(|tick| (value / tick).round() * tick)
+            .filter(|stepped| stepped.is_finite())
+            .unwrap_or(value);
+        Some(crate::scales::StudyFormat::Price.format(stepped, self.precision))
     }
 
     // A pivot's value only places its mark and label, which already shows the price.
@@ -397,7 +472,11 @@ mod tests {
     const OLD_TEXT: Color32 = Color32::from_rgb(54, 58, 69);
 
     fn label_bars() -> Vec<Bar> {
-        [1.0, 3.0, 2.0, 0.0, 1.0]
+        flat_bars([1.0, 3.0, 2.0, 0.0, 1.0])
+    }
+
+    fn flat_bars(prices: impl IntoIterator<Item = f64>) -> Vec<Bar> {
+        prices
             .into_iter()
             .enumerate()
             .map(|(i, p)| {
@@ -718,6 +797,88 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Only the newest 500 pivots by confirming bar keep their label, a low confirmed on a bar
+    /// being newer than a high confirmed on it; every pivot keeps its value, and a streamed bar
+    /// that confirms a pivot moves the window.
+    #[test]
+    fn pivot_labels_keep_the_newest_500() {
+        // Labels and values over both lines.
+        fn counts(study: &PivotPointsHighLow, bars: usize) -> (usize, usize) {
+            let cells = || (0..2).flat_map(|line| (0..bars).map(move |bar| (line, bar)));
+            (
+                cells()
+                    .filter(|&(line, bar)| study.plot_text(line, bar).is_some())
+                    .count(),
+                cells()
+                    .filter(|&(line, bar)| study.values().value(line, bar).is_some())
+                    .count(),
+            )
+        }
+        // Highs at odd bars, lows at even bars from 2, each confirmed on the next bar.
+        let bars = flat_bars((0..1203).map(|i| if i % 2 == 1 { 2.0 } else { 1.0 }));
+        let mut study = PivotPointsHighLow::new(1, 1, 1, 1);
+        study.calculate(&bars[..1202]);
+        assert_eq!(counts(&study, 1202), (500, 1200));
+        assert_eq!(study.plot_text(0, 701).as_deref(), Some("2.00"));
+        assert_eq!(study.plot_text(1, 700), None);
+        assert_eq!(study.plot_text(0, 699), None);
+        assert_eq!(study.values().value(1, 700), Some(1.0));
+        study.update(&bars, 1202);
+        assert_eq!(counts(&study, 1203), (500, 1201));
+        assert_eq!(study.plot_text(0, 701), None);
+        assert_eq!(study.values().value(0, 701), Some(2.0));
+        assert_eq!(study.plot_text(1, 702).as_deref(), Some("1.00"));
+        assert_eq!(study.plot_text(0, 1201).as_deref(), Some("2.00"));
+
+        // Highs at 6k + 3 confirmed on 6k + 4, lows at 6k confirmed on 6k + 5: by confirming bar
+        // the oldest are H3 (bar 4), H9 (10), L6 (11), so H9 loses its label before L6 does.
+        let pattern = [1.0, 2.0, 3.0, 4.0, 3.0, 2.0];
+        let bars = flat_bars((0..1511).map(|i| pattern[i % 6]));
+        let mut study = PivotPointsHighLow::new(1, 1, 1, 5);
+        study.calculate(&bars);
+        assert_eq!(counts(&study, 1511), (500, 502));
+        assert_eq!(study.plot_text(0, 3), None);
+        assert_eq!(study.plot_text(0, 9), None);
+        assert_eq!(study.plot_text(1, 6).as_deref(), Some("1.00"));
+        assert_eq!(study.plot_text(0, 15).as_deref(), Some("4.00"));
+        assert_eq!(study.values().value(0, 9), Some(4.0));
+    }
+
+    /// Without a precision chosen in the study's settings, a label is the pivot rounded to the
+    /// instrument's tick at its price, at the instrument's decimals; a chosen precision writes the
+    /// unrounded price, and without a tick the price is written as it is.
+    #[test]
+    fn pivot_labels_round_to_the_price_step_unless_precision_is_set() {
+        use crate::model::Instrument;
+        let bars = flat_bars([100.0, 100.35, 100.0]);
+        let quarter = Instrument::new("X").with_tick_size(0.25);
+        for (instrument, precision, expected) in [
+            // 100.35 / 0.25 = 401.4, to 401 ticks: 100.25.
+            (Some(quarter.clone()), None, "100.25"),
+            (Some(quarter.clone()), Some(3), "100.350"),
+            // The tier from 100 gives a 0.5 tick: 200.7 to 201 ticks, 100.5.
+            (Some(quarter.with_tick_tier(100.0, 0.5)), None, "100.50"),
+            // 20.07 to 20 ticks of 5, no decimals.
+            (Some(Instrument::new("X").with_tick_size(5.0)), None, "100"),
+            (
+                Some(Instrument::new("X").with_tick_size(1e-8)),
+                None,
+                "100.35000000",
+            ),
+            (None, None, "100.35"),
+        ] {
+            let mut study = PivotPointsHighLow::new(1, 1, 1, 1);
+            assert_eq!(
+                study.set_instrument(instrument.as_ref()),
+                instrument.is_some()
+            );
+            assert!(!study.set_instrument(instrument.as_ref()));
+            study.set_label_precision(precision);
+            study.calculate(&bars);
+            assert_eq!(study.plot_text(0, 1).as_deref(), Some(expected));
         }
     }
 

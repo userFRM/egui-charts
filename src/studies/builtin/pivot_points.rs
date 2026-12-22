@@ -21,10 +21,11 @@
 //!
 //! Eleven lines, `[P, R1, S1, R2, S2, R3, S3, R4, S4, R5, S5]`, constant within a period and
 //! drawn only for the last [`with_pivots_back`](PivotPoints::with_pivots_back) periods. A line
-//! is not drawn across the change from one period to the next. Each level is labelled with its
-//! name, its price in parentheses, or both, beside its left or right end and centred on the
-//! level. The current period's levels continue past the last bar, in slots of the chart interval,
-//! up to the period's last session close, with Right labels at that end.
+//! is not drawn across the change from one period to the next. Each period labels each of its
+//! levels, whatever the level of the period before or after, with its name, its price in
+//! parentheses, or both, beside the left or right end of the level and centred on it. The
+//! current period's levels continue past the last bar, in slots of the chart interval, up to the
+//! period's last session close, with Right labels at that end.
 //!
 //! # Example
 //!
@@ -178,13 +179,17 @@ impl LevelLabels {
     }
 }
 
-/// Rewrites `labels` from the bar before `from` on, given that `values[..from]` is unchanged. A
-/// label depends only on its own bar and the bars either side, so the earlier ones still hold.
+/// Rewrites `labels` from the bar before `from` on, given that `values[..from]` and the periods of
+/// those bars are unchanged. A level is labelled at the chosen end of each period and of each
+/// unbroken run of bars holding it, so a period whose level equals the one beside it keeps its
+/// own label. `opens_period(bar)` tells whether `bar` is the first bar of its period. A label
+/// depends only on its own bar and the bars either side, so the earlier ones still hold.
 pub(super) fn refresh_level_labels(
     labels: &mut Vec<StudyLabel>,
     values: &IndicatorValues,
     from: usize,
     options: LevelLabels,
+    opens_period: impl Fn(usize) -> bool,
 ) {
     if !options.names && !options.prices {
         labels.clear();
@@ -194,18 +199,19 @@ pub(super) fn refresh_level_labels(
     let first = from.min(len).saturating_sub(1);
     labels.truncate(labels.partition_point(|label| label.bar < first));
     for bar in first..len {
+        let (neighbour, placement, boundary) = match options.side {
+            PivotLabelSide::Left => (bar.checked_sub(1), LabelPlacement::Left, opens_period(bar)),
+            PivotLabelSide::Right => (
+                Some(bar + 1).filter(|&next| next < len),
+                LabelPlacement::Right,
+                opens_period(bar + 1),
+            ),
+        };
         for (line, _) in LEVEL_NAMES.iter().enumerate() {
             let Some(price) = values.value(line, bar) else {
                 continue;
             };
-            let (neighbour, placement) = match options.side {
-                PivotLabelSide::Left => (bar.checked_sub(1), LabelPlacement::Left),
-                PivotLabelSide::Right => (
-                    Some(bar + 1).filter(|&next| next < len),
-                    LabelPlacement::Right,
-                ),
-            };
-            if neighbour.and_then(|at| values.value(line, at)) != Some(price) {
+            if boundary || neighbour.and_then(|at| values.value(line, at)) != Some(price) {
                 labels.push(StudyLabel {
                     bar,
                     price,
@@ -678,7 +684,11 @@ impl PivotPoints {
         let unchanged = if start != entry_shown { 0 } else { from };
         self.shown_start = start;
         let options = self.label_options();
-        refresh_level_labels(&mut self.labels, &self.values, unchanged, options);
+        refresh_level_labels(&mut self.labels, &self.values, unchanged, options, |bar| {
+            periods
+                .binary_search_by_key(&bar, |period| period.start)
+                .is_ok()
+        });
         self.segments.clear();
         if self.extend
             && let Some(end) = self.current_end(data)
@@ -1195,6 +1205,70 @@ mod tests {
             .with_label_side(PivotLabelSide::Right);
         right.calculate(&three_days());
         assert_eq!(right.labels()[11].text, "P (11.67)");
+    }
+
+    /// Every period labels its levels at the chosen end, also when they equal the previous
+    /// period's, and bar by bar updates give a full calculation's labels. Identical bars of 100
+    /// give every level 100 from the second period on: daily pivots of daily bars, and hourly
+    /// blocks of the single-period Intraday Pivot Points over hourly or half-hourly bars.
+    #[test]
+    fn levels_equal_to_the_previous_period_are_labelled_in_every_period() {
+        type Make = fn(PivotLabelSide) -> Box<dyn Indicator>;
+        let daily: Make = |side| {
+            let mut pivots = PivotPoints::new()
+                .with_timeframe(PivotTimeframe::Daily)
+                .with_label_side(side);
+            pivots.set_timeframe(Timeframe::Day1);
+            Box::new(pivots)
+        };
+        let hourly: Make =
+            |side| Box::new(crate::studies::IntradayPivotPoints::new(60).with_label_side(side));
+        // (name, study, minutes between bars, bars, P text, bars of the Left and Right P labels)
+        type Row<'a> = (&'a str, Make, i64, usize, &'a str, &'a [usize], &'a [usize]);
+        let rows: [Row; 3] = [
+            (
+                "daily pivots",
+                daily,
+                1440,
+                4,
+                "P (100.00)",
+                &[1, 2, 3],
+                &[1, 2, 3],
+            ),
+            ("hourly blocks", hourly, 60, 4, "P", &[1, 2, 3], &[1, 2, 3]),
+            ("blocks of two bars", hourly, 30, 6, "P", &[2, 4], &[3, 5]),
+        ];
+        let start = Utc.with_ymd_and_hms(2026, 3, 2, 0, 0, 0).unwrap();
+        for (name, make, minutes, count, text, left, right) in rows {
+            let bars: Vec<Bar> = (0..count)
+                .map(|at| {
+                    let time = start + chrono::Duration::minutes(minutes * at as i64);
+                    Bar::new(time, 100.0, 100.0, 100.0, 100.0, 1.0)
+                })
+                .collect();
+            for (side, placement, want) in [
+                (PivotLabelSide::Left, LabelPlacement::Left, left),
+                (PivotLabelSide::Right, LabelPlacement::Right, right),
+            ] {
+                let mut full = make(side);
+                full.calculate(&bars);
+                let labels: Vec<_> = (full.labels().iter())
+                    .filter(|label| label.plot == 0)
+                    .map(|label| (label.bar, label.placement, label.text.as_str()))
+                    .collect();
+                let want: Vec<_> = want.iter().map(|&bar| (bar, placement, text)).collect();
+                assert_eq!(labels, want, "{name} {side:?}");
+                let mut stepped = make(side);
+                for end in 1..=count {
+                    // The bar opens, then a tick on it.
+                    stepped.update(&bars[..end], end - 1);
+                    stepped.update(&bars[..end], end - 1);
+                    let mut fresh = make(side);
+                    fresh.calculate(&bars[..end]);
+                    assert_eq!(stepped.labels(), fresh.labels(), "{name} {side:?} {end}");
+                }
+            }
+        }
     }
 
     /// The current period's levels continue from the last bar, in slots of the chart interval,

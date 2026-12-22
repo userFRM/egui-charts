@@ -16,7 +16,7 @@ use crate::model::{Bar, DataStatus, Instrument, Level1Quote, percent_change};
 use crate::painting::symbol_mark::paint_symbol_mark;
 use crate::scales::price_decimals;
 use crate::studies::Indicator;
-use crate::theme::ThemeExt;
+use crate::theme::{ThemeExt, contrast, readable_color};
 use egui::{Color32, FontId, ImageSource, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::sync::Arc;
 
@@ -84,9 +84,9 @@ pub enum StudyAction {
     },
 }
 
-/// An action on the series a legend reads, from the controls of its title row.
+/// An action on a bar series from its legend controls: the title row's for the series the
+/// legend reads, or an added series' row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(feature = "icons"), allow(dead_code))]
 pub(crate) enum SeriesAction {
     /// Open the series' settings in the host.
     Settings,
@@ -96,7 +96,8 @@ pub(crate) enum SeriesAction {
     Remove,
 }
 
-/// Actions, the bottom edge, and the quantity and preset controls the user chose.
+/// Actions, the bottom edge, the quantity and preset controls the user chose, and the action of
+/// an added series' row.
 type LegendResponse = (
     Option<QuoteSide>,
     Option<StudyAction>,
@@ -104,6 +105,7 @@ type LegendResponse = (
     Option<Rect>,
     Option<SeriesAction>,
     Option<Option<String>>,
+    Option<(crate::chart::selection::SeriesId, SeriesAction)>,
 );
 
 /// An in-pane legend. Historical readout data and current quotes are supplied independently.
@@ -150,6 +152,13 @@ pub struct Legend<'a> {
     /// selection and focus follow its id, so the study that takes a removed study's row draws
     /// its own buttons. The chart sets it; a row without an entry is keyed by its index.
     pub(crate) study_ids: &'a [crate::chart::selection::SeriesId],
+    /// The added series drawn in the legend's pane, each with its chart id, in rows after the
+    /// studies' rows: its name and the value its row reports. A hidden series keeps its row
+    /// without a value, so it can be shown again. The chart sets it.
+    pub(crate) series_rows: &'a [(crate::chart::selection::SeriesId, Box<dyn Indicator>)],
+    /// The rows of anchored VWAP drawings after the added series' rows: each list's study name
+    /// and the value of each of its lines. The chart sets it.
+    pub(crate) drawing_rows: &'a [Vec<crate::chart::rendering::StudyValue>],
     /// Global index of `bar` in each study's values.
     pub bar_index: usize,
     /// Whether this series has volume.
@@ -178,7 +187,8 @@ pub struct Legend<'a> {
     /// Display study outputs.
     pub show_indicator_values: bool,
     /// The previous session's close and the last price, shown after the bar change as the
-    /// change between them.
+    /// change between them. A compact legend that measures its change from `session_close`
+    /// shows that change in its place.
     pub day_change: Option<(f64, f64)>,
     /// Below 600 points, show the close alone and measure the change from `session_close`.
     /// The chart sets it from `ChartConfig::compact_legend`; on in a standalone legend.
@@ -257,6 +267,8 @@ impl<'a> Legend<'a> {
             study_inputs: &[],
             study_formatters: &[],
             study_ids: &[],
+            series_rows: &[],
+            drawing_rows: &[],
             bar_index: 0,
             show_volume: true,
             show_title: true,
@@ -325,7 +337,7 @@ impl<'a> Legend<'a> {
         let theme = ui.active_theme();
         let bounds = plot.shrink2(Vec2::new(theme.spacing.lg, theme.spacing.md));
         if !bounds.is_positive() {
-            return (None, None, plot.top(), None, None, None);
+            return (None, None, plot.top(), None, None, None, None);
         }
         #[cfg_attr(not(feature = "icons"), allow(unused_mut))]
         let mut series_action = None;
@@ -513,24 +525,18 @@ impl<'a> Legend<'a> {
                 (true, false) => absolute,
                 _ => percent,
             };
-            layout.text(
-                text,
-                theme.text.ohlc,
-                colors.bar_color(change >= 0.0),
-                bounds.width(),
-            );
+            layout.field("", text, colors.bar_color(change >= 0.0));
         }
-        let shown = (compact
+        // A compact legend already shows the change from the previous session's close.
+        let session_change = compact
             && self.session_close.is_some()
-            && (self.show_change || self.show_change_percent))
-            .then_some((reference, self.bar.close));
-        if let Some((reference, last)) = self.day_change.filter(|pair| Some(*pair) != shown) {
+            && (self.show_change || self.show_change_percent);
+        if let Some((reference, last)) = self.day_change.filter(|_| !session_change) {
             let (change, absolute, percent) = change_text(reference, last);
-            layout.text(
+            layout.field(
+                "",
                 format!("{absolute} ({percent})"),
-                theme.text.ohlc,
                 colors.bar_color(change >= 0.0),
-                bounds.width(),
             );
         }
         // Values follow the title directly; the controls take the space after them on hover.
@@ -630,7 +636,7 @@ impl<'a> Legend<'a> {
                         .paint_at(ui, more.shrink(2.0));
                     egui::Popup::menu(&more_response).show(|ui| {
                         if ui.button(l10n::text(ui.ctx(), "Copy symbol")).clicked() {
-                            ui.ctx().copy_text(self.symbol.to_owned());
+                            ui.ctx().copy_text(self.ticker().to_owned());
                             ui.close();
                         }
                         if ui.button(l10n::text(ui.ctx(), "Copy values")).clicked() {
@@ -744,6 +750,7 @@ impl<'a> Legend<'a> {
             });
 
         let mut study_settings = None;
+        let mut series_row_action = None;
         let collapsed = ui
             .ctx()
             .data_mut(|data| data.get_temp::<bool>(id).unwrap_or(false));
@@ -753,7 +760,16 @@ impl<'a> Legend<'a> {
                 |indices| indices.contains(&index),
             )
         };
-        let has_rows = self.show_volume || (0..self.studies.len()).any(on_pane);
+        // A drawing's row has no controls, so it shows only with its title or values.
+        let drawing_rows = if self.show_indicator_titles || self.show_indicator_values {
+            self.drawing_rows
+        } else {
+            &[]
+        };
+        let has_rows = self.show_volume
+            || (0..self.studies.len()).any(on_pane)
+            || !self.series_rows.is_empty()
+            || !drawing_rows.is_empty();
         if !collapsed {
             if self.show_volume
                 && !self
@@ -775,20 +791,29 @@ impl<'a> Legend<'a> {
                 layout.new_row();
                 layout.pos.y += 4.0;
             }
-            for (index, study) in self
+            let series_rows = self
+                .series_rows
+                .iter()
+                .map(|(series, row)| (Row::Series(*series), row));
+            for (kind, study) in self
                 .studies
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| on_pane(*idx))
+                .map(|(index, study)| (Row::Study(index), study))
+                .chain(series_rows)
             {
                 if study.is_volume() && !self.show_volume {
                     continue;
                 }
                 let (row_start, row_end, row_height) = (layout.pos, layout.row_end, layout.height);
-                let controls_id = id.with((
-                    "study",
-                    self.study_ids.get(index).map_or(index, |study| study.0),
-                ));
+                let controls_id = match kind {
+                    Row::Study(index) => id.with((
+                        "study",
+                        self.study_ids.get(index).map_or(index, |study| study.0),
+                    )),
+                    Row::Series(series) => id.with(("series", series.0)),
+                };
                 let held = held_study_controls(ui, controls_id, Some(row_start.y)).map(|held| {
                     let width = controls_width(study.as_ref(), self.show_settings);
                     let end = if held.top() >= row_start.y + row_height {
@@ -856,6 +881,7 @@ impl<'a> Legend<'a> {
                     }
                 } else {
                     if inputs
+                        && let Row::Study(index) = kind
                         && let Some(caption) = self
                             .study_inputs
                             .get(index)
@@ -873,16 +899,24 @@ impl<'a> Legend<'a> {
                         (study.value_format() == crate::scales::StudyFormat::Price)
                             .then_some(precision)
                     });
-                    let formatter = self.study_formatters.get(index).and_then(Option::as_deref);
+                    let formatter = match kind {
+                        Row::Study(index) => {
+                            self.study_formatters.get(index).and_then(Option::as_deref)
+                        }
+                        Row::Series(_) => None,
+                    };
                     for index in study.legend_lines().into_iter().filter(|index| {
                         self.show_indicator_values
                             && study.is_visible()
                             && study.legend_visible(*index)
                     }) {
                         let value = study.plot_value(index, self.bar_index).unwrap_or(f64::NAN);
+                        // A series formats its prices as its own price scale does.
                         let text = if !value.is_finite() {
                             "∅".to_owned()
-                        } else if study.value_format() != crate::scales::StudyFormat::Price {
+                        } else if study.value_format() != crate::scales::StudyFormat::Price
+                            || matches!(kind, Row::Series(_))
+                        {
                             study.format_plot_value(index, value)
                         } else if let Some(formatter) = formatter {
                             formatter.format(value)
@@ -944,18 +978,61 @@ impl<'a> Legend<'a> {
                     study.as_ref(),
                     self.show_settings,
                 );
-                for (response, intent) in responses.iter().zip([
-                    StudyAction::ToggleVisibility(index),
-                    StudyAction::Settings(index),
-                    StudyAction::Remove(index),
-                ]) {
-                    if response.clicked() {
-                        study_settings = Some(intent);
+                match kind {
+                    Row::Study(index) => {
+                        for (response, intent) in responses.iter().zip([
+                            StudyAction::ToggleVisibility(index),
+                            StudyAction::Settings(index),
+                            StudyAction::Remove(index),
+                        ]) {
+                            if response.clicked() {
+                                study_settings = Some(intent);
+                            }
+                        }
+                        if let Some(pos) = menu {
+                            study_settings = Some(StudyAction::Menu { index, pos });
+                        }
+                    }
+                    Row::Series(series) => {
+                        for (response, action) in responses.iter().zip([
+                            SeriesAction::ToggleVisibility,
+                            SeriesAction::Settings,
+                            SeriesAction::Remove,
+                        ]) {
+                            if response.clicked() {
+                                series_row_action = Some((series, action));
+                            }
+                        }
+                        // The menu opens the series' settings, as in the series' own pane.
+                        if menu.is_some() && self.show_settings {
+                            series_row_action = Some((series, SeriesAction::Settings));
+                        }
                     }
                 }
-                if let Some(pos) = menu {
-                    study_settings = Some(StudyAction::Menu { index, pos });
+            }
+            for rows in drawing_rows {
+                if self.show_indicator_titles
+                    && let Some(row) = rows.first()
+                {
+                    layout.text(
+                        l10n::text(ui.ctx(), &row.study),
+                        theme.text.ohlc,
+                        colors.text,
+                        bounds.width(),
+                    );
                 }
+                if self.show_indicator_values {
+                    for value in rows {
+                        layout.text(
+                            value.formatted_value(),
+                            theme.text.ohlc,
+                            value.color,
+                            bounds.width(),
+                        );
+                    }
+                }
+                layout.new_row();
+                layout.pos.y += 4.0;
             }
         }
         if has_rows {
@@ -1013,7 +1090,19 @@ impl<'a> Legend<'a> {
             quantity,
             series_action,
             preset,
+            series_row_action,
         )
+    }
+
+    /// The ticker the title falls back to and Copy symbol copies: the chart's symbol, else the
+    /// instrument's.
+    fn ticker(&self) -> &'a str {
+        if self.symbol.is_empty() {
+            self.instrument
+                .map_or("", |instrument| instrument.symbol.as_str())
+        } else {
+            self.symbol
+        }
     }
 
     fn title(&self) -> String {
@@ -1022,7 +1111,8 @@ impl<'a> Legend<'a> {
             if self.title_as_description {
                 instrument
                     .and_then(|i| i.description.as_deref())
-                    .unwrap_or(self.symbol)
+                    .filter(|description| !description.is_empty())
+                    .unwrap_or(self.ticker())
             } else {
                 instrument.map_or(self.symbol, |i| i.symbol.as_str())
             },
@@ -1174,6 +1264,14 @@ fn paint_status_glyph(
     }
 }
 
+/// A row of the legend after its title: a study's, by its index in the legend's studies, or an
+/// added series'.
+#[derive(Clone, Copy)]
+enum Row {
+    Study(usize),
+    Series(crate::chart::selection::SeriesId),
+}
+
 struct Layout<'a> {
     painter: &'a egui::Painter,
     bounds: Rect,
@@ -1315,10 +1413,27 @@ impl<'a> Layout<'a> {
         painter
     }
 
-    fn galley(&mut self, galley: Arc<egui::Galley>) {
+    fn galley(&mut self, galley: Arc<egui::Galley>, value_color: Option<Color32>) {
         let rect = self.reserve(galley.size());
-        self.content_painter(rect)
-            .galley(rect.min, galley, self.colors.text);
+        let ink = value_color.map_or(self.colors.text, |color| {
+            let at = rect.center();
+            let bg = (self.chart_background)(at);
+            let bg = self
+                .tint
+                .iter()
+                .find(|(area, _)| area.contains(at))
+                .map_or(bg, |(_, shade)| bg.blend(*shade));
+            if contrast(color, bg) >= 4.5 {
+                return color;
+            }
+            let towards = if contrast(Color32::BLACK, bg) >= 4.5 {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            };
+            readable_color(color, towards, &[bg], 4.5)
+        });
+        self.content_painter(rect).galley(rect.min, galley, ink);
     }
 
     fn text(&mut self, text: String, size: f32, color: Color32, max_width: f32) {
@@ -1329,24 +1444,30 @@ impl<'a> Layout<'a> {
             egui::text::LayoutJob::simple_singleline(text, FontId::proportional(size), color);
         job.wrap.max_width = max_width;
         job.wrap.max_rows = 1;
-        self.galley(self.painter.layout_job(job));
+        self.galley(self.painter.layout_job(job), None);
     }
 
     fn field(&mut self, label: &str, value: String, color: Color32) {
         let mut job = egui::text::LayoutJob::default();
         let font = FontId::proportional(self.painter.ctx().active_theme().text.ohlc);
+        if !label.is_empty() {
+            job.append(
+                label,
+                0.0,
+                egui::TextFormat::simple(
+                    font.clone(),
+                    self.painter.ctx().active_theme().ui.text_secondary,
+                ),
+            );
+        }
         job.append(
-            label,
+            &value,
             0.0,
-            egui::text::TextFormat::simple(
-                font.clone(),
-                self.painter.ctx().active_theme().ui.text_secondary,
-            ),
+            egui::TextFormat::simple(font, Color32::PLACEHOLDER),
         );
-        job.append(&value, 0.0, egui::text::TextFormat::simple(font, color));
         job.wrap.max_width = self.bounds.width();
         job.wrap.max_rows = 1;
-        self.galley(self.painter.layout_job(job));
+        self.galley(self.painter.layout_job(job), Some(color));
     }
 
     fn bar_color(&self, bar: &Bar) -> Color32 {
@@ -1387,6 +1508,73 @@ impl<'a> Layout<'a> {
 #[cfg(test)]
 mod mark_tests {
     use super::*;
+
+    #[test]
+    fn direction_values_keep_readable_ink_after_the_legend_wraps() {
+        for (width, bg, rising, shade) in [
+            (380.0, Color32::WHITE, false, None),
+            (900.0, Color32::WHITE, true, None),
+            (380.0, Color32::BLACK, false, None),
+            (180.0, Color32::BLACK, false, Some(Color32::WHITE)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut theme = crate::theme::Theme::light();
+            theme.chart.candle_up = Color32::from_rgb(0x26, 0xa6, 0x9a);
+            theme.chart.candle_down = Color32::from_rgb(0xf2, 0x36, 0x45);
+            crate::theme::apply_to_egui(&ctx, &theme);
+            let seed = if rising {
+                theme.chart.candle_up
+            } else {
+                theme.chart.candle_down
+            };
+            let open = if rising { 98.0 } else { 102.0 };
+            let bar = Bar::new(chrono::DateTime::UNIX_EPOCH, open, 102.0, 98.0, 100.0, 1.0);
+            let plot = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 120.0));
+            let background = |_: Pos2| bg;
+            let shaded =
+                shade.map(|shade| (Rect::from_min_max(Pos2::new(0.0, 30.0), plot.max), shade));
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut legend = Legend::new("ABC", "1m", &bar);
+                legend.day_change = Some((open, bar.close));
+                legend.background = Some(&background);
+                legend.extended_hours = shaded.as_slice();
+                legend.show(ui, plot);
+            });
+            let mut count = 0;
+            for shape in &out.shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                let value = text.galley.text();
+                if ["C ", "O ", "H ", "L ", "Vol "]
+                    .iter()
+                    .any(|label| value.starts_with(label))
+                    || value.contains('%')
+                {
+                    let center = Rect::from_min_size(text.pos, text.galley.size()).center();
+                    let surface = shaded
+                        .filter(|(area, _)| area.contains(center))
+                        .map_or(bg, |(_, shade)| bg.blend(shade));
+                    let requested = text.galley.job.sections.last().unwrap().format.color;
+                    let ink = if requested == Color32::PLACEHOLDER {
+                        text.fallback_color
+                    } else {
+                        requested
+                    };
+                    assert!(
+                        contrast(ink, surface) >= 4.5,
+                        "{value}: {ink:?} on {surface:?}"
+                    );
+                    if contrast(seed, surface) >= 4.5 {
+                        assert_eq!(ink, seed);
+                    }
+                    count += 1;
+                }
+            }
+            assert_eq!(count, if width < 600.0 { 4 } else { 7 });
+            out.textures_delta.clear();
+        }
+    }
 
     /// Session and data glyphs have distinct shapes, readable contrast and accessible names.
     /// The status toggle leaves host marks and the logo independent.
@@ -1939,6 +2127,92 @@ mod tests {
             }
         }
     }
+
+    /// A legend without a symbol titles the series and copies its ticker from the instrument;
+    /// a description still takes the title's place.
+    #[cfg(feature = "icons")]
+    #[test]
+    fn instrument_ticker_titles_and_copies_without_a_symbol() {
+        use egui::{Event, Key, OutputCommand, PointerButton};
+        let bar = Bar::new(
+            Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            100.0,
+            110.0,
+            90.0,
+            95.0,
+            1.0,
+        );
+        for (description, title) in [
+            (None, "ESM26 · CME"),
+            (Some("E-mini S&P 500"), "E-mini S&P 500 · CME"),
+        ] {
+            let mut instrument = Instrument::new("ESM26").with_exchange("CME");
+            instrument.description = description.map(str::to_owned);
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            // Whether the title is painted, the centre of the Copy symbol button and the
+            // commands of one frame.
+            let frame = |events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut legend = Legend::new("", "", &bar);
+                        legend.instrument = Some(&instrument);
+                        legend.show(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+                    },
+                );
+                let titled = output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(text) if text.galley.text() == title)
+                });
+                let copy = output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .and_then(|update| {
+                        update
+                            .nodes
+                            .iter()
+                            .find(|(_, node)| node.label() == Some("Copy symbol"))
+                    })
+                    .and_then(|(_, node)| node.bounds())
+                    .map(|b| Pos2::new((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0));
+                let commands = std::mem::take(&mut output.platform_output.commands);
+                output.drop_without_applying_deltas();
+                (titled, copy, commands)
+            };
+            let key = |key, pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            assert!(frame(vec![]).0, "{title}");
+            // Tab stops: the title, the flag, then the more button, which Enter opens.
+            for _ in 0..3 {
+                frame(vec![key(Key::Tab, true)]);
+                frame(vec![key(Key::Tab, false)]);
+            }
+            frame(vec![key(Key::Enter, true)]);
+            let copy = frame(vec![key(Key::Enter, false)]).1.expect("Copy symbol");
+            let click = |pressed| Event::PointerButton {
+                pos: copy,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![Event::PointerMoved(copy)]);
+            frame(vec![click(true)]);
+            assert_eq!(
+                frame(vec![click(false)]).2,
+                [OutputCommand::CopyText("ESM26".into())],
+                "{title}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2232,7 +2506,10 @@ mod layout_tests {
                 {
                     let sections = &field.galley.job.sections;
                     assert_eq!(sections[0].format.color, theme.ui.text_secondary);
-                    assert_eq!(sections[1].format.color, theme.chart.candle_up);
+                    assert!(crate::theme::contrast(field.fallback_color, theme.chart.bg) >= 4.5);
+                    if crate::theme::contrast(theme.chart.candle_up, theme.chart.bg) >= 4.5 {
+                        assert_eq!(field.fallback_color, theme.chart.candle_up);
+                    }
                 }
                 let idle: Vec<_> = text
                     .iter()

@@ -414,8 +414,8 @@ pub struct ChartConfig {
     /// Whether to show vertical grid lines
     pub show_vertical_grid: bool,
     /// Whether to show volume bars. With the `studies` feature it adds a Volume study on the next
-    /// frame unless one is on the chart, and a user action that turns it on at the chart's study
-    /// cap without one leaves it off.
+    /// frame unless one is on the chart, beneath the studies over the main series, and a user
+    /// action that turns it on at the chart's study cap without one leaves it off.
     pub show_volume: bool,
     /// Volume height as a fraction of the price pane above `volume_baseline_inset`
     pub volume_height_fraction: f32,
@@ -453,6 +453,8 @@ pub struct ChartConfig {
     #[serde(default = "market_status_shown")]
     pub show_market_status: bool,
     /// Show the change of the last price from the previous session's close in the legend.
+    /// Below 600 points a compact legend that already shows the change from the previous
+    /// session's close shows no second change.
     pub show_last_day_change: bool,
     /// Below 600 points of legend width, show the close alone in place of open, high, low and
     /// close, followed by its change from the previous session's close on new charts. Off shows

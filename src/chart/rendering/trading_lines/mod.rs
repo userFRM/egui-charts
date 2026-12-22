@@ -61,19 +61,24 @@ pub enum PnlUnit {
     Money,
     /// In ticks of the symbol's price, such as "+25 ticks".
     Ticks,
+    /// In pips of the symbol's price, such as "+10.5 pips", counted with
+    /// [`TradingLineOptions::pip_size`] to a tenth of a pip. Written in ticks while there is no
+    /// pip size.
+    Pips,
     /// As a percentage of the entry price, such as "+0.42%".
     Percent,
 }
 
 impl PnlUnit {
     /// Every unit, in the order a menu lists them.
-    pub const ALL: [Self; 3] = [Self::Money, Self::Ticks, Self::Percent];
+    pub const ALL: [Self; 4] = [Self::Money, Self::Ticks, Self::Pips, Self::Percent];
 
     /// The unit's name in menus.
     pub fn label(self) -> &'static str {
         match self {
             Self::Money => "Money",
             Self::Ticks => "Ticks",
+            Self::Pips => "Pips",
             Self::Percent => "Percent",
         }
     }
@@ -286,6 +291,10 @@ pub struct TradingLineOptions<'a> {
     /// [`Instrument::tick_tiers`](crate::model::Instrument::tick_tiers): dragged prices round to
     /// the tick of their range, and profit in ticks counts them. Empty in [`new`](Self::new).
     pub tick_tiers: &'a [(f64, f64)],
+    /// The price of one pip, as [`Instrument::pip_size`](crate::model::Instrument::pip_size):
+    /// [`PnlUnit::Pips`] counts profit in it. `None`, the default in [`new`](Self::new), and a
+    /// size that is not positive and finite write [`PnlUnit::Pips`] in ticks.
+    pub pip_size: Option<f64>,
     /// The zone in which good-till-date order labels write their expiry.
     pub timezone: TimezoneMode,
 }
@@ -297,7 +306,7 @@ impl<'a> TradingLineOptions<'a> {
 
     /// Orders and positions with 1-point lines starting at their labels at the right edge,
     /// offering no buttons, drags or menus, with no profit or loss, no coverage marks, no last
-    /// price, no host formatter and a
+    /// price, no pip size, no host formatter and a
     /// [`point_value`](Self::point_value) of one. `currency` names the account's currency and
     /// `tick_size` rounds dragged prices. Assign the other fields to offer more.
     ///
@@ -336,6 +345,7 @@ impl<'a> TradingLineOptions<'a> {
             formatter: None,
             tick_size,
             tick_tiers: &[],
+            pip_size: None,
             timezone: TimezoneMode::Utc,
         }
     }
@@ -1043,7 +1053,8 @@ fn direction(side: OrderSide) -> f64 {
 
 /// A profit or loss of `money` in the account's currency, or of `gain` in price from `entry`,
 /// written in `unit`, and the value written, whose sign colours it. `direction` is 1 when the
-/// gain is made above the entry and -1 below it, where ticks are counted.
+/// gain is made above the entry and -1 below it, where ticks are counted. Pips count linearly
+/// to a tenth of a pip, and are written as ticks without a valid pip size.
 pub(crate) fn pnl_text(
     ctx: &egui::Context,
     unit: PnlUnit,
@@ -1057,12 +1068,25 @@ pub(crate) fn pnl_text(
         let scale = 10f64.powi(decimals);
         (value * scale).round() / scale
     };
-    let (value, text) = match (unit, entry) {
-        (PnlUnit::Money, _) => {
+    let pip = options.pip_size.filter(|pip| pip.is_finite() && *pip > 0.0);
+    let (value, text) = match (unit, entry, pip) {
+        (PnlUnit::Money, _, _) => {
             let value = round(money, 2);
             (value, format!("{:.2} {}", value.abs(), options.currency))
         }
-        (PnlUnit::Ticks, Some(entry)) => {
+        (PnlUnit::Pips, Some(_), Some(pip)) => {
+            let value = round(gain / pip, 1);
+            if value.is_finite() {
+                (
+                    value,
+                    l10n::format_text(ctx, "{0} pips", &[("0", value.abs().to_string())]),
+                )
+            } else {
+                (0.0, "-".to_owned())
+            }
+        }
+        // Without a pip size, pips are written as ticks.
+        (PnlUnit::Ticks | PnlUnit::Pips, Some(entry), _) => {
             let grid = TickGrid::new(options.tick_size, options.tick_tiers);
             let value = if grid.is_flat() {
                 (gain / options.tick_size).round()
@@ -1074,13 +1098,13 @@ pub(crate) fn pnl_text(
                 l10n::format_text(ctx, "{0} ticks", &[("0", value.abs().to_string())]),
             )
         }
-        (PnlUnit::Percent, Some(entry)) if entry != 0.0 && entry.is_finite() => {
+        (PnlUnit::Percent, Some(entry), _) if entry != 0.0 && entry.is_finite() => {
             let value = round(gain / entry.abs() * 100.0, 2);
             (value, format!("{:.2}%", value.abs()))
         }
         // A percentage needs a finite, nonzero entry.
-        (PnlUnit::Percent, Some(_)) => (0.0, "-".to_owned()),
-        (_, None) => return (String::new(), 0.0),
+        (PnlUnit::Percent, Some(_), _) => (0.0, "-".to_owned()),
+        (_, None, _) => return (String::new(), 0.0),
     };
     let sign = if value > 0.0 {
         "+"
@@ -3286,6 +3310,7 @@ mod tests {
                     formatter: None,
                     tick_size: 0.01,
                     tick_tiers: &[],
+                    pip_size: None,
                 };
                 for frame in 0..3 {
                     let mut y = 0.0;
