@@ -20,7 +20,9 @@ pub enum BoxSizeMethod {
         /// Positive, finite multiple of ATR.
         multiplier: f64,
     },
-    /// A percentage of the absolute latest close; 1 means 1%.
+    /// A percentage of the absolute latest close; 1 means 1%. A chart rounds it to the nearest
+    /// multiple of its instrument's tick size, at least one tick, when it knows that tick as the
+    /// size resolves.
     Percentage(f64),
 }
 

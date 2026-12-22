@@ -37,5 +37,5 @@ pub(crate) use backtest::{same_bars, valid_bar};
 
 pub use backtest::{
     Backtest, BacktestSettings, Commission, OrderSize, OrderTag, Slippage, Strategy, StrategyAlert,
-    StrategyAlertFrequency, StrategyContext, StrategyFill, StrategyProperties,
+    StrategyAlertFrequency, StrategyContext, StrategyFill, StrategyPlot, StrategyProperties,
 };

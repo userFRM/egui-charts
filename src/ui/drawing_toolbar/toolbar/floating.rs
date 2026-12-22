@@ -21,9 +21,10 @@ impl DrawingToolbar {
     ///
     /// The strip lists [`ToolbarState::favorites`][favorites], so starring or unstarring changes it
     /// at once, and it is hidden while no visible drawing tools are starred. `position` places it
-    /// until it has been moved; afterwards [`ToolbarState::floating_pos`][floating_pos] holds its position. Its grip drags it, kept
-    /// on screen, and its close button clears [`ToolbarState::floating_visible`][floating_visible], as the
-    /// favourites button of the toolbar does.
+    /// until it has been moved; afterwards [`ToolbarState::floating_pos`][floating_pos] holds its position. It wraps onto
+    /// further rows when it is wider than the window. Its grip drags it, kept on screen, and its
+    /// close button clears [`ToolbarState::floating_visible`][floating_visible], as the favourites
+    /// button of the toolbar does.
     ///
     /// A click on a tool the host disabled returns `None` here;
     /// [`Self::show_floating_with_action`] reports it as
@@ -89,16 +90,22 @@ impl DrawingToolbar {
 
         let mut new_selection = None;
         let mut moved = Vec2::ZERO;
+        let mut sizing = false;
+        let at = self.state.floating_pos.unwrap_or(position);
         let area = egui::Area::new(Id::NULL.with("floating_drawing_toolbar"))
             .enabled(ui.is_enabled())
-            .current_pos(self.state.floating_pos.unwrap_or(position))
+            .current_pos(at)
             .show(ui.ctx(), |ui| {
+                sizing = ui.is_sizing_pass();
                 egui::Frame::new()
                     .fill(ui.visuals().panel_fill)
                     .stroke(ui.style().visuals.window_stroke)
                     .corner_radius(ui.active_theme().radius.md)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        // Wrap at the window width so every tool and the close button stay on screen.
+                        let stroke = ui.style().visuals.window_stroke.width;
+                        ui.set_max_width((ui.ctx().content_rect().width() - 2.0 * stroke).max(0.0));
+                        ui.horizontal_wrapped(|ui| {
                             moved = Self::strip_grip(ui);
                             for tool in tools {
                                 let is_sel = self.state.sel_builtin() == Some(tool);
@@ -183,7 +190,12 @@ impl DrawingToolbar {
                         });
                     });
             });
-        self.state.floating_pos = Some(area.response.rect.min + moved);
+        // A sizing pass keeps the strip on screen with a guessed size, so its position is not saved.
+        self.state.floating_pos = Some(if sizing {
+            at
+        } else {
+            area.response.rect.min + moved
+        });
         if moved != Vec2::ZERO {
             ui.ctx().request_repaint();
         }
@@ -253,5 +265,159 @@ impl DrawingToolbar {
             }
         }
         response.drag_delta()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::accesskit::Role;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// The strip wraps when it is wider than the window, so every favourite and its close button
+    /// stay on screen in their order; it restores, drags, picks, closes and reopens where saved.
+    #[test]
+    fn favourites_strip_stays_on_screen_and_keeps_its_position() {
+        // Window, starred tools, saved position, position after the first frames, drag.
+        type Row = (Vec2, usize, Option<Pos2>, Pos2, Option<Vec2>);
+        let rows: [Row; 5] = [
+            (
+                Vec2::new(360.0, 640.0),
+                12,
+                None,
+                Pos2::new(18.0, 20.0),
+                None,
+            ),
+            (
+                Vec2::new(640.0, 480.0),
+                24,
+                None,
+                Pos2::new(10.0, 20.0),
+                None,
+            ),
+            (
+                Vec2::new(1440.0, 900.0),
+                50,
+                None,
+                Pos2::new(18.0, 20.0),
+                None,
+            ),
+            (
+                Vec2::new(1440.0, 900.0),
+                3,
+                Some(Pos2::new(1200.0, 300.0)),
+                Pos2::new(1200.0, 300.0),
+                Some(Vec2::new(-200.0, 50.0)),
+            ),
+            (
+                Vec2::new(360.0, 640.0),
+                3,
+                Some(Pos2::new(150.0, 20.0)),
+                Pos2::new(150.0, 20.0),
+                Some(Vec2::new(-100.0, 50.0)),
+            ),
+        ];
+        for (size, count, saved, placed, drag) in rows {
+            let row = format!("{count} tools in {size:?}");
+            // The first four entries are the cursor modes, which are not drawing favourites.
+            let tools = DrawingToolType::all()[4..4 + count].to_vec();
+            let last = *tools.last().unwrap();
+            let mut toolbar = DrawingToolbar::new();
+            toolbar.state.favorites = tools.clone();
+            toolbar.state.floating_pos = saved;
+            let mut harness = Harness::builder()
+                .with_size(size)
+                .with_context_setup(egui_extras::install_image_loaders)
+                .build_ui_state(
+                    |ui, state: &mut (DrawingToolbar, Option<DrawingToolbarAction>)| {
+                        if let Some(pick) =
+                            state.0.show_floating_with_action(ui, Pos2::new(20.0, 20.0))
+                        {
+                            state.1 = Some(pick);
+                        }
+                    },
+                    (toolbar, None),
+                );
+            harness.run();
+            assert_eq!(harness.state().0.state.floating_pos, Some(placed), "{row}");
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let mut previous: Option<Rect> = None;
+            for label in tools
+                .iter()
+                .map(|tool| tool.as_str())
+                .chain(["Hide favorite tools"])
+            {
+                let rect = harness.get_by_role_and_label(Role::Button, label).rect();
+                assert!(screen.contains_rect(rect), "{row}: {label} at {rect:?}");
+                if let Some(previous) = previous {
+                    assert!(
+                        rect.min.y > previous.min.y
+                            || (rect.min.y == previous.min.y && rect.min.x > previous.max.x),
+                        "{row}: {label} at {rect:?} is not after {previous:?}"
+                    );
+                }
+                previous = Some(rect);
+            }
+            if let Some(delta) = drag {
+                let start = harness
+                    .get_by_role_and_label(Role::Button, "Move favorite tools")
+                    .rect()
+                    .center();
+                harness.hover_at(start);
+                harness.run();
+                harness.drag_at(start);
+                harness.run();
+                harness.hover_at(start + delta / 2.0);
+                harness.run();
+                harness.hover_at(start + delta);
+                harness.run();
+                harness.drop_at(start + delta);
+                harness.run();
+                assert_eq!(
+                    harness.state().0.state.floating_pos,
+                    Some(placed + delta),
+                    "{row}: dragged"
+                );
+            }
+            harness
+                .get_by_role_and_label(Role::Button, last.as_str())
+                .click();
+            harness.run();
+            assert_eq!(
+                harness.state().1,
+                Some(DrawingToolbarAction::SelectTool(last)),
+                "{row}"
+            );
+            assert_eq!(harness.state().0.state.sel_tool, Some(last), "{row}");
+            let kept = harness.state().0.state.floating_pos;
+            let grip = harness
+                .get_by_role_and_label(Role::Button, "Move favorite tools")
+                .rect();
+            harness
+                .get_by_role_and_label(Role::Button, "Hide favorite tools")
+                .click();
+            harness.run();
+            assert!(!harness.state().0.state.floating_visible, "{row}");
+            assert!(
+                harness
+                    .query_by_role_and_label(Role::Button, "Move favorite tools")
+                    .is_none(),
+                "{row}: closed"
+            );
+            harness.state_mut().0.state.floating_visible = true;
+            harness.run();
+            assert_eq!(
+                harness.state().0.state.floating_pos,
+                kept,
+                "{row}: reopened"
+            );
+            assert_eq!(
+                harness
+                    .get_by_role_and_label(Role::Button, "Move favorite tools")
+                    .rect(),
+                grip,
+                "{row}: reopened"
+            );
+        }
     }
 }

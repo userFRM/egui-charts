@@ -46,6 +46,8 @@ pub enum InputKind {
     },
 }
 
+type TextValidator = fn(&str, &[StudyInput]) -> Result<(), String>;
+
 /// An editable input, with a stable study-local id and its current value.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -68,9 +70,14 @@ pub struct StudyInput {
     /// The choice or toggle input this one applies with and its accepted values (0/1 for a
     /// toggle). An editor hides it under other values and keeps its value. `None` always shows it.
     pub shown_when: Option<(String, Vec<usize>)>,
+    /// The choice or toggle input that makes this one editable and its accepted values (0/1 for
+    /// a toggle). The study settings dialog shows it greyed out under other values and keeps its
+    /// value. `None`, or an id no listed input has, keeps it editable.
+    pub active_when: Option<(String, Vec<usize>)>,
     /// Asked for by the indicator browser before it adds the study. Studies restored from a
     /// layout, a template or the clipboard, or created through the API, keep their values.
     pub confirm: bool,
+    text_validator: Option<TextValidator>,
 }
 
 impl StudyInput {
@@ -90,7 +97,9 @@ impl StudyInput {
             step: None,
             style: false,
             shown_when: None,
+            active_when: None,
             confirm: false,
+            text_validator: None,
         }
     }
 
@@ -98,6 +107,25 @@ impl StudyInput {
     pub fn in_style_tab(mut self) -> Self {
         self.style = true;
         self
+    }
+
+    /// Check typed text with the study's parser before an editor applies it. `inputs` holds the
+    /// other staged values as well, for text read in a selected time zone, for example.
+    pub fn with_text_validator(mut self, check: fn(&str, &[Self]) -> Result<(), String>) -> Self {
+        self.text_validator = Some(check);
+        self
+    }
+
+    /// Why the current text cannot be applied, using the same staged input list as the editor.
+    pub fn text_error(&self, inputs: &[Self]) -> Option<String> {
+        let (InputKind::Text, InputValue::Text(text)) = (&self.kind, &self.value) else {
+            return None;
+        };
+        if !self.accepts(&self.value) {
+            return Some("Use one line without control characters.".into());
+        }
+        self.text_validator
+            .and_then(|check| check(text, inputs).err())
     }
 
     /// Set the declared default independently of the current value.
@@ -121,9 +149,16 @@ impl StudyInput {
         self
     }
 
+    /// Let this input be edited only while `id` holds one of `choices`, with toggles counted as
+    /// 0 or 1; see [`is_active`](Self::is_active).
+    pub fn active_when(mut self, id: impl Into<String>, choices: impl Into<Vec<usize>>) -> Self {
+        self.active_when = Some((id.into(), choices.into()));
+        self
+    }
+
     /// Ask for this input when the study is added from the indicator browser. A
     /// [`Symbol`](InputKind::Symbol) input left empty there reads the chart symbol; the browser
-    /// adds the study once one of its confirmed symbol inputs names a symbol.
+    /// adds the study once one of the confirmed symbol inputs it shows names a symbol.
     pub fn confirmed(mut self) -> Self {
         self.confirm = true;
         self
@@ -159,6 +194,22 @@ impl StudyInput {
             input = parent;
         }
         false
+    }
+
+    /// Whether an editor listing `inputs`, this one among them, lets this input be edited.
+    pub fn is_active(&self, inputs: &[StudyInput]) -> bool {
+        let Some((id, choices)) = &self.active_when else {
+            return true;
+        };
+        match inputs
+            .iter()
+            .find(|input| input.id == *id)
+            .map(|input| &input.value)
+        {
+            Some(InputValue::Choice(choice)) => choices.contains(choice),
+            Some(InputValue::Toggle(on)) => choices.contains(&usize::from(*on)),
+            _ => true,
+        }
     }
 
     /// Check a value against this input's schema. Setters must also validate values.
@@ -327,13 +378,13 @@ macro_rules! input_spec {
             crate::studies::InputKind::Timeframe,
         )
     };
-    ($id:expr, $value:expr, text($label:expr)) => {
+    ($id:expr, $value:expr, text($label:expr $(, $check:expr)?)) => {
         crate::studies::StudyInput::new(
             $id,
             $label,
             crate::studies::InputValue::Text($value.clone()),
             crate::studies::InputKind::Text,
-        )
+        )$(.with_text_validator($check))?
     };
     ($id:expr, $value:expr, color($label:expr)) => {
         crate::studies::StudyInput::new(
@@ -386,7 +437,7 @@ macro_rules! input_assign {
             _ => unreachable!(),
         }
     };
-    ($value:expr, text($label:expr)) => {
+    ($value:expr, text($label:expr $(, $check:expr)?)) => {
         match $value {
             crate::studies::InputValue::Text(v) => v,
             _ => unreachable!(),
@@ -402,11 +453,12 @@ macro_rules! input_assign {
 
 #[cfg(feature = "studies")]
 macro_rules! study_inputs {
-    ($this:ident; $($field:ident $([$index:literal])? : $kind:ident($($args:expr),*) $(if $choice:ident $([$choice_index:literal])? in $shown:expr)?),+ $(,)? ; $($changed:ident $(, $previous:ident)? =>)? $after:block) => {
+    ($this:ident; $($field:ident $([$index:literal])? : $kind:ident($($args:expr),*) $(active_when($active:ident, $active_on:expr))? $(if $choice:ident $([$choice_index:literal])? in $shown:expr)?),+ $(,)? ; $($changed:ident $(, $previous:ident)? =>)? $after:block) => {
         fn inputs(&$this) -> Vec<crate::studies::StudyInput> {
             let defaults = Self::default();
             vec![$(crate::studies::inputs::holding(crate::studies::inputs::input_spec!(stringify!($field $([$index])?), $this.$field $([$index])?, $kind($($args),*)))
                 .with_default(crate::studies::inputs::input_spec!(stringify!($field $([$index])?), defaults.$field $([$index])?, $kind($($args),*)).value)
+                $(.active_when(stringify!($active), $active_on))?
                 $(.shown_when(stringify!($choice $([$choice_index])?), $shown))?),+]
         }
 

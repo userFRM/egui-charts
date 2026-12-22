@@ -63,10 +63,12 @@ impl InputsTab {
         )
     }
 
-    /// The image's name, Change picture and opacity. Returns whether Change picture was clicked.
+    /// The image's name, Change picture, opacity and angle. Returns whether Change picture was
+    /// clicked.
     pub(crate) fn image(ui: &mut Ui, drawing: &mut Drawing, name: &mut String) -> bool {
         ui.space_md();
         let mut config = drawing.image.unwrap_or_default();
+        let before = config;
         let mut percent = f32::from(config.opacity) * 100.0 / 255.0;
         let mut change_picture = false;
         FormGrid::new("image_inputs").show(ui, |ui| {
@@ -88,19 +90,34 @@ impl InputsTab {
             ui.end_row();
 
             let label = ui.label(l10n::text(ui.ctx(), "Opacity"));
-            ui.label_inputs_by(label.id, |ui| {
-                ui.add(
-                    egui::DragValue::new(&mut percent)
-                        .range(0.0..=100.0)
+            ui.add(
+                egui::DragValue::new(&mut percent)
+                    .range(0.0..=100.0)
+                    .max_decimals(1)
+                    .suffix("%"),
+            )
+            .labelled_by(label.id);
+            ui.end_row();
+
+            let label = ui.label(l10n::text(ui.ctx(), "Angle"));
+            let mut degrees = config.angle.rem_euclid(360.0);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut degrees)
+                        .range(0.0..=360.0)
+                        .speed(1.0)
                         .max_decimals(1)
-                        .suffix("%"),
+                        .suffix("°"),
                 )
-            });
+                .labelled_by(label.id)
+                .changed()
+            {
+                config.set_angle(degrees);
+            }
             ui.end_row();
         });
-        let opacity = (percent * 255.0 / 100.0).round() as u8;
-        if opacity != config.opacity {
-            config.opacity = opacity;
+        config.opacity = (percent * 255.0 / 100.0).round() as u8;
+        if config != before {
             drawing.image = Some(config);
         }
         change_picture
@@ -833,6 +850,15 @@ impl InputsTab {
                     ui.label("");
                     ui.checkbox(&mut config.track_price, l10n::text(ui.ctx(), "Price line"));
                     ui.end_row();
+                    for (on, label) in [
+                        (&mut config.price_scale, "Price scale"),
+                        (&mut config.status_line, "Status line"),
+                        (&mut config.data_window, "Data window"),
+                    ] {
+                        ui.label("");
+                        ui.checkbox(on, l10n::text(ui.ctx(), label));
+                        ui.end_row();
+                    }
                     let label = ui.label(l10n::text(ui.ctx(), "Precision"));
                     ui.label_inputs_by(label.id, |ui| {
                         let ctx = ui.ctx().clone();
@@ -1141,8 +1167,9 @@ fn number(ui: &mut Ui, label: &str, value: &mut f64, range: std::ops::RangeInclu
     ui.end_row();
 }
 
-/// The switch, colour, pattern, width, plot, price line and opacity of one line of an anchored
-/// VWAP's band `index`, its controls named after `item`, the English noun of the line.
+/// The switch, colour, pattern, width, plot, price line, price scale, status line and data window
+/// values and opacity of one line of an anchored VWAP's band `index`, its controls named after
+/// `item`, the English noun of the line.
 fn vwap_band_line(
     ui: &mut Ui,
     item: &str,
@@ -1207,6 +1234,14 @@ fn vwap_band_line(
                 .accessible_name(name(" plot type"));
             ui.checkbox(&mut line.track_price, l10n::text(&ctx, "Price line"))
                 .accessible_name(name(" price line"));
+            for (on, label, property) in [
+                (&mut line.price_scale, "Price scale", " price scale"),
+                (&mut line.status_line, "Status line", " status line"),
+                (&mut line.data_window, "Data window", " data window"),
+            ] {
+                ui.checkbox(on, l10n::text(&ctx, label))
+                    .accessible_name(name(property));
+            }
             let mut percent = line.opacity() * 100.0;
             if ui
                 .add(
@@ -2704,6 +2739,71 @@ mod tests {
                 h.run();
             }
             assert!(smooth(&h), "confirm {confirm}");
+        }
+    }
+
+    /// A new anchored VWAP shows every line's value on the price scale, in the status line and in
+    /// the data window. Each line's switches preview on the drawing without history, Cancel
+    /// restores them and Ok records them as one undo step; the price line stays as it was.
+    #[test]
+    fn anchored_vwap_value_switches_preview_cancel_and_commit() {
+        use crate::drawings::VwapConfig;
+        use egui::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let placed = VwapConfig::drawing_default();
+        let mut expected = placed;
+        expected.bands[0].upper.status_line = false;
+        expected.bands[0].lower.data_window = false;
+        expected.bands[0].upper.price_scale = false;
+        expected.price_scale = false;
+        for confirm in [false, true] {
+            let mut chart = crate::widget::test_frames::chart(&[80.0], &[200.0]);
+            let mut drawing = Drawing::new(7, Tool::AnchoredVWAP);
+            drawing.completed = true;
+            drawing.chart_points = vec![ChartPoint::new(10.0, 100.0)];
+            chart.drawings_mut().drawings.push(drawing);
+            let mut dialog = DrawingPropertiesDialog::new();
+            dialog.open_for_chart(&chart, DrawingId(7));
+            dialog.active_tab = PropertiesTab::Inputs;
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .with_accessibility_check(false)
+                .allow_missing_glyphs()
+                .build_ui_state(
+                    |ui, (chart, dialog): &mut (Chart, DrawingPropertiesDialog)| {
+                        dialog.show_and_apply(ui.ctx(), chart);
+                    },
+                    (chart, dialog),
+                );
+            let vwap = |h: &Harness<'_, (Chart, DrawingPropertiesDialog)>| {
+                h.state().0.drawings().drawings[0].vwap
+            };
+            h.run();
+            assert_eq!(vwap(&h), Some(placed));
+            // Clicked through accessibility, which also reaches rows past the opening view.
+            for label in [
+                "Upper band 1 status line",
+                "Lower band 1 data window",
+                "Upper band 1 price scale",
+                "Price scale",
+            ] {
+                h.get_by_role_and_label(Role::CheckBox, label)
+                    .click_accesskit();
+                h.run();
+            }
+            assert_eq!(vwap(&h), Some(expected), "preview");
+            assert!(!h.state().0.can_undo());
+            if confirm {
+                h.get_by_role_and_label(Role::Button, "Ok").click();
+                h.run();
+                assert_eq!(vwap(&h), Some(expected));
+                assert!(h.state_mut().0.undo());
+                assert!(!h.state().0.can_undo());
+            } else {
+                h.state_mut().1.close();
+                h.run();
+            }
+            assert_eq!(vwap(&h), Some(placed), "confirm {confirm}");
         }
     }
 

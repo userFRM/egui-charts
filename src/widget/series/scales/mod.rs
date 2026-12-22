@@ -69,6 +69,29 @@ fn fitted_transform(scale: &PriceScale, transform: PriceTransform) -> PriceTrans
 }
 
 impl Chart {
+    /// Finds the lowest additional labelled scale not used by a series, a shared study,
+    /// or the target pane's primary axis. Hidden series and studies still reserve their scales.
+    /// With no target pane, use the pane a new series would join through [Self::add_series].
+    pub fn next_separate_series_scale(&self, pane: Option<PaneId>) -> Option<SeriesScale> {
+        let pane = pane.or_else(|| {
+            self.pane_index(PaneId::MAIN)
+                .map(|_| PaneId::MAIN)
+                .or_else(|| self.series_pane(SeriesId::MAIN))
+        });
+        let primary = pane
+            .filter(|&pane| pane == self.main_series_pane() && self.pane_index(pane).is_some())
+            .map(|_| self.main_series_scale);
+        let active_main = self.series_scale(SeriesId::MAIN);
+        (1..).map(SeriesScale::Separate).find(|scale| {
+            primary != Some(*scale)
+                && active_main != Some(*scale)
+                && !self.series().any(|(_, series)| series.scale == *scale)
+                && !self
+                    .indicators()
+                    .any(|(_, study)| study.scale() == crate::studies::StudyScale::Shared(*scale))
+        })
+    }
+
     /// The pane's saved axis layout, or `None` for an unknown pane.
     pub fn pane_axis_options(&self, pane: PaneId) -> Option<crate::model::PaneAxisOptions> {
         self.pane_layout
@@ -724,7 +747,8 @@ impl Chart {
 
     /// Whether the main series' newest displayed element is still in progress and drawn in its
     /// chart type's forming colours: the newest Range bar, the Line Break line the newest open
-    /// bar made, or the newest Candles bar on a range interval.
+    /// bar made, the newest Kagi line or Point and Figure column parts the bar in progress made,
+    /// or the newest Candles bar on a range interval.
     pub(in crate::widget) fn newest_forming(&self) -> bool {
         match self.chart_type {
             ChartType::Range => {
@@ -752,6 +776,9 @@ impl Chart {
                 matches!(self.timeframe, Some(crate::model::Timeframe::Range(_)))
                     && self.newest_bar_open()
             }
+            ChartType::Kagi | ChartType::PointAndFigure => {
+                self.state.shows_elements() && self.newest_bar_open()
+            }
             _ => false,
         }
     }
@@ -767,7 +794,10 @@ impl Chart {
         source: PriceLineSource,
     ) -> Option<Color32> {
         let range = self.chart_type == ChartType::Range && self.state.shows_elements();
-        let forming = self.newest_forming();
+        // Kagi and Point and Figure label their last value as before; only their painted parts
+        // take forming colours.
+        let forming = self.newest_forming()
+            && !matches!(self.chart_type, ChartType::Kagi | ChartType::PointAndFigure);
         if !range && !forming {
             return None;
         }

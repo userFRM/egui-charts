@@ -19,7 +19,8 @@ impl DataWindowInfo {
     /// crosshair, whether from the pointer, a linked chart or the host, falling back to the
     /// latest bar with a value.
     /// Uses the chart's time formatter, price precision, visible added series and visible study
-    /// plots, leaving out the volume columns that the volume row shows.
+    /// plots, leaving out the volume columns that the volume row shows, then the lines of the
+    /// price pane's anchored VWAP drawings whose values show in the data window.
     /// Call after [`crate::widget::Chart::show`] so hover and study values describe the current frame.
     pub fn from_chart(chart: &crate::widget::Chart) -> Self {
         let index = chart
@@ -82,6 +83,12 @@ impl DataWindowInfo {
                 .filter(|(id, row)| !chart.is_volume_column(*id, row))
                 .map(|(_, row)| row)
                 .collect();
+            info.studies.extend(
+                chart
+                    .drawing_rows_at(index, |line| line.data_window)
+                    .into_iter()
+                    .flatten(),
+            );
         } else {
             // A chart without bars has no values, as its status line shows none.
             info = info

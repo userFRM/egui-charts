@@ -3377,6 +3377,175 @@ fn study_and_series_panes_offer_no_main_symbol_alerts_or_orders() {
     }
 }
 
+/// Guards #4864: a right click on an added series or a study plot opens that element's menu in
+/// every pane, and an added series' menu names its symbol and writes its price on its own scale.
+#[test]
+fn right_clicks_open_the_menu_of_the_series_or_study_under_the_pointer() {
+    use crate::model::{SeriesDisplayFormat, SeriesFormat, SeriesScale, SeriesStyle};
+    use crate::studies::{CustomIndicator, IndicatorValue};
+    use crate::widget::SeriesOptions;
+    for row in ["overlay", "series pane", "study pane"] {
+        let ctx = Context::default();
+        // TEST trades between 100 and 110 across the whole price pane.
+        let mut chart = crate::widget::test_frames::chart(&[100.0; 100], &[110.0; 100]);
+        chart.config_mut().navigation_buttons = crate::config::NavigationButtons::Never;
+        chart.set_symbol("TEST");
+        // OTHER is flat at `price`, with a bar at each bar of TEST.
+        let mut add_other = |options: SeriesOptions, price: f64| {
+            let bars = chart
+                .bars(SeriesId::MAIN)
+                .iter()
+                .map(|bar| crate::model::Bar::new(bar.time, price, price, price, price, 1.0))
+                .collect();
+            let id = chart.add_series(SeriesOptions {
+                name: "OTHER".into(),
+                ..options
+            });
+            chart.set_data(id, bars);
+            id
+        };
+        let (element, value) = match row {
+            "overlay" => {
+                let id = add_other(
+                    SeriesOptions {
+                        scale: SeriesScale::Left,
+                        style: SeriesStyle {
+                            display_format: Some(SeriesDisplayFormat {
+                                kind: SeriesFormat::Price,
+                                precision: 4,
+                                min_move: 0.0001,
+                            }),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    1.235,
+                );
+                (ChartElementId::Series(id), 1.235)
+            }
+            "series pane" => {
+                let id = add_other(SeriesOptions::default(), 410.0);
+                let pane = chart.add_pane();
+                chart.move_series_to_pane(id, pane);
+                (ChartElementId::Series(id), 410.0)
+            }
+            _ => {
+                let flat = CustomIndicator::new("Flat", |bars| {
+                    vec![IndicatorValue::Single(50.0); bars.len()]
+                });
+                let id = chart.add_indicator(Box::new(flat.with_overlay(false)));
+                (ChartElementId::Indicator(id), 50.0)
+            }
+        };
+        let mut menus = ChartMenus::default();
+        menus.set_add_note_visible(true);
+        let mut frame = |chart: &mut Chart, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    chart.show(ui);
+                    menus.show(ui.ctx(), chart);
+                },
+            )
+            .drop_without_applying_deltas();
+        };
+        for _ in 0..3 {
+            frame(&mut chart, vec![]);
+        }
+        let y = match element {
+            ChartElementId::Series(id) => chart.series_price_map(id).unwrap().price_to_y(value),
+            ChartElementId::Indicator(_) => chart.get_rendered_indicator_panes()[0]
+                .mapping
+                .price_to_y(value),
+        };
+        let pos = Pos2::new(chart.get_chart_mapping().rect.center().x, y);
+        frame(&mut chart, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                &mut chart,
+                vec![Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Secondary,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        let context = menus.context.unwrap_or_else(|| panic!("{row}: no menu"));
+        let RightClickTarget::Element { id, .. } = context.target else {
+            panic!("{row}: {:?}", context.target);
+        };
+        assert_eq!(id, element, "{row}");
+        // The value at the click on the clicked element's own scale.
+        assert!(
+            (context.price - value).abs() < value * 1e-6,
+            "{row}: {context:?}"
+        );
+        let labels: Vec<_> = menus
+            .build_menu_items(&ctx, &chart, context)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item(item) => Some(item.label),
+                _ => None,
+            })
+            .collect();
+        if let ChartElementId::Series(_) = element {
+            // A study added from the row computes on the main series, so the row names no series.
+            assert!(
+                labels.iter().any(|label| label == "Add indicator…"),
+                "{row}: {labels:?}"
+            );
+            assert!(
+                !labels
+                    .iter()
+                    .any(|label| label.starts_with("Add indicator on")),
+                "{row}: {labels:?}"
+            );
+        }
+        match row {
+            "overlay" => {
+                assert_eq!(context.menu, ChartMenuKind::Series, "{row}");
+                for expected in [
+                    "Add alert on OTHER at 1.2350…",
+                    "Add note on OTHER…",
+                    "Copy price 1.2350",
+                ] {
+                    assert!(labels.iter().any(|label| label == expected), "{labels:?}");
+                }
+                assert!(
+                    !labels.iter().any(|label| label.contains("TEST")),
+                    "{labels:?}"
+                );
+                assert_eq!(menus.series_symbol(), "OTHER");
+                assert!((menus.series_alert_price() - 1.235).abs() < 1e-9);
+            }
+            "series pane" => {
+                assert_eq!(context.menu, ChartMenuKind::Series, "{row}");
+                assert!(
+                    labels
+                        .iter()
+                        .any(|label| label.starts_with("Add alert on OTHER at ")),
+                    "{labels:?}"
+                );
+                assert!(
+                    !labels
+                        .iter()
+                        .any(|label| label.starts_with("Draw horizontal line")),
+                    "{labels:?}"
+                );
+            }
+            _ => {
+                assert_eq!(context.menu, ChartMenuKind::Study, "{row}");
+                assert_eq!(chart.selected_element(), Some(element), "{row}");
+            }
+        }
+    }
+}
+
 /// Alt+Shift+B and Alt+Shift+S return the order of the chart menu's buy or sell limit row at the
 /// pointer, rounded to the tick, once, and nothing where the menu offers no such row.
 #[test]

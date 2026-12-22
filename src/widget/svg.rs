@@ -227,7 +227,25 @@ impl Svg {
             }
             Shape::Rect(r) => {
                 if r.angle != 0.0 {
-                    return Err("Rotated rectangles cannot be written as SVG".into());
+                    if !r.angle.is_finite() {
+                        return Err(
+                            "Rectangles at a non-finite angle cannot be written as SVG".into()
+                        );
+                    }
+                    let center = r.rect.center();
+                    let _ = write!(
+                        self.body,
+                        r#"<g transform="rotate({} {} {})">"#,
+                        r.angle.to_degrees(),
+                        center.x,
+                        center.y
+                    );
+                    self.shape(&Shape::Rect(egui::epaint::RectShape {
+                        angle: 0.0,
+                        ..r.clone()
+                    }))?;
+                    self.body.push_str("</g>");
+                    return Ok(());
                 }
                 if let Some(brush) = &r.brush {
                     let radius = r.corner_radius;
@@ -481,6 +499,13 @@ impl Svg {
 
     /// A triangle of the font atlas' white texel: a flat colour or a linear colour ramp.
     fn triangle(&mut self, v: [Vertex; 3]) -> Result<(), String> {
+        // A collapsed fill or feather edge paints nothing, regardless of its vertex colours.
+        let [(x0, y0), (x1, y1), (x2, y2)] = v.map(|v| (f64::from(v.pos.x), f64::from(v.pos.y)));
+        let (dx1, dy1, dx2, dy2) = (x1 - x0, y1 - y0, x2 - x0, y2 - y0);
+        let det = dx1 * dy2 - dx2 * dy1;
+        if det == 0.0 {
+            return Ok(());
+        }
         let pts = points(&v.map(|v| v.pos));
         if v.iter().all(|x| x.color == v[0].color) {
             let _ = write!(
@@ -512,28 +537,18 @@ impl Svg {
             let c = rgba(v.color);
             (0..4).all(|i| (c0[i] + axis[i] * t - c[i]).abs() < 2.0)
         });
-        // Solve t = t0 + g . (p - p0) for the gradient vector g.
-        let (p0, p1, p2) = (v[0].pos, v[1].pos, v[2].pos);
-        let det = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
-        if !linear || det.abs() < 1e-9 {
+        if !linear {
             return Err(
                 "Meshes whose vertex colours do not fade along one line cannot be written as SVG"
                     .into(),
             );
         }
-        let (dt1, dt2) = (t[1] - t[0], t[2] - t[0]);
-        let gx = (dt1 * (p2.y - p0.y) - dt2 * (p1.y - p0.y)) / det;
-        let gy = (dt2 * (p1.x - p0.x) - dt1 * (p2.x - p0.x)) / det;
+        // Solve t = g . (p - p0); t is zero at the first vertex.
+        let (dt1, dt2) = (f64::from(t[1]), f64::from(t[2]));
+        let gx = (dt1 * dy2 - dt2 * dy1) / det;
+        let gy = (dt2 * dx1 - dt1 * dx2) / det;
         let g2 = gx * gx + gy * gy;
-        if g2 < 1e-12 {
-            return Err(
-                "Meshes whose vertex colours do not fade along one line cannot be written as SVG"
-                    .into(),
-            );
-        }
-        // Gradient from t = 0 at (x1, y1) to t = 1 at (x2, y2).
-        let (x1, y1) = (p0.x - gx * t[0] / g2, p0.y - gy * t[0] / g2);
-        let (x2, y2) = (x1 + gx / g2, y1 + gy / g2);
+        let (x2, y2) = (x0 + gx / g2, y0 + gy / g2);
         // A transparent end takes the other end's colour, so the ramp fades one colour.
         let stop = |offset: u8, end: Color32, other: Color32| {
             let [r, g, b, _] = if end.a() == 0 { other } else { end }.to_srgba_unmultiplied();
@@ -554,7 +569,7 @@ impl Svg {
         let id = self.id();
         let _ = write!(
             self.defs,
-            r#"<linearGradient id="g{id}" gradientUnits="userSpaceOnUse" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}">{}{}</linearGradient>"#,
+            r#"<linearGradient id="g{id}" gradientUnits="userSpaceOnUse" x1="{x0}" y1="{y0}" x2="{x2}" y2="{y2}">{}{}</linearGradient>"#,
             stop(0, start, end),
             stop(1, end, start)
         );
@@ -562,9 +577,10 @@ impl Svg {
         Ok(())
     }
 
-    /// A mesh of one axis-aligned textured quad.
+    /// A mesh of one textured quad, upright or turned.
     fn quad(&mut self, mesh: &Mesh) -> Result<(), String> {
-        let unsupported = "Only untilted, unflipped image quads can be written as SVG";
+        let unsupported =
+            "Only image quads that are parallelograms of one colour can be written as SVG";
         let v = &mesh.vertices;
         if v.len() != 4 || mesh.indices.len() != 6 {
             return Err(unsupported.into());
@@ -577,10 +593,52 @@ impl Svg {
                 && (v.pos.x == pos.min.x || v.pos.x == pos.max.x)
                 && (v.pos.y == pos.min.y || v.pos.y == pos.max.y)
         });
-        if !upright || v.iter().any(|x| x.color != v[0].color) {
+        if upright {
+            if v.iter().any(|x| x.color != v[0].color) {
+                return Err(unsupported.into());
+            }
+            return self.image(mesh.texture_id, pos, uv, v[0].color);
+        }
+        // A turned quad: the texture's top and left edges give the axes of an affine map.
+        let at = |u: f32, w: f32| v.iter().find(|x| x.uv == Pos2::new(u, w)).map(|x| x.pos);
+        let (Some(o), Some(x), Some(y), Some(far)) = (
+            at(uv.min.x, uv.min.y),
+            at(uv.max.x, uv.min.y),
+            at(uv.min.x, uv.max.y),
+            at(uv.max.x, uv.max.y),
+        ) else {
+            return Err(unsupported.into());
+        };
+        let (ex, ey) = (x - o, y - o);
+        let (width, height) = (ex.length(), ey.length());
+        if !(width > 0.0
+            && width.is_finite()
+            && height > 0.0
+            && height.is_finite()
+            && o.is_finite()
+            && (o + ex + ey - far).length() <= 1e-3 * (width + height))
+            || v.iter().any(|x| x.color != v[0].color)
+        {
             return Err(unsupported.into());
         }
-        self.image(mesh.texture_id, pos, uv, v[0].color)
+        let _ = write!(
+            self.body,
+            r#"<g transform="matrix({} {} {} {} {} {})">"#,
+            ex.x / width,
+            ex.y / width,
+            ey.x / height,
+            ey.y / height,
+            o.x,
+            o.y
+        );
+        self.image(
+            mesh.texture_id,
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(width, height)),
+            uv,
+            v[0].color,
+        )?;
+        self.body.push_str("</g>");
+        Ok(())
     }
 
     /// The `uv` part of a frame texture in `pos`, multiplied by `tint`.

@@ -80,6 +80,7 @@ impl SettingsDialog {
                         chart_type_params: params,
                         bullish_color: self.settings.candle_colors.body_up,
                         bearish_color: self.settings.candle_colors.body_down,
+                        price_line_source: self.settings.scales_and_lines.price_line_source,
                         ..Default::default()
                     };
                     crate::ui::dialogs::series_settings::SymbolTab::show(ui, &mut series);
@@ -91,6 +92,7 @@ impl SettingsDialog {
                     self.settings.chart_type_params = Some(series.chart_type_params);
                     self.settings.candle_colors.body_up = series.bullish_color;
                     self.settings.candle_colors.body_down = series.bearish_color;
+                    self.settings.scales_and_lines.price_line_source = series.price_line_source;
                     ui.add_space(ui.active_theme().spacing.xxl);
                 } else {
                     let heikin = kind == crate::model::ChartType::Heikin;

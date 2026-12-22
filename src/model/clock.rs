@@ -1,9 +1,7 @@
 //! Bar boundaries in time.
 
 use super::{Timeframe, TimezoneId};
-use chrono::{
-    DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, Offset, TimeDelta, TimeZone, Utc,
-};
+use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -173,10 +171,13 @@ impl BarClock {
             }
         }
         let offset = self.offset_at(t);
-        let local = t
-            .naive_utc()
-            .checked_add_signed(TimeDelta::seconds(i64::from(offset)))
-            .unwrap_or(t.naive_utc());
+        let local = if offset == 0 {
+            t.naive_utc()
+        } else {
+            t.naive_utc()
+                .checked_add_signed(TimeDelta::seconds(i64::from(offset)))
+                .unwrap_or(t.naive_utc())
+        };
         if let Some(days) = days_per_bar(timeframe)
             && let Some(session) = &self.session
             && let Some(first) = session.trading_run(local.date(), days, 0)
@@ -248,12 +249,22 @@ impl BarClock {
 
     fn offset_at(&self, t: DateTime<Utc>) -> i32 {
         match &self.timezone {
-            Some(zone) => t.with_timezone(zone).offset().fix().local_minus_utc(),
+            Some(zone) => zone.utc_offset_seconds(t.naive_utc()),
             None => t.with_timezone(&chrono::Local).offset().local_minus_utc(),
         }
     }
 
     fn local_boundary(&self, local: chrono::NaiveDateTime, at: DateTime<Utc>) -> DateTime<Utc> {
+        if let Some(zone) = &self.timezone
+            && let Some(offset) = zone.fixed_offset_seconds()
+        {
+            if offset == 0 {
+                return local.and_utc();
+            }
+            if let Some(utc) = local.checked_sub_signed(TimeDelta::seconds(i64::from(offset))) {
+                return utc.and_utc();
+            }
+        }
         let time = match &self.timezone {
             Some(zone) => zone.from_local_datetime(&local).map(|time| time.to_utc()),
             None => chrono::Local

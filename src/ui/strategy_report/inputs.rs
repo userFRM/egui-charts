@@ -10,6 +10,7 @@ pub(crate) fn show_input(
     input: &mut StudyInput,
     sources: &[(StudySource, String)],
     zones: &[crate::model::TimezoneId],
+    text_error: Option<&str>,
 ) -> bool {
     let previous = input.value.clone();
     let label = ui.label(l10n::text(ui.ctx(), &input.label));
@@ -69,7 +70,21 @@ pub(crate) fn show_input(
         (InputKind::Color, InputValue::Color(value)) => ui.color_edit_button_srgba(value),
         (InputKind::Symbol, InputValue::Symbol(value)) => ui
             .add(egui::TextEdit::singleline(value).hint_text(l10n::text(ui.ctx(), "Chart symbol"))),
-        (InputKind::Text, InputValue::Text(value)) => ui.add(egui::TextEdit::singleline(value)),
+        (InputKind::Text, InputValue::Text(value)) => {
+            let id = ui.make_persistent_id(("text", &input.id));
+            let field = ui.add(egui::TextEdit::singleline(value).id(id));
+            if let Some(reason) = text_error {
+                let reason = l10n::text(ui.ctx(), reason);
+                ui.ctx().accesskit_node_builder(field.id, |node| {
+                    node.set_invalid(egui::accesskit::Invalid::True);
+                    node.set_description(reason.as_str());
+                });
+                ui.end_row();
+                ui.allocate_space(egui::Vec2::ZERO);
+                ui.colored_label(ui.visuals().error_fg_color, reason);
+            }
+            field
+        }
         (InputKind::Timeframe | InputKind::AutoTimeframe(_), InputValue::Timeframe(value)) => {
             // Unset, the input follows the chart or reads the interval the study picks.
             let unset = match &input.kind {

@@ -345,6 +345,7 @@ fn catalogue_studies_are_distinct_except_shared_formulas() {
         // rules on three bars a side, which earlier saves keep, do.
         if name == "Continuation Chart Patterns" {
             for (id, value) in [
+                ("pattern_defaults", InputValue::Toggle(false)),
                 ("original_calculation", InputValue::Toggle(true)),
                 ("strength", InputValue::Length(3)),
                 ("max_length", InputValue::Length(120)),
@@ -578,6 +579,8 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             vec![(Length(1), false), (Length(2), true)],
         ),
         ("BB", "period", "Length", vec![]),
+        ("SMA", "period", "Length", vec![]),
+        ("EMA", "period", "Length", vec![]),
         ("SuperTrend", "atr_period", "ATR Length", vec![]),
         ("KAMA", "period", "ER length", vec![]),
         ("KAMA", "fast_period", "Fast length", vec![]),
@@ -732,7 +735,68 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
             "SMA",
             "plot_offset",
             "Offset",
-            vec![(Integer(-600), true), (Integer(600), true)],
+            vec![
+                (Integer(-501), false),
+                (Integer(-500), true),
+                (Integer(500), true),
+                (Integer(501), false),
+            ],
+        ),
+        (
+            "EMA",
+            "plot_offset",
+            "Offset",
+            vec![
+                (Integer(-501), false),
+                (Integer(-500), true),
+                (Integer(500), true),
+                (Integer(501), false),
+            ],
+        ),
+        ("RSI", "period", "RSI Length", vec![]),
+        (
+            "SMA",
+            "smoothing_deviation",
+            "BB StdDev",
+            vec![
+                (Number(0.0), false),
+                (Number(0.001), true),
+                (Number(50.0), true),
+                (Number(50.5), false),
+            ],
+        ),
+        (
+            "EMA",
+            "smoothing_deviation",
+            "BB StdDev",
+            vec![
+                (Number(0.0), false),
+                (Number(0.001), true),
+                (Number(50.0), true),
+                (Number(50.5), false),
+            ],
+        ),
+        (
+            "RSI",
+            "smoothing_deviation",
+            "BB StdDev",
+            vec![
+                (Number(0.0), false),
+                (Number(0.001), true),
+                (Number(50.0), true),
+                (Number(50.5), false),
+            ],
+        ),
+        (
+            "Williams %R",
+            "smoothing_deviation",
+            "Band deviation",
+            vec![
+                (Number(0.0), false),
+                (Number(0.001), true),
+                (Number(50.0), true),
+                (Number(50.5), false),
+            ],
         ),
     ];
     let factory = IndicatorFactory::new();
@@ -756,7 +820,8 @@ fn catalogue_inputs_take_their_usual_labels_and_ranges() {
     for (name, min, max, rejected) in [
         ("VWAP", 0, i32::MAX, vec![-1]),
         ("VWMA", -500, 500, vec![-501, 501]),
-        ("SMA", i32::MIN, i32::MAX, vec![]),
+        ("SMA", -500, 500, vec![-501, 501]),
+        ("EMA", -500, 500, vec![-501, 501]),
     ] {
         let mut factory = IndicatorFactory::new();
         let template = StudyTemplate::from_study(factory.create(name).unwrap().as_ref());

@@ -243,9 +243,9 @@ enum SectionUndo {
 /// [`set_selected`](Self::set_selected).
 /// The list name in the header opens the list menu; beside it, the add button returns
 /// [`WatchlistAction::AddSymbol`], the advanced view button [`WatchlistAction::AdvancedView`],
-/// and the more button opens the actions on the active list. Clicking a symbol, or moving
-/// through the list with the up and down arrow keys after a click, returns
-/// [`WatchlistAction::SelectSymbol`]. From the chart, answer
+/// and the more button opens the actions on the active list. Clicking a symbol returns
+/// [`WatchlistAction::SelectSymbol`], and so does moving through the list after a click: the up
+/// and down arrow keys stop at the ends, while Space and Shift+Space wrap. From the chart, answer
 /// [`KeyboardAction::NextWatchlistSymbol`](crate::config::KeyboardAction::NextWatchlistSymbol) and
 /// `PreviousWatchlistSymbol`, bound to Down or Space and Up or Shift+Space, with
 /// [`select_next_symbol`](Self::select_next_symbol) and
@@ -256,7 +256,8 @@ enum SectionUndo {
 /// follows renames, moves and sorting. Unsorted rows are dragged to reorder. Symbol rows are
 /// right-clicked to flag or remove them, and sections to rename or remove them or move them with
 /// their symbols. The list menu stars lists, which it then shows first, renames the active list,
-/// clears it and undoes a clear or a section move; the more menu shows the descriptions given with
+/// keeping the previous name while the name field is blank, clears it and undoes a clear or a
+/// section move; the more menu shows the descriptions given with
 /// [`set_description`](Self::set_description) and hides the symbol marks. The host persists
 /// [`lists`](Self::lists), with the stars, descriptions and logos settings and column widths of
 /// each, and [`unlisted_flags`](Self::unlisted_flags), and handles file intents.
@@ -482,15 +483,7 @@ impl WatchlistPanel {
     /// Sets the latest quote of `symbol`, ignoring older timestamps and non-finite prices or
     /// supplied numeric fields. Equal timestamps can correct the current quote.
     pub fn set_quote(&mut self, symbol: &str, quote: Quote) {
-        if !quote.last.is_finite()
-            || !quote.prev_close.is_finite()
-            || [quote.volume, quote.bid, quote.ask]
-                .into_iter()
-                .flatten()
-                .any(|value| !value.is_finite())
-            || quote
-                .extended
-                .is_some_and(|extended| !extended.last.is_finite())
+        if !quote.is_finite()
             || self
                 .quotes
                 .get(symbol)
@@ -625,10 +618,16 @@ impl WatchlistPanel {
         true
     }
 
-    /// Takes quotes from `service` from the next [`poll`](Self::poll) on.
+    /// Takes quotes from `service` from the next [`poll`](Self::poll) on, dropping the quotes
+    /// held so far: a subscription starts from none, so the service's first quotes show whatever
+    /// their time. A host that passes the panel's quotes on to
+    /// [`SymbolDetailsPanel::set_quote`](crate::ui::widget_bar::SymbolDetailsPanel::set_quote)
+    /// clears the quote there with
+    /// [`SymbolDetailsPanel::clear_quote`](crate::ui::widget_bar::SymbolDetailsPanel::clear_quote).
     pub fn set_service(&mut self, service: Arc<dyn Quotes>) {
         self.service = Some(service);
         self.listener = None;
+        self.quotes.clear();
     }
 
     /// Offers sharing operations and shared state on the active list, as `sharing` reports them for
@@ -1025,13 +1024,28 @@ impl WatchlistPanel {
                     }
                 });
                 ui.separator();
+                // While typed in, the field shows its own text, so it can be emptied before a
+                // new name; a blank name leaves the list its previous one.
+                let name_id = ui.make_persistent_id("list_name");
                 ui.horizontal(|ui| {
                     ui.label(l10n::text(ui.ctx(), "Name"));
-                    ui.add_enabled(
-                        flag_filter.is_none(),
-                        egui::TextEdit::singleline(&mut lists[*active].name),
-                    )
-                    .accessible_name(l10n::text(ui.ctx(), "Name"));
+                    let editing = ui.memory(|memory| memory.has_focus(name_id));
+                    let mut name = match ui.data(|data| data.get_temp::<String>(name_id)) {
+                        Some(name) if editing => name,
+                        _ => lists[*active].name.clone(),
+                    };
+                    let response = ui
+                        .add_enabled(
+                            flag_filter.is_none(),
+                            egui::TextEdit::singleline(&mut name).id(name_id),
+                        )
+                        .accessible_name(l10n::text(ui.ctx(), "Name"));
+                    if response.changed() && !name.trim().is_empty() {
+                        lists[*active].name.clone_from(&name);
+                    }
+                    if response.has_focus() {
+                        ui.data_mut(|data| data.insert_temp(name_id, name));
+                    }
                 });
                 if ui.button(l10n::text(ui.ctx(), "New list")).clicked() {
                     let name = (2..)
@@ -1534,12 +1548,22 @@ impl WatchlistPanel {
         let mut reveal = std::mem::take(reveal_next);
         let focused = ui
             .memory(|m| m.focused())
-            .filter(|id| (0..list.items.len()).any(|i| list_id.with(i) == *id));
+            .and_then(|id| (0..list.items.len()).find(|&i| list_id.with(i) == id));
         if let Some(focused) = focused {
-            ui.memory_mut(|m| m.set_focus_lock_filter(focused, arrows));
-            let step = ui.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::ArrowDown) as isize
-                    - i.consume_key(Modifiers::NONE, Key::ArrowUp) as isize
+            ui.memory_mut(|m| m.set_focus_lock_filter(list_id.with(focused), arrows));
+            // Taken before egui reads Space as a click on the focused row; a focused section
+            // heading keeps it to collapse or expand.
+            let symbol_row = matches!(list.items[focused], WatchlistItem::Symbol { .. });
+            let (step, wrap) = ui.input_mut(|i| {
+                let arrows = i.consume_key(Modifiers::NONE, Key::ArrowDown) as isize
+                    - i.consume_key(Modifiers::NONE, Key::ArrowUp) as isize;
+                // Shift+Space first, since the unshifted pattern also matches it.
+                let back = symbol_row && i.consume_key(Modifiers::SHIFT, Key::Space);
+                let forward = symbol_row && i.consume_key(Modifiers::NONE, Key::Space);
+                match arrows {
+                    0 => (forward as isize - back as isize, true),
+                    arrows => (arrows, false),
+                }
             });
             let symbols: Vec<&str> = order
                 .iter()
@@ -1552,8 +1576,13 @@ impl WatchlistPanel {
                 })
                 .collect();
             if step != 0 && !symbols.is_empty() {
+                let count = symbols.len();
+                // Space wraps at the ends as the steps from the chart do; the arrows stop there.
                 let next = match symbols.iter().position(|s| Some(*s) == selected.as_deref()) {
-                    Some(at) => at.saturating_add_signed(step).min(symbols.len() - 1),
+                    Some(at) if wrap && step > 0 => (at + 1) % count,
+                    Some(at) if wrap => (at + count - 1) % count,
+                    Some(at) => at.saturating_add_signed(step).min(count - 1),
+                    None if wrap && step < 0 => count - 1,
                     None => 0,
                 };
                 if selected.as_deref() != Some(symbols[next]) {
@@ -3208,7 +3237,7 @@ mod tests {
     }
 
     /// A click into the list menu's name field keeps the menu open for typing, while its stars,
-    /// lists and list actions close it.
+    /// lists and list actions close it. Emptying the field leaves the list its previous name.
     #[test]
     fn list_menu_name_field_keeps_it_open_and_its_entries_close_it() {
         use egui_kittest::{Harness, kittest::Queryable};
@@ -3246,6 +3275,17 @@ mod tests {
             name_field_shown(&h),
             "the click into the field keeps the menu open"
         );
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        assert_eq!(
+            h.get_by_role_and_label(egui::Role::TextInput, "Name")
+                .value()
+                .as_deref(),
+            Some(""),
+            "the field empties for a new name"
+        );
+        assert_eq!(h.state().lists()[0].name, "First");
         h.key_press(egui::Key::Escape);
         h.run();
         assert!(!name_field_shown(&h), "Escape closes the menu");
@@ -4393,7 +4433,8 @@ mod tests {
         assert!(frame(&mut panel, vec![]).1.contains(&"B".into()));
     }
 
-    /// After a click, the arrow keys move through the displayed order and select each symbol.
+    /// After a click, the arrow keys, Space and Shift+Space move through the displayed order and
+    /// select each symbol; Space wraps at the ends, and a focused section heading keeps it.
     #[test]
     fn arrow_keys_after_a_click_select_the_next_displayed_symbol() {
         let ctx = egui::Context::default();
@@ -4431,21 +4472,35 @@ mod tests {
         frame(&mut panel, vec![egui::Event::PointerMoved(row)]);
         let (action, _) = frame(&mut panel, vec![click(true), click(false)]);
         assert_eq!(action, WatchlistAction::SelectSymbol("C".into()));
-        let key = |key| egui::Event::Key {
+        // Keys come after the click's frame, once the row has locked the arrow keys; earlier
+        // ones would also move egui's focus off the row.
+        frame(&mut panel, vec![]);
+        let key = |key, modifiers| egui::Event::Key {
             key,
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: Modifiers::NONE,
+            modifiers,
         };
-        for (pressed, expected) in [
-            (Key::ArrowDown, "A"),
-            (Key::ArrowUp, "C"),
-            (Key::ArrowUp, "B"),
+        for (pressed, modifiers, expected) in [
+            (Key::ArrowDown, Modifiers::NONE, "A"),
+            (Key::ArrowUp, Modifiers::NONE, "C"),
+            (Key::ArrowUp, Modifiers::NONE, "B"),
+            (Key::Space, Modifiers::SHIFT, "A"),
+            (Key::Space, Modifiers::NONE, "B"),
+            (Key::Space, Modifiers::NONE, "C"),
+            (Key::Space, Modifiers::SHIFT, "B"),
         ] {
-            let (action, _) = frame(&mut panel, vec![key(pressed)]);
+            let (action, _) = frame(&mut panel, vec![key(pressed, modifiers)]);
             assert_eq!(action, WatchlistAction::SelectSymbol(expected.into()));
         }
+        // A focused section heading keeps Space, which collapses it. A response outlives its
+        // pass by one, so two more frames pass before the row of C is gone.
+        ctx.memory_mut(|memory| memory.request_focus(list_id.with(1)));
+        for events in [vec![key(Key::Space, Modifiers::NONE)], vec![], vec![]] {
+            frame(&mut panel, events);
+        }
+        assert!(ctx.read_response(list_id.with(3)).is_none());
     }
 
     /// The next and previous symbol steps follow the shown order: sorted, without sections and
@@ -4784,7 +4839,8 @@ mod tests {
     /// applies the pushes of the current stream, and subscribes again with a new stream when its
     /// symbols change, stopping the old one (whose late pushes must not land) and dropping the
     /// quotes of symbols it no longer quotes. A lagged stream is replaced; unchanged symbols keep
-    /// the stream.
+    /// the stream. Replacing the service drops the old service's quotes, so the new one's first
+    /// quotes show whatever their time.
     #[test]
     fn quotes_follow_the_list_and_the_selected_symbol() {
         type Subscriptions = Vec<(Vec<String>, crate::services::Events<(String, Quote)>)>;
@@ -4865,6 +4921,30 @@ mod tests {
         (0..=10_000).for_each(|_| second.push(("A".into(), quote(1.0))));
         panel.poll(&ctx);
         assert_eq!(stream(2).0, ["A", "B", "D"]);
+
+        // A replaced service starts from none: its earlier-stamped quote shows, and a symbol it has
+        // not quoted shows no price instead of the old service's.
+        let at = |seconds| chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+        let old = Arc::new(Recorder::default());
+        let mut panel = WatchlistPanel::new(vec![Watchlist::from_text("List", "AAA,BBB")]);
+        panel.set_service(old.clone());
+        panel.poll(&ctx);
+        let (symbols, first) = old.0.lock().unwrap()[0].clone();
+        assert_eq!(symbols, ["AAA", "BBB"]);
+        first.push(("AAA".into(), Quote::new(100.0, 90.0, at(20))));
+        first.push(("BBB".into(), Quote::new(50.0, 45.0, at(20))));
+        panel.poll(&ctx);
+        assert_eq!(panel.quote("BBB").map(|q| q.last), Some(50.0));
+        let new = Arc::new(Recorder::default());
+        panel.set_service(new.clone());
+        panel.poll(&ctx);
+        let (symbols, second) = new.0.lock().unwrap()[0].clone();
+        assert_eq!(symbols, ["AAA", "BBB"]);
+        assert!(!first.is_active());
+        second.push(("AAA".into(), Quote::new(120.0, 90.0, at(10))));
+        panel.poll(&ctx);
+        assert_eq!(panel.quote("AAA").map(|q| q.last), Some(120.0));
+        assert_eq!(panel.quote("BBB"), None);
     }
 
     /// Switching between the compact and wide views keeps the selection and the sort, the wide
