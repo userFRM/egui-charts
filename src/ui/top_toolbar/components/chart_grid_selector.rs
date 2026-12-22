@@ -6,6 +6,7 @@ use crate::theme::ThemeExt;
 use crate::ui::model::ChartLayoutMode;
 use crate::ui::top_toolbar::TopToolbarConfig;
 use crate::ui::top_toolbar::buttons::ToolbarIconButton;
+use crate::ui::top_toolbar::buttons::ToolbarMenu;
 use crate::widget::ChartSyncOptions;
 use egui::{RichText, Ui, Vec2};
 
@@ -54,7 +55,7 @@ impl ChartGridSelector {
         let mut selected = None;
         egui::Popup::menu(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
+            .show_for(&button, |ui| {
                 selected = self.show_menu(ui);
             });
         selected

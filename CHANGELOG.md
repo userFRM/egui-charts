@@ -38,6 +38,7 @@ All notable changes to this project are documented in this file. The format is b
 - The terminal keeps the flags of watchlist symbols that no list holds across restarts. ([#4045](https://github.com/userFRM/egui-charts/issues/4045))
 - Opening a saved layout keeps each chart's own currency or unit conversion instead of replacing it with the active chart's. ([#4035](https://github.com/userFRM/egui-charts/issues/4035))
 - Missing values in the Data Window, legend and floating values card use the same en dash as the data table, which the bundled fonts can display. ([#4749](https://github.com/userFRM/egui-charts/issues/4749))
+- Escape returns keyboard focus to the button that opened a top toolbar menu, so Enter can reopen it. ([#4998](https://github.com/userFRM/egui-charts/issues/4998))
 - In short windows, the Go to date calendar scrolls without moving the title, Go or Cancel. This also applies to custom ranges. ([#4967](https://github.com/userFRM/egui-charts/issues/4967))
 
 - Automatic text in Volume Steps footprints chooses the higher-contrast black or white against the painted cell, without changing its fill. ([#4918](https://github.com/userFRM/egui-charts/issues/4918))

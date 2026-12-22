@@ -15,6 +15,36 @@ use crate::tokens::DESIGN_TOKENS;
 use crate::ui::dialogs::keyboard_shortcuts::shortcut_key_labels;
 use crate::ui_kit::ext::UiExt;
 
+/// Toolbar menus return focus to their trigger when Escape dismisses them.
+pub(super) trait ToolbarMenu {
+    fn show_for<R>(
+        self,
+        button: &Response,
+        contents: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<egui::InnerResponse<R>>;
+}
+
+impl ToolbarMenu for egui::Popup<'_> {
+    fn show_for<R>(
+        self,
+        button: &Response,
+        contents: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<egui::InnerResponse<R>> {
+        let shown = self.show(contents)?;
+        // Escape clears egui's focus. Leave it alone if another control took it.
+        if shown.response.should_close()
+            && button.enabled()
+            && button.visible()
+            && button.interact_rect.is_positive()
+            && button.ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && button.ctx.memory(|m| m.focused().is_none())
+        {
+            button.request_focus();
+        }
+        Some(shown)
+    }
+}
+
 /// Menu glyph with three 18 px bars spanning 14 px on the toolbar's 24 px icon grid.
 pub const MENU_ICON: Icon = Icon::new("top-toolbar-menu.svg", include_bytes!("menu.svg"));
 
