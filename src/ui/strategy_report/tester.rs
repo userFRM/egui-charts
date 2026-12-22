@@ -22,7 +22,9 @@ use crate::{
     data::StudyDataRequest,
     localization as l10n,
     model::{Bar, BarClock, Signal, StrategyReport, Timeframe},
-    strategies::{Backtest, BacktestSettings, OrderSize, Strategy, StrategyFactory},
+    strategies::{
+        Backtest, BacktestSettings, Strategy, StrategyFactory, StrategyPlot, StrategyProperties,
+    },
     studies::{InputValue, StudyInput},
     theme::ThemeExt,
     ui_kit::tab_bar::{TabBar, TabLabel},
@@ -164,7 +166,8 @@ pub enum BarDetail {
     High,
 }
 
-/// Host intents from the tester. Replace the previous run's markers when a run completes or continues.
+/// Host intents from the tester. Replace the previous run's markers and series when a run
+/// completes or continues.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum StrategyTesterAction {
@@ -179,6 +182,19 @@ pub enum StrategyTesterAction {
         timeframe: Timeframe,
         /// Labelled fills from [`StrategyReport::signals`].
         signals: Vec<Signal>,
+    },
+    /// Replace the strategy's series for the given scope with these, drawn beside its markers,
+    /// including an empty list, which removes them. Follows `Signals` when a run of a strategy
+    /// with plots completes or continues, holding the points inside the run's time range; comes
+    /// alone when another strategy is selected or [`StrategyTester::set_report`] replaces the
+    /// run whose series the host shows.
+    Plots {
+        /// Instrument of the run.
+        symbol: String,
+        /// Decision interval of the run.
+        timeframe: Timeframe,
+        /// The series from [`Strategy::plots`], in its order.
+        plots: Vec<StrategyPlot>,
     },
     /// Navigation or export intent from the report view.
     Report(StrategyReportAction),
@@ -312,11 +328,20 @@ fn skip(skipped: &mut Vec<(&'static str, usize)>, reason: &'static str) {
     }
 }
 
-/// The account and execution settings, bar detail and finer-fill choice restored by Undo and
-/// Redo.
+/// What the selected strategy declared that the form accepts, and the settings before those
+/// values were applied.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Declared {
+    properties: StrategyProperties,
+    replaced: BacktestSettings,
+}
+
+/// The account and execution settings, declared properties, bar detail and finer-fill choice
+/// restored by Undo and Redo.
 #[derive(Clone, Debug, PartialEq)]
 struct SettingsStep {
     settings: BacktestSettings,
+    declared: Declared,
     lower: bool,
     lower_timeframe: Timeframe,
     bar_detail: BarDetail,
@@ -353,6 +378,7 @@ pub struct StrategyTester {
     name: String,
     inputs: Vec<StudyInput>,
     settings: BacktestSettings,
+    declared: Declared,
     instrument_currency: Option<String>,
     bar_clock: Option<BarClock>,
     undo_settings: Vec<SettingsStep>,
@@ -383,6 +409,10 @@ pub struct StrategyTester {
     skipped: Vec<(&'static str, usize)>,
     sort: usize,
     ascending: bool,
+    /// The scope and strategy name of the run whose series the host shows.
+    plotted: Option<(String, Timeframe, String)>,
+    /// A scope whose series the host must remove at the next `show`.
+    unplot: Option<(String, Timeframe)>,
 }
 
 impl std::fmt::Debug for StrategyTester {
@@ -392,6 +422,7 @@ impl std::fmt::Debug for StrategyTester {
             .field("name", &self.name)
             .field("inputs", &self.inputs)
             .field("settings", &self.settings)
+            .field("declared", &self.declared)
             .field("instrument_currency", &self.instrument_currency)
             .field("bar_clock", &self.bar_clock)
             .field("undo_settings", &self.undo_settings)
@@ -421,6 +452,8 @@ impl std::fmt::Debug for StrategyTester {
             .field("skipped", &self.skipped)
             .field("sort", &self.sort)
             .field("ascending", &self.ascending)
+            .field("plotted", &self.plotted)
+            .field("unplot", &self.unplot)
             .finish_non_exhaustive()
     }
 }
@@ -439,12 +472,11 @@ impl StrategyTester {
         let inputs = strategy
             .as_ref()
             .map_or_else(Vec::new, |strategy| strategy.study_inputs());
-        let settings = BacktestSettings {
-            order_size: strategy
-                .as_deref()
-                .map_or(BacktestSettings::default().order_size, strategy_order_size),
-            ..Default::default()
-        };
+        let (settings, declared) = strategy
+            .as_deref()
+            .map_or_else(Default::default, |strategy| {
+                select_properties(&BacktestSettings::default(), &Declared::default(), strategy)
+            });
         let ranges = inputs.iter().filter_map(Range::new).collect();
         Self {
             factory: Arc::new(factory),
@@ -452,6 +484,7 @@ impl StrategyTester {
             inputs,
             ranges,
             settings,
+            declared,
             instrument_currency: None,
             bar_clock: None,
             undo_settings: Vec::new(),
@@ -479,6 +512,8 @@ impl StrategyTester {
             skipped: Vec::new(),
             sort: 1,
             ascending: false,
+            plotted: None,
+            unplot: None,
         }
     }
 
@@ -540,18 +575,22 @@ impl StrategyTester {
     }
 
     /// Select a strategy and restore its declared defaults: its inputs and its
-    /// [order size](Strategy::default_order_size), or the default size when none is declared
-    /// or the declaration is invalid. The size changes as one settings step, which
-    /// [`Self::undo_settings`] reverts; other settings are kept. Unknown names leave the form
-    /// intact. A host restoring saved settings selects the strategy first.
+    /// [properties](Strategy::default_properties). Each declared property the form accepts
+    /// replaces the current setting; an undeclared order size, or one the form refuses, is the
+    /// default size. A property the previous strategy declared that still has that value returns
+    /// to the value it replaced; one the user has changed since stays. Other settings are kept.
+    /// The settings change as one step, which [`Self::undo_settings`] reverts. Unknown names
+    /// leave the form intact. A host restoring saved settings selects the strategy first.
     pub fn select_strategy(&mut self, name: &str) -> Result<(), &'static str> {
         let strategy = self.factory.create(name).ok_or("Unknown strategy")?;
-        let order_size = strategy_order_size(strategy.as_ref());
-        if self.settings.order_size != order_size {
+        let (settings, declared) =
+            select_properties(&self.settings, &self.declared, strategy.as_ref());
+        if self.settings != settings {
             self.undo_settings.push(self.settings_step());
             self.redo_settings.clear();
-            self.settings.order_size = order_size;
+            self.settings = settings;
         }
+        self.declared = declared;
         self.name = name.into();
         self.inputs = strategy.study_inputs();
         self.ranges = self.inputs.iter().filter_map(Range::new).collect();
@@ -575,6 +614,8 @@ impl StrategyTester {
     }
 
     /// Replace assumptions, cancelling pending work and marking the report stale.
+    /// Invalid settings, including a saved slippage fraction outside `[0, 1)`, leave the
+    /// current assumptions unchanged.
     pub fn set_settings(&mut self, settings: BacktestSettings) -> Result<(), &'static str> {
         super::properties::validate(&settings)?;
         if self.settings != settings {
@@ -664,6 +705,7 @@ impl StrategyTester {
     fn settings_step(&self) -> SettingsStep {
         SettingsStep {
             settings: self.settings.clone(),
+            declared: self.declared.clone(),
             lower: self.lower,
             lower_timeframe: self.lower_timeframe,
             bar_detail: self.bar_detail,
@@ -674,6 +716,7 @@ impl StrategyTester {
     fn restore_settings(&mut self, step: SettingsStep) -> SettingsStep {
         let current = SettingsStep {
             settings: std::mem::replace(&mut self.settings, step.settings),
+            declared: std::mem::replace(&mut self.declared, step.declared),
             lower: std::mem::replace(&mut self.lower, step.lower),
             lower_timeframe: std::mem::replace(&mut self.lower_timeframe, step.lower_timeframe),
             bar_detail: std::mem::replace(&mut self.bar_detail, step.bar_detail),
@@ -711,6 +754,9 @@ impl StrategyTester {
     /// current form, so it stays stale until Run completes.
     pub fn set_report(&mut self, report: Option<StrategyReport>, bars: &[Bar]) {
         self.changed();
+        if let Some((symbol, timeframe, _)) = self.plotted.take() {
+            self.unplot = Some((symbol, timeframe));
+        }
         self.tab = Tab::Report;
         self.report.set_report(report, bars);
     }
@@ -1206,7 +1252,8 @@ impl StrategyTester {
                                     .zip(shown)
                                     .filter(|(_, shown)| *shown)
                                 {
-                                    edited |= super::inputs::show_input(ui, input, &[], &zones);
+                                    edited |=
+                                        super::inputs::show_input(ui, input, &[], &zones, None);
                                 }
                             });
                             if ui.button(l10n::text(ui.ctx(), "Reset inputs")).clicked() {
@@ -1248,6 +1295,12 @@ impl StrategyTester {
                                 &mut self.bar_detail,
                             );
                             if changed {
+                                if let Err(reason) = self.settings.slippage.validate_fraction() {
+                                    self.settings.slippage = before.settings.slippage;
+                                    self.error = Some(reason.into());
+                                    run = false;
+                                    return;
+                                }
                                 edited = true;
                                 previous_settings = Some(before);
                             }
@@ -1345,6 +1398,23 @@ impl StrategyTester {
         if self.stale != stale {
             ui.ctx().request_repaint();
         }
+        if self
+            .plotted
+            .as_ref()
+            .is_some_and(|(_, _, name)| name != &self.name)
+        {
+            self.unplot = self
+                .plotted
+                .take()
+                .map(|(symbol, timeframe, _)| (symbol, timeframe));
+        }
+        if let Some((symbol, timeframe)) = self.unplot.take() {
+            actions.push(StrategyTesterAction::Plots {
+                symbol,
+                timeframe,
+                plots: Vec::new(),
+            });
+        }
         if let Some(job) = &mut self.job {
             match job.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                 Poll::Pending => ui.ctx().request_repaint(),
@@ -1353,11 +1423,6 @@ impl StrategyTester {
                     match result {
                         Ok(JobOutput::Report(report, mut follow)) => {
                             let report = *report;
-                            actions.push(StrategyTesterAction::Signals {
-                                symbol: report.symbol.clone(),
-                                timeframe: report.timeframe,
-                                signals: report.signals(),
-                            });
                             let from = follow.bars.partition_point(|bar| {
                                 self.settings
                                     .start_time
@@ -1367,6 +1432,20 @@ impl StrategyTester {
                                 .settings
                                 .bars_before_end(report.timeframe, &follow.bars)
                                 .max(from);
+                            let symbol = report.symbol.clone();
+                            let timeframe = report.timeframe;
+                            actions.push(StrategyTesterAction::Signals {
+                                symbol: symbol.clone(),
+                                timeframe,
+                                signals: report.signals(),
+                            });
+                            self.emit_plots(
+                                &mut actions,
+                                symbol,
+                                timeframe,
+                                follow.strategy.as_ref(),
+                                &follow.bars[from..to],
+                            );
                             self.report.set_report(Some(report), &follow.bars[from..to]);
                             if follow.host > 0 {
                                 follow.chart = bars[..bars.partition_point(|bar| {
@@ -1397,11 +1476,6 @@ impl StrategyTester {
                     match result {
                         Ok(JobOutput::Report(report, follow)) => {
                             let report = *report;
-                            actions.push(StrategyTesterAction::Signals {
-                                symbol: report.symbol.clone(),
-                                timeframe: report.timeframe,
-                                signals: report.signals(),
-                            });
                             let from = follow.bars.partition_point(|bar| {
                                 self.settings
                                     .start_time
@@ -1411,6 +1485,20 @@ impl StrategyTester {
                                 .settings
                                 .bars_before_end(report.timeframe, &follow.bars)
                                 .max(from);
+                            let symbol = report.symbol.clone();
+                            let timeframe = report.timeframe;
+                            actions.push(StrategyTesterAction::Signals {
+                                symbol: symbol.clone(),
+                                timeframe,
+                                signals: report.signals(),
+                            });
+                            self.emit_plots(
+                                &mut actions,
+                                symbol,
+                                timeframe,
+                                follow.strategy.as_ref(),
+                                &follow.bars[from..to],
+                            );
                             self.report.continue_report(report, &follow.bars[from..to]);
                             self.stale = false;
                             self.follow = Some(follow);
@@ -1426,6 +1514,51 @@ impl StrategyTester {
             }
         }
         actions
+    }
+
+    /// The strategy's plots restricted to the times of `bars`, the run's range.
+    fn run_plots(strategy: &dyn Strategy, bars: &[Bar]) -> Vec<StrategyPlot> {
+        let range = bars
+            .first()
+            .zip(bars.last())
+            .map(|(first, last)| first.time..=last.time);
+        strategy
+            .plots()
+            .into_iter()
+            .map(|mut plot| {
+                match &range {
+                    Some(range) => plot.points.retain(|(time, _)| range.contains(time)),
+                    None => plot.points.clear(),
+                }
+                plot
+            })
+            .collect()
+    }
+
+    /// Sends the completed run's plots when the strategy publishes any or clears a previous run's.
+    fn emit_plots(
+        &mut self,
+        actions: &mut Vec<StrategyTesterAction>,
+        symbol: String,
+        timeframe: Timeframe,
+        strategy: &dyn Strategy,
+        bars: &[Bar],
+    ) {
+        let plots = Self::run_plots(strategy, bars);
+        if !plots.is_empty() {
+            actions.push(StrategyTesterAction::Plots {
+                symbol: symbol.clone(),
+                timeframe,
+                plots,
+            });
+            self.plotted = Some((symbol, timeframe, self.name.clone()));
+        } else if let Some((symbol, timeframe, _)) = self.plotted.take() {
+            actions.push(StrategyTesterAction::Plots {
+                symbol,
+                timeframe,
+                plots: Vec::new(),
+            });
+        }
     }
 
     /// Follow the chart only while a completed single run is idle.
@@ -1573,20 +1706,105 @@ impl StrategyTester {
     }
 }
 
-/// The order size `strategy` declares, or the default one when it declares none or one the
-/// settings refuse.
-fn strategy_order_size(strategy: &dyn Strategy) -> OrderSize {
-    let default = BacktestSettings::default();
-    strategy
-        .default_order_size()
-        .filter(|&order_size| {
-            super::properties::validate(&BacktestSettings {
-                order_size,
-                ..default.clone()
-            })
-            .is_ok()
-        })
-        .unwrap_or(default.order_size)
+/// The properties `strategy` declares, without the values the settings form refuses.
+fn accepted_properties(strategy: &dyn Strategy) -> StrategyProperties {
+    fn valid(edit: impl FnOnce(&mut BacktestSettings)) -> bool {
+        let mut settings = BacktestSettings::default();
+        edit(&mut settings);
+        super::properties::validate(&settings).is_ok()
+    }
+    let StrategyProperties {
+        initial_capital,
+        currency,
+        order_size,
+        pyramiding,
+        commission,
+        slippage,
+        long_funding,
+        short_funding,
+    } = strategy.default_properties();
+    StrategyProperties {
+        initial_capital: initial_capital
+            .filter(|&value| valid(|settings| settings.initial_capital = value)),
+        currency,
+        order_size: order_size.filter(|&value| valid(|settings| settings.order_size = value)),
+        pyramiding,
+        commission: commission.filter(|&value| valid(|settings| settings.commission = value)),
+        slippage: slippage.filter(|&value| valid(|settings| settings.slippage = value)),
+        long_funding: long_funding
+            .filter(|&value| valid(|settings| settings.long_funding = Some(value))),
+        short_funding: short_funding
+            .filter(|&value| valid(|settings| settings.short_funding = Some(value))),
+    }
+}
+
+/// `settings` after selecting `strategy`: the properties `previous` applied that still hold
+/// their applied value return to the value they replaced, then `strategy`'s accepted properties
+/// apply, and the order size falls back to the default size when it declares none.
+fn select_properties(
+    settings: &BacktestSettings,
+    previous: &Declared,
+    strategy: &dyn Strategy,
+) -> (BacktestSettings, Declared) {
+    fn back<T: PartialEq + Clone>(current: &mut T, applied: Option<T>, replaced: &T) {
+        if applied.as_ref() == Some(current) {
+            *current = replaced.clone();
+        }
+    }
+
+    let mut next = settings.clone();
+    let StrategyProperties {
+        initial_capital,
+        currency,
+        order_size: _,
+        pyramiding,
+        commission,
+        slippage,
+        long_funding,
+        short_funding,
+    } = previous.properties.clone();
+    back(
+        &mut next.initial_capital,
+        initial_capital,
+        &previous.replaced.initial_capital,
+    );
+    back(
+        &mut next.currency,
+        currency.map(Some),
+        &previous.replaced.currency,
+    );
+    back(
+        &mut next.pyramiding,
+        pyramiding,
+        &previous.replaced.pyramiding,
+    );
+    back(
+        &mut next.commission,
+        commission,
+        &previous.replaced.commission,
+    );
+    back(&mut next.slippage, slippage, &previous.replaced.slippage);
+    back(
+        &mut next.long_funding,
+        long_funding.map(Some),
+        &previous.replaced.long_funding,
+    );
+    back(
+        &mut next.short_funding,
+        short_funding.map(Some),
+        &previous.replaced.short_funding,
+    );
+
+    let declared = Declared {
+        properties: accepted_properties(strategy),
+        replaced: next.clone(),
+    };
+    declared.properties.apply(&mut next);
+    next.order_size = declared
+        .properties
+        .order_size
+        .unwrap_or(BacktestSettings::default().order_size);
+    (next, declared)
 }
 
 /// The finer interval [`BarDetail::High`] fills `chart` bars on, or `None` without one.

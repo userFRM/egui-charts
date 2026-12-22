@@ -404,6 +404,13 @@ impl OptionExposure {
     pub fn gamma<'a>(
         quotes: impl IntoIterator<Item = &'a OptionQuote>,
     ) -> Result<Option<Self>, FeedError> {
+        Self::weighted_gamma(quotes, false)
+    }
+
+    pub(crate) fn weighted_gamma<'a>(
+        quotes: impl IntoIterator<Item = &'a OptionQuote>,
+        turnover: bool,
+    ) -> Result<Option<Self>, FeedError> {
         let mut time = None;
         let mut missing_contracts = 0;
         let mut contributions = Vec::new();
@@ -414,9 +421,14 @@ impl OptionExposure {
             if !quote.strike.is_finite() || quote.strike <= 0.0 {
                 return Err(invalid("strike"));
             }
-            let (Some(gamma), Some(interest), Some(multiplier), Some(price)) = (
+            let (field, contracts) = if turnover {
+                ("volume", quote.volume)
+            } else {
+                ("open_interest", quote.open_interest)
+            };
+            let (Some(gamma), Some(contracts), Some(multiplier), Some(price)) = (
                 quote.gamma,
-                quote.open_interest,
+                contracts,
                 quote.multiplier,
                 quote.underlying_price,
             ) else {
@@ -425,7 +437,7 @@ impl OptionExposure {
             };
             for (field, value, invalid_sign) in [
                 ("gamma", gamma, false),
-                ("open_interest", interest, interest < 0.0),
+                (field, contracts, contracts < 0.0),
                 ("multiplier", multiplier, multiplier <= 0.0),
                 ("underlying_price", price, price < 0.0),
             ] {
@@ -433,10 +445,10 @@ impl OptionExposure {
                     return Err(invalid(field));
                 }
             }
-            let value = if gamma == 0.0 || interest == 0.0 || price == 0.0 {
+            let value = if gamma == 0.0 || contracts == 0.0 || price == 0.0 {
                 0.0
             } else {
-                gamma * interest * multiplier * price * price * 0.01
+                gamma * contracts * multiplier * price * price * 0.01
             };
             if !value.is_finite() {
                 return Err(invalid("gamma exposure overflow"));

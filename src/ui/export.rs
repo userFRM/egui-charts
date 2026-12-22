@@ -31,6 +31,7 @@
 
 use crate::localization as l10n;
 use crate::theme::ThemeExt;
+use crate::tokens::DESIGN_TOKENS;
 use crate::ui_kit::FormGrid;
 use crate::ui_kit::dialog::{DialogFooter, dialog_frame, title_row};
 use crate::ui_kit::ext::UiExt;
@@ -406,11 +407,61 @@ impl ExportDialog {
         ui: &mut egui::Ui,
         content: &mut impl FnMut(&mut egui::Ui, ExportFormat),
     ) -> ExportResponse {
-        let theme = ui.active_theme();
         if title_row(ui, "Export chart", true) {
             return ExportResponse::Closed;
         }
+        let frame = dialog_frame(ui.ctx());
+        let room = (ui.ctx().content_rect().bottom()
+            - ui.cursor().top()
+            - frame.total_margin().bottom
+            - DESIGN_TOKENS.sizing.settings_dialog.footer_height
+            - ui.spacing().item_spacing.y)
+            .max(0.0);
+        let height_id = ui.make_persistent_id("export_feedback_height");
+        let feedback = if self.export_status == ExportStatus::Idle {
+            0.0
+        } else {
+            ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0)
+        };
+        let response = egui::ScrollArea::vertical()
+            .max_height((room - feedback).max(0.0))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.draw_form(ui, content))
+            .inner;
+        if self.export_status != ExportStatus::Idle {
+            let top = ui.cursor().top();
+            egui::ScrollArea::vertical()
+                .id_salt("export_feedback")
+                .max_height(room * 0.5)
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.draw_status(ui));
+            let height = ui.cursor().top() - top;
+            if (height - feedback).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(height_id, height));
+                ui.ctx().request_discard("Export feedback changed height");
+            }
+        }
+        let (export, cancel) = DialogFooter::new("Export")
+            .primary_enabled(self.export_status != ExportStatus::Exporting)
+            .secondary("Cancel")
+            .show(ui);
+        if export {
+            self.request_export(ui.ctx())
+        } else if cancel {
+            ExportResponse::Closed
+        } else {
+            response
+        }
+    }
 
+    fn draw_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        content: &mut impl FnMut(&mut egui::Ui, ExportFormat),
+    ) -> ExportResponse {
+        let theme = ui.active_theme();
         content(ui, self.config.format);
         let mut response = ExportResponse::None;
         ui.add_enabled_ui(self.export_status != ExportStatus::Exporting, |ui| {
@@ -628,12 +679,24 @@ impl ExportDialog {
                     ui.label(l10n::text(ui.ctx(), "Include"));
                     ui.vertical(|ui| {
                         changed |= ui
-                            .checkbox(&mut data.include_time, l10n::text(ui.ctx(), "Time"))
+                            .checkbox(&mut data.include_time, l10n::text(ui.ctx(), "Source time"))
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut data.include_display_time,
+                                l10n::text(ui.ctx(), "Display time"),
+                            )
                             .changed();
                         changed |= ui
                             .checkbox(
                                 &mut data.include_main_series,
                                 l10n::text(ui.ctx(), "Main series"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut data.include_added_series_ohlc,
+                                l10n::text(ui.ctx(), "Added series OHLC"),
                             )
                             .changed();
                         changed |= ui
@@ -659,6 +722,24 @@ impl ExportDialog {
                         ] {
                             changed |= ui
                                 .radio_value(&mut data.values, values, l10n::text(ui.ctx(), name))
+                                .changed();
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                    ui.end_row();
+                    let label = ui.label(l10n::text(ui.ctx(), "Time format"));
+                    ui.horizontal(|ui| {
+                        for (format, name) in [
+                            (crate::widget::DataTimeFormat::Rfc3339, "ISO time"),
+                            (crate::widget::DataTimeFormat::UnixSeconds, "UNIX timestamp"),
+                        ] {
+                            changed |= ui
+                                .radio_value(
+                                    &mut data.time_format,
+                                    format,
+                                    l10n::text(ui.ctx(), name),
+                                )
                                 .changed();
                         }
                     })
@@ -704,22 +785,11 @@ impl ExportDialog {
             ui.label(
                 RichText::new(l10n::text(
                     ui.ctx(),
-                    "Exports the loaded bars and the chosen study values in the chart time zone.",
+                    "Exports the loaded bars and the chosen study values. Source time is in UTC, display time in the chart time zone.",
                 ))
                 .size(theme.text.small)
                 .color(theme.ui.text_secondary),
             );
-        }
-        self.draw_status(ui);
-
-        let (export, cancel) = DialogFooter::new("Export")
-            .primary_enabled(self.export_status != ExportStatus::Exporting)
-            .secondary("Cancel")
-            .show(ui);
-        if export {
-            response = self.request_export(ui.ctx());
-        } else if cancel {
-            response = ExportResponse::Closed;
         }
         response
     }
@@ -1054,16 +1124,33 @@ mod tests {
             .set_layout_size(Some(egui::vec2(1900.0, 1000.0)));
         h.run_steps(2);
         click(&mut h, "CSV");
-        for label in ["Hidden studies", "Main series", "As displayed"] {
+        for label in [
+            "Hidden studies",
+            "Main series",
+            "As displayed",
+            "Source time",
+            "Display time",
+            "Added series OHLC",
+            "UNIX timestamp",
+        ] {
             click(&mut h, label);
         }
         h.key_press(Key::Enter);
         h.run_steps(2);
         let config = h.state().1.as_ref().unwrap();
         assert_eq!(config.scope, ExportScope::Chart);
-        assert!(config.data.include_time && !config.data.include_main_series);
+        assert!(
+            !config.data.include_time
+                && config.data.include_display_time
+                && config.data.include_added_series_ohlc
+                && !config.data.include_main_series
+        );
         assert!(config.data.include_hidden_studies && !config.data.include_values_past_last_bar);
         assert_eq!(config.data.values, crate::widget::DataValues::Displayed);
+        assert_eq!(
+            config.data.time_format,
+            crate::widget::DataTimeFormat::UnixSeconds
+        );
         assert_eq!(h.state().0.config.scope, ExportScope::Layout);
         h.state_mut().0.mark_success();
         click(&mut h, "Cancel");
@@ -1071,6 +1158,12 @@ mod tests {
         h.run_steps(2);
         assert_eq!(
             h.get_by_role_and_label(Role::CheckBox, "Hidden studies")
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        assert_eq!(
+            h.get_by_role_and_label(Role::RadioButton, "UNIX timestamp")
                 .accesskit_node()
                 .toggled(),
             Some(egui::accesskit::Toggled::True)
@@ -1124,6 +1217,82 @@ mod tests {
         h.run_steps(2);
         click(&mut h, "Current size");
         assert_eq!(h.state().0.config.image.size, [100, 612]);
+    }
+
+    #[test]
+    fn short_export_dialog_keeps_both_actions_inside_the_viewport_after_validation() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        for (size, scale) in [
+            (egui::vec2(600.0, 400.0), 1.5),
+            (egui::vec2(1440.0, 900.0), 1.0),
+        ] {
+            for format in [
+                ExportFormat::Png,
+                ExportFormat::Csv,
+                ExportFormat::Clipboard,
+            ] {
+                let mut dialog = ExportDialog::new();
+                dialog.config.format = format;
+                dialog.open();
+                let mut h = Harness::builder()
+                    .with_size(size)
+                    .with_pixels_per_point(scale)
+                    .allow_missing_glyphs()
+                    .with_context_setup(|ctx| {
+                        crate::icons::install_loader(ctx);
+                        crate::theme::apply_to_egui(ctx, &crate::theme::Theme::dark());
+                    })
+                    .build_ui_state(
+                        |ui, (dialog, sent): &mut (ExportDialog, bool)| {
+                            if let ExportResponse::Export { config, .. } =
+                                dialog.show_with(ui.ctx(), |ui, _| {
+                                    ui.label("Export the selected chart");
+                                    ui.label("Generated sample · recorded prices");
+                                })
+                            {
+                                assert_eq!(config.format, format);
+                                *sent = true;
+                            }
+                        },
+                        (dialog, false),
+                    );
+                h.run_steps(3);
+                h.state_mut().0.mark_error(
+                    "Choose a smaller image; the requested output exceeds the allowed size.".into(),
+                );
+                h.run_steps(4);
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                assert!(
+                    h.output().shapes.iter().any(|s| {
+                        matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.text().starts_with("Error: Choose a smaller image")
+                        && s.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2())))
+                    }),
+                    "{format:?}: the validation message is not visible"
+                );
+                for label in ["Export", "Cancel"] {
+                    let button = h.get_by_role_and_label(egui::Role::Button, label);
+                    assert!(
+                        screen.contains_rect(button.rect())
+                            && button.rect().height()
+                                >= DESIGN_TOKENS.sizing.settings_dialog.button_height - 1.0,
+                        "{format:?} {label}: {:?}",
+                        button.rect()
+                    );
+                }
+                h.state_mut().0.save_path = "sample".into();
+                h.get_by_role_and_label(egui::Role::Button, "Export")
+                    .click();
+                h.run_steps(2);
+                assert!(h.state().1);
+                h.state_mut().0.mark_error("Write refused".into());
+                h.run_steps(2);
+                h.get_by_role_and_label(egui::Role::Button, "Cancel")
+                    .click();
+                h.run_steps(2);
+                assert!(!h.state().0.is_open());
+            }
+        }
     }
 
     #[test]

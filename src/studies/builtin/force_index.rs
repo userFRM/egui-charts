@@ -24,7 +24,7 @@ impl ForceIndex {
             period: period.max(1),
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
-            color: crate::studies::palette::BRIGHT_RED,
+            color: crate::studies::palette::RED,
             visible: true,
         }
     }
@@ -131,5 +131,55 @@ impl Indicator for ForceIndex {
 
     fn line_names(&self) -> Vec<String> {
         vec![format!("Force({})", self.period)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studies::{IndicatorFactory, StudyTemplate};
+
+    #[test]
+    fn force_index_opens_red_and_keeps_saved_colours() {
+        for study in [
+            Box::new(ForceIndex::new(13)) as Box<dyn Indicator>,
+            Box::new(ForceIndex::default()),
+            IndicatorFactory::new().create("Force Index").unwrap(),
+        ] {
+            assert_eq!(study.colors()[0], Color32::from_rgb(242, 54, 69));
+            assert_eq!(study.plot_style(0).color, Color32::from_rgb(242, 54, 69));
+        }
+        let custom = Color32::from_rgba_premultiplied(12, 34, 56, 100);
+        assert_eq!(ForceIndex::new(13).with_color(custom).colors(), [custom]);
+        // Captured on origin/main db55164ca, before the opening hue changed.
+        let text = r#"{"name":"Force Index","inputs":[["period",{"Length":13}],["source",{"Source":{"Price":"Close"}}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.ForceIndex.html","plots":[{"color":[244,67,54,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":3,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[15,4,3,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":false,"scale":"Independent"}"#;
+        let old: serde_json::Value = serde_json::from_str(text).unwrap();
+        for (color, sparse) in [
+            (Color32::from_rgb(244, 67, 54), false),
+            (custom, false),
+            (Color32::from_rgb(244, 67, 54), true),
+        ] {
+            let mut json = old.clone();
+            json["settings"]["plots"][0]["color"] = serde_json::to_value(color).unwrap();
+            if sparse {
+                let settings = json["settings"].as_object_mut().unwrap();
+                settings.remove("levels");
+                settings.remove("plot_variants");
+            }
+            let mut saved: StudyTemplate = serde_json::from_value(json).unwrap();
+            for _ in 0..2 {
+                let study = saved.create().unwrap();
+                assert_eq!(study.plot_style(0).color, color);
+                assert_eq!(study.settings().precision, Some(3));
+                assert!(!study.is_visible());
+                saved = StudyTemplate::from_study(study.as_ref());
+            }
+        }
+        let mut invalid = old;
+        invalid["settings"]["plots"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("color");
+        assert!(serde_json::from_value::<StudyTemplate>(invalid).is_err());
     }
 }

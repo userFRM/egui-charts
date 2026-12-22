@@ -4,9 +4,10 @@
 //! equals close, a close above the previous intrabar close counts as up, one below it as down,
 //! and one at it takes the side of the intrabar before; a first intrabar at its open counts as
 //! up. Up volume is positive, down volume negative and delta their sum. Missing intrabar
-//! history has no value; the parent candle's volume is never substituted for it. The Lower
-//! interval input chooses the candles' interval, read as chosen when it is no longer than the
+//! history has no value; the parent candle's volume is never substituted for it. The Timeframe
+//! input chooses the candles' interval, read as chosen when it is no longer than the
 //! chart's; a longer or trade-based one is not read, and the study shows a table saying so.
+//! While no loaded chart bar has volume, the pane says that the symbol's data has no volume.
 
 use super::lower_interval;
 use crate::model::LineStyle;
@@ -30,11 +31,13 @@ pub struct UpDownVolume {
     visible: bool,
     /// Shown while the chosen lower interval is not read.
     notice: Option<StudyTable>,
+    /// Shown while no chart bar has volume.
+    volume: lower_interval::NoVolume,
 }
 
 impl UpDownVolume {
     /// One-minute intrabars on a one-minute chart until the chart supplies its interval.
-    /// A new study keeps one minute as its Lower interval for when Use custom timeframe is on.
+    /// A new study keeps one minute as its Timeframe for when Use custom timeframe is on.
     /// Hosts answer [`Indicator::data_requests`] through the chart or `update_data`.
     pub fn new() -> Self {
         Self {
@@ -48,6 +51,7 @@ impl UpDownVolume {
             ],
             visible: true,
             notice: None,
+            volume: lower_interval::NoVolume::default(),
         }
     }
 
@@ -106,7 +110,7 @@ impl Indicator for UpDownVolume {
             return Err(crate::studies::StudyError::rejected(&self.inputs(), id));
         }
         self.notice = lower_interval::notice(self.name(), &self.clock, self.lower.in_use());
-        self.calculate(&[]);
+        self.calculate_intrabars(&[], &[], 0);
         Ok(())
     }
     fn data_requests(&self) -> Vec<StudyDataRequest> {
@@ -116,6 +120,7 @@ impl Indicator for UpDownVolume {
             .collect()
     }
     fn update_data(&mut self, data: &[Bar], from: usize, sources: &[StudyData<'_>]) {
+        self.volume.update("Up/Down Volume", data, from);
         let from = from.min(self.values.len()).min(data.len());
         let intrabars = match self.lower_timeframe() {
             Some(lower) => {
@@ -138,6 +143,7 @@ impl Indicator for UpDownVolume {
         changed
     }
     fn calculate(&mut self, data: &[Bar]) {
+        self.volume.update("Up/Down Volume", data, 0);
         self.calculate_intrabars(data, &[], 0);
     }
     fn is_incremental(&self) -> bool {
@@ -177,7 +183,7 @@ impl Indicator for UpDownVolume {
         &self.values
     }
     fn table(&self) -> Option<&StudyTable> {
-        self.notice.as_ref()
+        self.volume.notice().or(self.notice.as_ref())
     }
     fn colors(&self) -> Vec<Color32> {
         self.colors.to_vec()

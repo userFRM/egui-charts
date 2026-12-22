@@ -50,6 +50,9 @@
 //! colour draws that plot in one colour; its declared colour, #A8ADBC, restores the shading.
 //! A study saved with other rating colours before those shaded its columns keeps the columns it
 //! drew until its Original column colours input, listed while it is on, is turned off.
+//! Dashed guides mark the strong thresholds at 0.5 and -0.5 and solid guides the score's
+//! limits at 1 and -1, each in the default buy or sell colour at half opacity and editable in
+//! the Style tab. A study saved before the guides at 1 and -1 restores with them hidden.
 //!
 //! The table lists its interval first and each chosen additional interval once, with the rating
 //! of each group the basis uses, each cell on its rating colour, followed by coverage. Other
@@ -937,21 +940,28 @@ impl Indicator for TechnicalRatings {
         Some(color.gamma_multiply_u8(((0.5 + streak as f32 * 0.1) * 255.0).round() as u8))
     }
 
+    /// The guides at the score's limits are solid, those at the strong thresholds dashed.
+    fn level_style(&self, value: f64) -> crate::model::LineStyle {
+        if value.abs() == 1.0 {
+            crate::model::LineStyle::Solid
+        } else {
+            crate::model::LineStyle::Dashed
+        }
+    }
+
     fn pane(&self) -> crate::studies::StudyPane {
+        let buy = Color32::from_rgba_unmultiplied(91, 156, 246, 128);
+        let sell = Color32::from_rgba_unmultiplied(239, 154, 154, 128);
         crate::studies::StudyPane {
             height: None,
             range: Some((-1.1, 1.1)),
+            // Dashed at the strong thresholds and solid at the score's limits; the outer guides
+            // come last so that settings saved with the inner two keep them by position.
             levels: vec![
-                (
-                    0.5,
-                    Color32::from_rgba_unmultiplied(91, 156, 246, 128),
-                    "Strong Buy",
-                ),
-                (
-                    -0.5,
-                    Color32::from_rgba_unmultiplied(239, 154, 154, 128),
-                    "Strong Sell",
-                ),
+                (0.5, buy, "Strong Buy"),
+                (-0.5, sell, "Strong Sell"),
+                (1.0, buy, "Upper guide"),
+                (-1.0, sell, "Lower guide"),
             ],
             fill_between_levels: false,
         }
@@ -1873,5 +1883,34 @@ mod tests {
                 assert_eq!(study.values().value(line, 7), Some(want));
             }
         }
+    }
+
+    /// A new study guides the strong thresholds dashed and the score's limits solid, in the buy
+    /// and sell colours at half opacity.
+    #[test]
+    fn guides_mark_the_strong_thresholds_and_the_score_limits() {
+        use crate::model::LineStyle::{Dashed, Solid};
+        let buy = Color32::from_rgba_unmultiplied(91, 156, 246, 128);
+        let sell = Color32::from_rgba_unmultiplied(239, 154, 154, 128);
+        let study = TechnicalRatings::new();
+        let levels = study.pane().levels;
+        assert_eq!(
+            levels,
+            [
+                (0.5, buy, "Strong Buy"),
+                (-0.5, sell, "Strong Sell"),
+                (1.0, buy, "Upper guide"),
+                (-1.0, sell, "Lower guide"),
+            ]
+        );
+        let strokes: Vec<_> = levels
+            .iter()
+            .enumerate()
+            .map(|(at, level)| study.level_stroke(at, level.0))
+            .collect();
+        assert_eq!(
+            strokes,
+            [(Dashed, 1.0), (Dashed, 1.0), (Solid, 1.0), (Solid, 1.0)]
+        );
     }
 }

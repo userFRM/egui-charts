@@ -159,6 +159,11 @@ fn builtins_with(l: impl Fn(usize) -> usize, x: impl Fn(f64) -> f64) -> Vec<Box<
         Box::new(ChaikinMoneyFlow::new(l(0))),
         Box::new(VolumeRateOfChange::new(l(0))),
         Box::new(KlingerOscillator::new().with_periods(l(0), l(1), l(2))),
+        Box::new(
+            KlingerOscillator::new()
+                .with_periods(l(0), l(1), l(2))
+                .with_method(KlingerMethod::VolumeForce),
+        ),
         Box::new(CVD::new()),
         Box::new(VolProfileVisible::new(l(0))),
         Box::new(VolProfileFixed::new(l(0))),
@@ -284,6 +289,7 @@ fn builtins_with(l: impl Fn(usize) -> usize, x: impl Fn(f64) -> f64) -> Vec<Box<
             Box::new(custom)
         },
         Box::new(IntradayPivotPoints::new(l(0))),
+        Box::new(IntradayPivotPoints::periods([l(0), l(1), l(2)]).with_look_back(l(0))),
         Box::new(ProjectedPivotPoints::new().with_pivots_back(l(1))),
         Box::new(WilliamsFractals::new(l(0))),
         Box::new(LunarPhases::new()),

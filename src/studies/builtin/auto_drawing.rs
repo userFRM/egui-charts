@@ -2,8 +2,11 @@
 
 use super::swings::Swings;
 use super::{ATR, ZigZag, ZigZagPivot};
-use crate::drawings::{ChartPoint, Drawing, DrawingToolType, FibonacciConfig, FibonacciLevel};
-use crate::model::Bar;
+use crate::drawings::{
+    ChartPoint, Drawing, DrawingToolType, FibonacciConfig, FibonacciLevel, PitchforkConfig,
+    PitchforkLevel,
+};
+use crate::model::{Bar, LineStyle};
 use crate::studies::{
     Indicator, IndicatorValue, IndicatorValues, InputKind, InputValue, Stepper, StudyInput,
 };
@@ -19,6 +22,9 @@ const MIN_RETRACEMENT: f64 = 0.236;
 
 /// The most Fibonacci levels that the study inputs can hold.
 const MAX_FIB_LEVELS: usize = 24;
+
+/// The nine pitchfork levels configured beside the median in the Style tab.
+const FORK_LEVELS: usize = 9;
 
 /// The pitchfork's type choices and the drawing tool of each, in the order `fork_type` saves.
 const FORK_TYPES: [(&str, DrawingToolType); 4] = [
@@ -47,6 +53,44 @@ fn level_slot(id: &str) -> Option<usize> {
     }
 }
 
+/// The pitchfork's default median (slot 0) and nine levels (slots 1 to 9), each solid and one
+/// point wide in its own colour, with 0.5 and 1 shown.
+fn default_fork_levels() -> Vec<PitchforkLevel> {
+    [
+        (0.0, true, [244, 67, 54, 255]),
+        (0.25, false, [255, 183, 77, 255]),
+        (0.382, false, [129, 199, 132, 255]),
+        (0.5, true, [76, 175, 80, 255]),
+        (0.618, false, [0, 150, 136, 255]),
+        (0.75, false, [100, 181, 246, 255]),
+        (1.0, true, [41, 98, 255, 255]),
+        (1.5, false, [156, 39, 176, 255]),
+        (1.75, false, [233, 30, 99, 255]),
+        (2.0, false, [233, 30, 99, 255]),
+    ]
+    .into_iter()
+    .map(|(value, visible, color)| PitchforkLevel {
+        value,
+        visible,
+        color,
+        line_style: LineStyle::Solid,
+        width: Some(1.0),
+    })
+    .collect()
+}
+
+/// The slot among the pitchfork's median (0) and levels (1 to 9) and the field that an input such
+/// as `fork_ratio_2` or `fork_median_width` edits.
+fn fork_field(id: &str) -> Option<(usize, &str)> {
+    let rest = id.strip_prefix("fork_")?;
+    if let Some(field) = rest.strip_prefix("median_") {
+        return Some((0, field));
+    }
+    let (field, index) = rest.rsplit_once('_')?;
+    let index: usize = index.parse().ok()?;
+    (index < FORK_LEVELS).then_some((index + 1, field))
+}
+
 /// Construction to place on the latest swing pivots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -60,8 +104,9 @@ pub enum AutoDrawingKind {
     /// it, stepping back one pivot at a time until three qualify; the levels project the first
     /// leg from the third pivot.
     FibonacciExtension,
-    /// Last three pivots, drawn as the chosen fork type, by default the original fork with the
-    /// median from the first to the midpoint of the other two.
+    /// Last three pivots, in the catalogue the three confirmed pivots before the newest, drawn as
+    /// the chosen fork type, by default the original fork with the median from the first to the
+    /// midpoint of the other two.
     Pitchfork,
 }
 
@@ -131,7 +176,8 @@ impl AutoDrawingKind {
         match self {
             Self::FibonacciRetracement => SwingSize::AtrPivots,
             Self::FibonacciExtension => SwingSize::Bars,
-            _ => SwingSize::Atr,
+            Self::Pitchfork => SwingSize::Pivots,
+            Self::ParallelChannel => SwingSize::Atr,
         }
     }
 
@@ -148,7 +194,12 @@ impl AutoDrawingKind {
                 (SwingSize::Percent, "Percent"),
                 (SwingSize::Bars, "Bars"),
             ],
-            _ => &[
+            Self::Pitchfork => &[
+                (SwingSize::Atr, "ATR multiple"),
+                (SwingSize::Percent, "Percent"),
+                (SwingSize::Pivots, "Pivots"),
+            ],
+            Self::ParallelChannel => &[
                 (SwingSize::Atr, "ATR multiple"),
                 (SwingSize::Percent, "Percent"),
             ],
@@ -178,10 +229,13 @@ enum SwingSize {
     /// Highs and lows found by half the depth of bars, at least two, on each side, where a bar can
     /// be both, with opposite swings filtered by ATR; offered for the retracement only.
     AtrPivots,
+    /// Highs and lows found as for `AtrPivots`, accepting any opposite pivot beyond the last one,
+    /// without a deviation filter; offered for the pitchfork only.
+    Pivots,
 }
 
-/// The retracement's latest usable bars, as source index, high and low, its latest two accepted
-/// pivots and the next source index, including skipped bars.
+/// The study's latest usable bars, as source index, high and low, its latest accepted pivots, two
+/// for a retracement and four for a pitchfork, and the next source index, including skipped bars.
 #[derive(Clone, Debug, Default)]
 struct Legs {
     window: VecDeque<(usize, f64, f64)>,
@@ -215,21 +269,25 @@ fn extension_anchors(
 /// least two bars on each side and lets one bar confirm a high and then a low. It accepts an
 /// opposite pivot when the move from the last accepted one, as a percentage of that pivot, is at
 /// least the ATR multiple times the confirming bar's average true range as a percentage of its
-/// close, and joins the latest two accepted pivots. Extension's "Bars" choice uses symmetric
-/// pivots without an ATR filter.
+/// close, and joins the latest two accepted pivots. Pitchfork's "Pivots" choice finds the same
+/// pivots without the ATR filter, accepting any opposite pivot beyond the last one, and draws the
+/// three before the newest, which a more extreme pivot can still replace. Extension's "Bars"
+/// choice uses symmetric pivots without an ATR filter.
 ///
 /// Add through the normal study API or calculate directly and read [`Indicator::drawings`].
 /// No drawing is emitted until enough pivots exist. A channel includes the moving last extreme;
 /// a retracement uses the latest accepted leg. An extension uses the latest three confirmed
 /// pivots whose last leg takes back 23.6% to 100% of the leg before it, steps back one pivot at a
 /// time until three qualify and draws nothing when none do; its levels project the first leg
-/// from the third pivot. A pitchfork follows the latest three pivots as an Original, Schiff,
+/// from the third pivot. A pitchfork follows the latest three Zig Zag pivots, or the three settled
+/// pivots in Pivots mode, as an Original, Schiff,
 /// Modified Schiff or Inside fork, chosen by the `fork_type` input in that order (Original by
 /// default), and runs its median and tines back to the pane's left edge when the
 /// `fork_extend_left` toggle is on (off by default). Updating or replacing bars
 /// rebuilds the anchors; generated drawings belong to the study, not the editable drawing list.
 /// Output 0 contains anchor prices for scaling and readouts; the drawing renderer paints the
-/// construction instead of joining these values. Its colour, width and visibility use plot 0.
+/// construction instead of joining these values. Its colour, width and visibility use plot 0;
+/// the pitchfork's median and levels take their own Style tab styles.
 #[derive(Clone, Debug)]
 pub struct AutoDrawing {
     kind: AutoDrawingKind,
@@ -240,7 +298,8 @@ pub struct AutoDrawing {
     atr_period: usize,
     atr: ATR,
     fibonacci: FibonacciConfig,
-    fork_colors: [Color32; 2],
+    /// The pitchfork's median, then its nine levels, as their Style tab inputs set them.
+    fork_levels: Vec<PitchforkLevel>,
     fork_transparency: usize,
     /// Index of the chosen fork type in `FORK_TYPES`.
     fork_type: usize,
@@ -248,7 +307,7 @@ pub struct AutoDrawing {
     fork_extend_left: bool,
     /// The swings found by bars, for [`SwingSize::Bars`].
     bar_swings: Stepper<Swings>,
-    /// The accepted pivots for [`SwingSize::AtrPivots`].
+    /// The accepted pivots for [`SwingSize::AtrPivots`] and [`SwingSize::Pivots`].
     legs: Stepper<Legs>,
     /// Source bars whose values hold the drawn anchors.
     anchors: Vec<usize>,
@@ -277,10 +336,7 @@ impl AutoDrawing {
             atr_period: ATR_PERIOD,
             atr: ATR::new(ATR_PERIOD),
             fibonacci: kind.default_fibonacci(),
-            fork_colors: [
-                crate::studies::palette::GREEN,
-                crate::studies::palette::BLUE,
-            ],
+            fork_levels: default_fork_levels(),
             fork_transparency: 85,
             fork_type: 0,
             fork_extend_left: false,
@@ -306,8 +362,9 @@ impl AutoDrawing {
         self
     }
 
-    /// Catalogue defaults: depth 10, ATR multiple 3 and period 10. Fibonacci studies use
-    /// symmetric confirmed pivots, with an ATR deviation filter for retracement only.
+    /// Catalogue defaults: depth 10, ATR multiple 3 and period 10. Fibonacci studies and the
+    /// pitchfork use symmetric confirmed pivots, with an ATR deviation filter for retracement
+    /// only.
     pub(crate) fn catalogue(kind: AutoDrawingKind) -> Self {
         let mut study = Self::new(kind, 5.0, 10).with_atr(ATR_MULTIPLE, ATR_PERIOD);
         study.swing_size = kind.default_swing_size();
@@ -329,24 +386,33 @@ impl AutoDrawing {
         };
     }
 
-    fn fork_config(&self) -> crate::drawings::PitchforkConfig {
-        let mut config = crate::drawings::PitchforkConfig::legacy();
-        let colors = [
-            self.zigzag.colors()[0],
-            self.fork_colors[0],
-            self.fork_colors[1],
-        ];
-        for level in &mut config.levels {
-            level.visible = level.value <= 1.0;
-            level.color = colors[if level.value == 0.0 {
-                0
-            } else if level.value == 0.5 {
-                1
+    /// Set the median and levels a pitchfork saved before they had inputs drew, from its plot 0
+    /// `color` and `width`: the median in that colour, 0.5 and 1 shown and 1.5 hidden, 0.5 in
+    /// green and 1 and 1.5 in blue unless the line colour had been changed from the former
+    /// default, which then coloured all of them; every level in that width and solid.
+    pub(crate) fn restore_fork_levels(&mut self, color: Color32, width: f32) {
+        let shared = |default| {
+            if color == crate::studies::palette::BRIGHT_RED {
+                default
             } else {
-                2
-            }]
-            .to_srgba_unmultiplied();
+                color
+            }
+        };
+        let mut levels = default_fork_levels();
+        for level in &mut levels {
+            level.width = Some(width);
         }
+        levels[0].color = color.to_srgba_unmultiplied();
+        levels[3].color = shared(crate::studies::palette::GREEN).to_srgba_unmultiplied();
+        for slot in [6, 7] {
+            levels[slot].color = shared(crate::studies::palette::BLUE).to_srgba_unmultiplied();
+        }
+        self.fork_levels = levels;
+    }
+
+    fn fork_config(&self) -> PitchforkConfig {
+        let mut config = PitchforkConfig::legacy();
+        config.levels = self.fork_levels.clone();
         // Convert percent transparency to the nearest byte of opacity.
         config.background_opacity = (((100 - self.fork_transparency) * 255 + 50) / 100) as u8;
         config
@@ -384,10 +450,13 @@ impl Indicator for AutoDrawing {
         }
     }
 
-    /// Swing detection, including symmetric ATR-filtered pivots for retracement and Bars for
-    /// extension, ATR multiple and period, fixed reversal deviation and depth, and Fibonacci
-    /// options, its number of levels and each level's visibility, ratio, label, colour and price
-    /// label, or the pitchfork's type, left extension and background transparency.
+    /// Swing detection, including symmetric ATR-filtered pivots for retracement, Bars for
+    /// extension and settled pivots for the pitchfork, ATR multiple and period, fixed reversal
+    /// deviation and depth, and Fibonacci options, its number of levels and each level's
+    /// visibility, ratio, label, colour and price label, or the pitchfork's type, left extension,
+    /// background transparency, and in the Style tab, its only Style tab inputs, the median's
+    /// colour, width and pattern and each of nine levels' visibility, ratio, colour, width and
+    /// pattern.
     fn inputs(&self) -> Vec<StudyInput> {
         let sizes = self.kind.swing_sizes();
         let choice = |size| sizes.iter().position(|&(mode, _)| mode == size).unwrap();
@@ -430,7 +499,22 @@ impl Indicator for AutoDrawing {
             )
             .with_default(InputValue::Length(10)),
         );
+        let colour = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_unmultiplied(r, g, b, a);
         if self.kind == AutoDrawingKind::Pitchfork {
+            let defaults = default_fork_levels();
+            let patterns = || {
+                LineStyle::all()
+                    .iter()
+                    .map(|style| style.name().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let pattern = |style| {
+                LineStyle::all()
+                    .iter()
+                    .position(|candidate| *candidate == style)
+                    .unwrap_or(0)
+            };
+            let (median, default_median) = (&self.fork_levels[0], &defaults[0]);
             inputs.extend([
                 StudyInput::new(
                     "fork_type",
@@ -453,7 +537,85 @@ impl Indicator for AutoDrawing {
                     InputKind::Length(0, 100),
                 )
                 .with_default(InputValue::Length(85)),
+                StudyInput::new(
+                    "fork_median_color",
+                    "Median colour",
+                    InputValue::Color(colour(median.color)),
+                    InputKind::Color,
+                )
+                .with_default(InputValue::Color(colour(default_median.color)))
+                .in_style_tab(),
+                StudyInput::new(
+                    "fork_median_width",
+                    "Median width",
+                    InputValue::Number(f64::from(median.width.unwrap_or(1.0))),
+                    InputKind::Number(0.5, 10.0),
+                )
+                .with_step(1.0)
+                .with_default(InputValue::Number(f64::from(
+                    default_median.width.unwrap_or(1.0),
+                )))
+                .in_style_tab(),
+                StudyInput::new(
+                    "fork_median_pattern",
+                    "Median pattern",
+                    InputValue::Choice(pattern(median.line_style)),
+                    InputKind::Choice(patterns()),
+                )
+                .with_default(InputValue::Choice(pattern(default_median.line_style)))
+                .in_style_tab(),
             ]);
+            for i in 0..FORK_LEVELS {
+                let (level, default) = (&self.fork_levels[i + 1], &defaults[i + 1]);
+                let n = i + 1;
+                inputs.extend([
+                    StudyInput::new(
+                        format!("fork_visible_{i}"),
+                        format!("Level {n} visible"),
+                        InputValue::Toggle(level.visible),
+                        InputKind::Toggle,
+                    )
+                    .with_default(InputValue::Toggle(default.visible))
+                    .in_style_tab(),
+                    StudyInput::new(
+                        format!("fork_ratio_{i}"),
+                        format!("Level {n} ratio"),
+                        InputValue::Number(f64::from(level.value)),
+                        InputKind::Number(
+                            0.0,
+                            f64::from(crate::drawings::validation::MAX_PITCHFORK_LEVEL),
+                        ),
+                    )
+                    .with_step(0.1)
+                    .with_default(InputValue::Number(f64::from(default.value)))
+                    .in_style_tab(),
+                    StudyInput::new(
+                        format!("fork_color_{i}"),
+                        format!("Level {n} colour"),
+                        InputValue::Color(colour(level.color)),
+                        InputKind::Color,
+                    )
+                    .with_default(InputValue::Color(colour(default.color)))
+                    .in_style_tab(),
+                    StudyInput::new(
+                        format!("fork_width_{i}"),
+                        format!("Level {n} width"),
+                        InputValue::Number(f64::from(level.width.unwrap_or(1.0))),
+                        InputKind::Number(0.5, 10.0),
+                    )
+                    .with_step(1.0)
+                    .with_default(InputValue::Number(f64::from(default.width.unwrap_or(1.0))))
+                    .in_style_tab(),
+                    StudyInput::new(
+                        format!("fork_pattern_{i}"),
+                        format!("Level {n} pattern"),
+                        InputValue::Choice(pattern(level.line_style)),
+                        InputKind::Choice(patterns()),
+                    )
+                    .with_default(InputValue::Choice(pattern(default.line_style)))
+                    .in_style_tab(),
+                ]);
+            }
         }
         if !self.kind.fibonacci() {
             return inputs;
@@ -464,7 +626,6 @@ impl Indicator for AutoDrawing {
             StudyInput::new(id, label, InputValue::Toggle(value), InputKind::Toggle)
                 .with_default(InputValue::Toggle(default))
         };
-        let colour = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_unmultiplied(r, g, b, a);
         let optional = |id, label, value: Option<bool>, default: Option<bool>| {
             let index = |value| match value {
                 None => 0,
@@ -661,6 +822,23 @@ impl Indicator for AutoDrawing {
                     config.levels.push(level);
                 }
             }
+            (id, value) if self.kind == AutoDrawingKind::Pitchfork => {
+                let (slot, field) = fork_field(id)
+                    .ok_or_else(|| crate::studies::StudyError::UnknownInput(id.into()))?;
+                let level = &mut self.fork_levels[slot];
+                match (field, value) {
+                    ("visible", InputValue::Toggle(on)) => level.visible = on,
+                    ("ratio", InputValue::Number(ratio)) => level.value = ratio as f32,
+                    ("color", InputValue::Color(color)) => {
+                        level.color = color.to_srgba_unmultiplied();
+                    }
+                    ("width", InputValue::Number(width)) => level.width = Some(width as f32),
+                    ("pattern", InputValue::Choice(index)) => {
+                        level.line_style = LineStyle::all()[index];
+                    }
+                    _ => return Err(crate::studies::StudyError::UnknownInput(id.into())),
+                }
+            }
             (id, value) => {
                 let level = &mut config.levels[level_slot(id)
                     .ok_or_else(|| crate::studies::StudyError::UnknownInput(id.into()))?];
@@ -698,153 +876,174 @@ impl Indicator for AutoDrawing {
         }
         self.anchors.clear();
         self.drawings.clear();
-        let recent: Vec<ZigZagPivot> = if self.kind == AutoDrawingKind::FibonacciRetracement
-            && self.swing_size == SwingSize::AtrPivots
-        {
-            self.atr.update(data, from);
-            let half = (self.zigzag.depth() / 2).max(2);
-            let (atr, multiple) = (&self.atr, self.atr_multiple);
-            self.legs
-                .run(data, from, &mut IndicatorValues::new(), |legs, bar| {
-                    let source = legs.source;
-                    legs.source += 1;
-                    if ![bar.high, bar.low, bar.close]
-                        .iter()
-                        .all(|p| p.is_finite() && *p > 0.0)
-                    {
-                        return IndicatorValue::None;
-                    }
-                    legs.window.push_back((source, bar.high, bar.low));
-                    if legs.window.len() > 2 * half + 1 {
-                        legs.window.pop_front();
-                    }
-                    if legs.window.len() <= 2 * half {
-                        return IndicatorValue::None;
-                    }
-                    let (index, high, low) = legs.window[half];
-                    // The average true range as a percentage of the confirming close. A zero
-                    // multiple skips the percentage, which can overflow for a tiny close.
-                    let threshold = atr.values().value(0, source).map_or(f64::NAN, |a| {
-                        if multiple == 0.0 {
-                            0.0
-                        } else {
-                            a / bar.close * 100.0 * multiple
-                        }
-                    });
-                    // A high above the bars before it and not below those after it, then a low
-                    // the other way round, so that one bar can confirm both.
-                    for (is_high, price) in [(true, high), (false, low)] {
-                        let level = |&(_, h, l): &(usize, f64, f64)| if is_high { h } else { -l };
-                        let extreme = if is_high { price } else { -price };
-                        if legs.window.range(..half).any(|b| level(b) >= extreme)
-                            || legs.window.range(half + 1..).any(|b| level(b) > extreme)
-                        {
-                            continue;
-                        }
-                        let accepted = match legs.pivots.last().copied() {
-                            None => true,
-                            // Of two in a row of a kind, the more extreme replaces the other.
-                            Some(last) if last.is_high == is_high => {
-                                let further = if is_high {
-                                    price > last.price
-                                } else {
-                                    price < last.price
-                                };
-                                if further {
-                                    legs.pivots.pop();
-                                }
-                                further
-                            }
-                            // The move in percent of the last pivot, in the pivot's direction.
-                            Some(last) => {
-                                let deviation = (price - last.price) / last.price * 100.0;
-                                if is_high {
-                                    deviation >= threshold
-                                } else {
-                                    deviation <= -threshold
-                                }
-                            }
-                        };
-                        if accepted {
-                            legs.pivots.push(ZigZagPivot {
-                                bar_index: index,
-                                price,
-                                is_high,
-                            });
-                            if legs.pivots.len() > 2 {
-                                legs.pivots.remove(0);
-                            }
-                        }
-                    }
-                    IndicatorValue::None
-                });
-            let pivots = &self.legs.state().pivots;
-            if pivots.len() < 2 {
-                return;
-            }
-            pivots.clone()
-        } else if self.swing_size == SwingSize::Bars {
-            let half = (self.zigzag.depth() / 2).max(1);
-            // shortcut: the stepper copies every pivot on each update, about 50 bytes a pivot;
-            // keep a checkpoint of the newest pivot only if long histories make ticks slow.
-            self.bar_swings
-                .run(data, from, &mut IndicatorValues::new(), |swings, bar| {
-                    if bar.high.is_finite() && bar.low.is_finite() {
-                        swings.push(bar, half, half, usize::MAX);
-                    } else {
-                        swings.skip();
-                    }
-                    IndicatorValue::None
-                });
-            let pivots = &self.bar_swings.state().pivots;
-            let Some(anchors) = extension_anchors(pivots.len(), |i| ZigZagPivot {
-                bar_index: pivots[i].index,
-                price: pivots[i].price,
-                is_high: pivots[i].high,
-            }) else {
-                return;
-            };
-            anchors.to_vec()
-        } else {
-            if self.swing_size == SwingSize::Atr {
-                self.atr.update(data, from);
-            }
-            let (atr, multiple) = (&self.atr, self.atr_multiple);
-            let by_atr = |source: usize| {
-                atr.values()
-                    .value(0, source)
-                    .map_or(f64::NAN, |atr| 100.0 * multiple * atr / data[source].close)
-            };
-            self.zigzag.update_swings(
-                data,
-                from,
-                (self.swing_size == SwingSize::Atr).then_some(&by_atr as &dyn Fn(usize) -> f64),
-            );
-            let pivots = self.zigzag.pivots();
-            // The retracement and extension leave out the last pivot, which still moves.
-            let pivots = match self.kind {
-                AutoDrawingKind::FibonacciRetracement | AutoDrawingKind::FibonacciExtension => {
-                    &pivots[..pivots.len().saturating_sub(1)]
+        let recent: Vec<ZigZagPivot> =
+            if matches!(self.swing_size, SwingSize::AtrPivots | SwingSize::Pivots) {
+                let filtered = self.swing_size == SwingSize::AtrPivots;
+                if filtered {
+                    self.atr.update(data, from);
                 }
-                _ => pivots,
-            };
-            if self.kind == AutoDrawingKind::FibonacciExtension {
-                let Some(anchors) = extension_anchors(pivots.len(), |i| pivots[i]) else {
+                // A pitchfork keeps one pivot more than it draws: the newest can still move.
+                let kept = if self.kind == AutoDrawingKind::Pitchfork {
+                    4
+                } else {
+                    2
+                };
+                let half = (self.zigzag.depth() / 2).max(2);
+                let (atr, multiple) = (&self.atr, self.atr_multiple);
+                self.legs
+                    .run(data, from, &mut IndicatorValues::new(), |legs, bar| {
+                        let source = legs.source;
+                        legs.source += 1;
+                        if ![bar.high, bar.low, bar.close]
+                            .iter()
+                            .all(|p| p.is_finite() && (!filtered || *p > 0.0))
+                        {
+                            return IndicatorValue::None;
+                        }
+                        legs.window.push_back((source, bar.high, bar.low));
+                        if legs.window.len() > 2 * half + 1 {
+                            legs.window.pop_front();
+                        }
+                        if legs.window.len() <= 2 * half {
+                            return IndicatorValue::None;
+                        }
+                        let (index, high, low) = legs.window[half];
+                        // The average true range as a percentage of the confirming close. A zero
+                        // multiple skips the percentage, which can overflow for a tiny close.
+                        let threshold = if filtered {
+                            atr.values().value(0, source).map_or(f64::NAN, |a| {
+                                if multiple == 0.0 {
+                                    0.0
+                                } else {
+                                    a / bar.close * 100.0 * multiple
+                                }
+                            })
+                        } else {
+                            0.0
+                        };
+                        // A high above the bars before it and not below those after it, then a low
+                        // the other way round, so that one bar can confirm both.
+                        for (is_high, price) in [(true, high), (false, low)] {
+                            let level =
+                                |&(_, h, l): &(usize, f64, f64)| if is_high { h } else { -l };
+                            let extreme = if is_high { price } else { -price };
+                            if legs.window.range(..half).any(|b| level(b) >= extreme)
+                                || legs.window.range(half + 1..).any(|b| level(b) > extreme)
+                            {
+                                continue;
+                            }
+                            let accepted = match legs.pivots.last().copied() {
+                                None => true,
+                                // Of two in a row of a kind, the more extreme replaces the other.
+                                Some(last) if last.is_high == is_high => {
+                                    let further = if is_high {
+                                        price > last.price
+                                    } else {
+                                        price < last.price
+                                    };
+                                    if further {
+                                        legs.pivots.pop();
+                                    }
+                                    further
+                                }
+                                // Any opposite pivot beyond the last one counts without a filter.
+                                Some(last) if !filtered => {
+                                    if is_high {
+                                        price >= last.price
+                                    } else {
+                                        price <= last.price
+                                    }
+                                }
+                                // The move in percent of the last pivot, in the pivot's direction.
+                                Some(last) => {
+                                    let deviation = (price - last.price) / last.price * 100.0;
+                                    if is_high {
+                                        deviation >= threshold
+                                    } else {
+                                        deviation <= -threshold
+                                    }
+                                }
+                            };
+                            if accepted {
+                                legs.pivots.push(ZigZagPivot {
+                                    bar_index: index,
+                                    price,
+                                    is_high,
+                                });
+                                if legs.pivots.len() > kept {
+                                    legs.pivots.remove(0);
+                                }
+                            }
+                        }
+                        IndicatorValue::None
+                    });
+                let pivots = &self.legs.state().pivots;
+                if pivots.len() < kept {
+                    return;
+                }
+                pivots[..kept.min(3)].to_vec()
+            } else if self.swing_size == SwingSize::Bars {
+                let half = (self.zigzag.depth() / 2).max(1);
+                // shortcut: the stepper copies every pivot on each update, about 50 bytes a pivot;
+                // keep a checkpoint of the newest pivot only if long histories make ticks slow.
+                self.bar_swings
+                    .run(data, from, &mut IndicatorValues::new(), |swings, bar| {
+                        if bar.high.is_finite() && bar.low.is_finite() {
+                            swings.push(bar, half, half, usize::MAX);
+                        } else {
+                            swings.skip();
+                        }
+                        IndicatorValue::None
+                    });
+                let pivots = &self.bar_swings.state().pivots;
+                let Some(anchors) = extension_anchors(pivots.len(), |i| ZigZagPivot {
+                    bar_index: pivots[i].index,
+                    price: pivots[i].price,
+                    is_high: pivots[i].high,
+                }) else {
                     return;
                 };
                 anchors.to_vec()
             } else {
-                let needed = if self.kind == AutoDrawingKind::FibonacciRetracement {
-                    2
+                if self.swing_size == SwingSize::Atr {
+                    self.atr.update(data, from);
+                }
+                let (atr, multiple) = (&self.atr, self.atr_multiple);
+                let by_atr = |source: usize| {
+                    atr.values()
+                        .value(0, source)
+                        .map_or(f64::NAN, |atr| 100.0 * multiple * atr / data[source].close)
+                };
+                self.zigzag.update_swings(
+                    data,
+                    from,
+                    (self.swing_size == SwingSize::Atr).then_some(&by_atr as &dyn Fn(usize) -> f64),
+                );
+                let pivots = self.zigzag.pivots();
+                // The retracement and extension leave out the last pivot, which still moves.
+                let pivots = match self.kind {
+                    AutoDrawingKind::FibonacciRetracement | AutoDrawingKind::FibonacciExtension => {
+                        &pivots[..pivots.len().saturating_sub(1)]
+                    }
+                    _ => pivots,
+                };
+                if self.kind == AutoDrawingKind::FibonacciExtension {
+                    let Some(anchors) = extension_anchors(pivots.len(), |i| pivots[i]) else {
+                        return;
+                    };
+                    anchors.to_vec()
                 } else {
-                    3
-                };
-                let Some(start) = pivots.len().checked_sub(needed) else {
-                    return;
-                };
-                pivots[start..].to_vec()
-            }
-        };
+                    let needed = if self.kind == AutoDrawingKind::FibonacciRetracement {
+                        2
+                    } else {
+                        3
+                    };
+                    let Some(start) = pivots.len().checked_sub(needed) else {
+                        return;
+                    };
+                    pivots[start..].to_vec()
+                }
+            };
         let order: &[usize] = match self.kind {
             AutoDrawingKind::ParallelChannel => &[0, 2, 1],
             AutoDrawingKind::FibonacciRetracement => &[0, 1],
@@ -888,28 +1087,10 @@ impl Indicator for AutoDrawing {
         &self.drawings
     }
     fn colors(&self) -> Vec<Color32> {
-        let mut colors = self.zigzag.colors();
-        if self.kind == AutoDrawingKind::Pitchfork {
-            colors.extend(self.fork_colors);
-        }
-        colors
+        self.zigzag.colors()
     }
     fn set_colors(&mut self, colors: Vec<Color32>) {
-        if self.kind == AutoDrawingKind::Pitchfork
-            && let Some(&color) = colors.first()
-        {
-            self.fork_colors = [
-                colors.get(1).copied().unwrap_or(color),
-                colors.get(2).copied().unwrap_or(color),
-            ];
-        }
         self.zigzag.set_colors(colors);
-        if self.kind == AutoDrawingKind::Pitchfork {
-            let config = self.fork_config();
-            for drawing in &mut self.drawings {
-                drawing.pitchfork = Some(config.clone());
-            }
-        }
     }
     fn set_color(&mut self, line: usize, color: Color32) {
         if line == 0 {
@@ -1197,7 +1378,8 @@ mod tests {
     /// Confirmed retracement pivots take at least two bars on each side, let one bar confirm a
     /// high and then a low, use the confirming ATR percentage and retain the newest accepted leg,
     /// equally through appends, live replacements, corrections and skipped bars. Reversal-based
-    /// constructions and the extension's unfiltered triples retain their anchors.
+    /// constructions, the extension's unfiltered triples and the pitchfork's settled pivots retain
+    /// their anchors.
     #[test]
     fn automatic_drawings_size_swings_by_average_true_range() {
         let series = |count: usize, seconds: i64, h: f64, mid: &dyn Fn(usize) -> f64| {
@@ -1233,7 +1415,7 @@ mod tests {
                     vec![(20, low), (40, low), (30, high)],
                     vec![(30, high), (40, low)],
                     vec![(20, low), (30, high), (40, low)],
-                    vec![(20, low), (30, high), (40, low)],
+                    vec![(10, high), (20, low), (30, high)],
                 ],
             ),
             (
@@ -1244,7 +1426,7 @@ mod tests {
                     vec![(11, 112.0), (40, 111.0), (26, 95.0)],
                     vec![(26, 95.0), (40, 111.0)],
                     vec![(11, 112.0), (26, 95.0), (40, 111.0)],
-                    vec![(11, 112.0), (26, 95.0), (40, 111.0)],
+                    vec![],
                 ],
             ),
         ] {
@@ -1252,9 +1434,10 @@ mod tests {
                 let name = AutoDrawing::new(kind, 5.0, 10).name().to_owned();
                 let mut study = IndicatorFactory::new().create(&name).unwrap();
                 let points = |study: &dyn Indicator| -> Vec<(usize, f64)> {
-                    study.drawings()[0]
-                        .chart_points
+                    study
+                        .drawings()
                         .iter()
+                        .flat_map(|drawing| &drawing.chart_points)
                         .map(|p| (p.bar_idx as usize, p.price))
                         .collect()
                 };
@@ -2126,8 +2309,187 @@ mod tests {
         let mut pitchfork = IndicatorFactory::new().create("Auto Pitchfork").unwrap();
         assert!(
             pitchfork
-                .set_input("swing_size", InputValue::Choice(2))
+                .set_input("swing_size", InputValue::Choice(3))
                 .is_err()
+        );
+    }
+
+    /// A new Auto Pitchfork anchors on the three confirmed pivots before the newest one,
+    /// without a deviation filter, identically from a fresh calculation and streaming updates.
+    #[test]
+    fn auto_pitchfork_draws_the_three_settled_pivots() {
+        let series = |shift: f64| {
+            (0..46)
+                .map(|i| {
+                    let t = if i % 20 < 10 { i % 20 } else { 20 - i % 20 };
+                    let c = 100.0 + t as f64 - shift;
+                    Bar::new(
+                        chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap(),
+                        c,
+                        c + 0.5,
+                        c - 0.5,
+                        c,
+                        1.0,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let bars = series(0.0);
+        let mut study =
+            ConfiguredStudy::new(IndicatorFactory::new().create("Auto Pitchfork").unwrap());
+        assert_eq!(
+            study
+                .inputs()
+                .iter()
+                .find(|input| input.id == "swing_size")
+                .map(|input| (&input.value, &input.default)),
+            Some((&InputValue::Choice(2), &InputValue::Choice(2)))
+        );
+        assert!(
+            study
+                .set_input("swing_size", InputValue::Choice(3))
+                .is_err()
+        );
+
+        // Depth 10 checks 5 bars a side: high 10 confirms on bar 15, low 20 on 25, high 30 on 35
+        // and low 40 on 45, so 45 bars hold three pivots and draw nothing.
+        study.calculate(&bars[..45]);
+        assert!(study.drawings().is_empty());
+        assert!((0..45).all(|i| study.values().value(0, i).is_none()));
+
+        let anchors = |study: &ConfiguredStudy| -> Vec<(f32, f64)> {
+            study.drawings()[0]
+                .chart_points
+                .iter()
+                .map(|p| (p.bar_idx, p.price))
+                .collect()
+        };
+        let expected = [(10.0, 110.5), (20.0, 99.5), (30.0, 110.5)];
+        study.calculate(&bars);
+        assert_eq!(study.drawings().len(), 1);
+        assert_eq!(study.drawings()[0].tool_type, DrawingToolType::Pitchfork);
+        assert_eq!(anchors(&study), expected);
+        for i in 0..bars.len() {
+            let want = match i {
+                10 | 30 => Some(110.5),
+                20 => Some(99.5),
+                _ => None,
+            };
+            assert_eq!(study.values().value(0, i), want, "bar {i}");
+        }
+
+        // Incremental update at bar 45 confirms the fourth pivot and matches fresh calculation.
+        let mut streamed =
+            ConfiguredStudy::new(IndicatorFactory::new().create("Auto Pitchfork").unwrap());
+        streamed.calculate(&bars[..45]);
+        assert!(streamed.drawings().is_empty());
+        streamed.update(&bars, 45);
+        assert_eq!(streamed.drawings().len(), 1);
+        assert_eq!(streamed.drawings()[0].tool_type, DrawingToolType::Pitchfork);
+        assert_eq!(anchors(&streamed), expected);
+        for i in 0..bars.len() {
+            assert_eq!(
+                streamed.values().value(0, i),
+                study.values().value(0, i),
+                "streamed bar {i}"
+            );
+        }
+
+        // Negative and zero prices work without a percentage filter.
+        let signed = series(105.0);
+        study.calculate(&signed);
+        assert_eq!(anchors(&study), [(10.0, 5.5), (20.0, -5.5), (30.0, 5.5)]);
+
+        // A non-finite bar is skipped while source indices stay aligned to the remaining bars.
+        let mut with_gap = bars.clone();
+        let mut bad = bars[42].clone();
+        bad.time += chrono::TimeDelta::seconds(30);
+        bad.close = f64::NAN;
+        with_gap.insert(43, bad);
+        study.calculate(&with_gap);
+        assert_eq!(anchors(&study), expected);
+    }
+
+    /// The pitchfork's median and nine levels each take their own saved style, independent of the
+    /// study's line colour.
+    #[test]
+    fn auto_pitchfork_levels_follow_their_inputs_and_saves() {
+        use crate::studies::StudyTemplate;
+        let level = |value, visible, color, line_style, width| PitchforkLevel {
+            value,
+            visible,
+            color,
+            line_style,
+            width: Some(width),
+        };
+        let expected_defaults = vec![
+            level(0.0, true, [244, 67, 54, 255], LineStyle::Solid, 1.0),
+            level(0.25, false, [255, 183, 77, 255], LineStyle::Solid, 1.0),
+            level(0.382, false, [129, 199, 132, 255], LineStyle::Solid, 1.0),
+            level(0.5, true, [76, 175, 80, 255], LineStyle::Solid, 1.0),
+            level(0.618, false, [0, 150, 136, 255], LineStyle::Solid, 1.0),
+            level(0.75, false, [100, 181, 246, 255], LineStyle::Solid, 1.0),
+            level(1.0, true, [41, 98, 255, 255], LineStyle::Solid, 1.0),
+            level(1.5, false, [156, 39, 176, 255], LineStyle::Solid, 1.0),
+            level(1.75, false, [233, 30, 99, 255], LineStyle::Solid, 1.0),
+            level(2.0, false, [233, 30, 99, 255], LineStyle::Solid, 1.0),
+        ];
+        let data = bars();
+        let mut study =
+            ConfiguredStudy::new(IndicatorFactory::new().create("Auto Pitchfork").unwrap());
+        study
+            .set_input("swing_size", InputValue::Choice(1))
+            .unwrap();
+        study.set_input("depth", InputValue::Length(3)).unwrap();
+        study.calculate(&data);
+        assert_eq!(
+            study.drawings()[0].pitchfork.as_ref().unwrap().levels,
+            expected_defaults
+        );
+
+        for (id, value) in [
+            ("fork_median_width", InputValue::Number(2.0)),
+            ("fork_median_pattern", InputValue::Choice(1)),
+            ("fork_visible_0", InputValue::Toggle(true)),
+            ("fork_ratio_0", InputValue::Number(0.3)),
+            (
+                "fork_color_0",
+                InputValue::Color(Color32::from_rgb(10, 20, 30)),
+            ),
+            ("fork_width_0", InputValue::Number(3.0)),
+            ("fork_pattern_0", InputValue::Choice(2)),
+            ("fork_visible_5", InputValue::Toggle(false)),
+        ] {
+            study.set_input(id, value).unwrap();
+        }
+        study.set_color(0, Color32::from_rgb(1, 2, 3));
+        study.calculate(&data);
+
+        let mut expected_edited = expected_defaults;
+        expected_edited[0] = level(0.0, true, [244, 67, 54, 255], LineStyle::Dashed, 2.0);
+        expected_edited[1] = level(0.3, true, [10, 20, 30, 255], LineStyle::Dotted, 3.0);
+        expected_edited[6] = level(1.0, false, [41, 98, 255, 255], LineStyle::Solid, 1.0);
+        assert_eq!(
+            study.drawings()[0].pitchfork.as_ref().unwrap().levels,
+            expected_edited
+        );
+
+        for (id, value) in [
+            ("fork_ratio_0", InputValue::Number(100.5)),
+            ("fork_width_0", InputValue::Number(0.25)),
+            ("fork_pattern_0", InputValue::Choice(5)),
+            ("fork_ratio_9", InputValue::Number(1.0)),
+        ] {
+            assert!(study.set_input(id, value).is_err(), "{id}");
+        }
+
+        let json = serde_json::to_string(&StudyTemplate::from_study(&study)).unwrap();
+        let saved: StudyTemplate = serde_json::from_str(&json).unwrap();
+        let mut restored = saved.create().unwrap();
+        restored.calculate(&data);
+        assert_eq!(
+            restored.drawings()[0].pitchfork.as_ref().unwrap().levels,
+            expected_edited
         );
     }
 
@@ -2187,6 +2549,61 @@ mod tests {
         let config = drawing.pitchfork.as_ref().unwrap();
         assert!(config.extend_lines);
         assert_eq!(config.background_opacity, 102);
+        let drawn_levels = |study: &dyn Indicator, plot_width: f32| {
+            let levels = &study.drawings()[0].pitchfork.as_ref().unwrap().levels;
+            let visible: Vec<_> = levels
+                .iter()
+                .filter(|level| level.visible)
+                .map(|level| {
+                    (
+                        level.value,
+                        level.color,
+                        level.width.unwrap_or(plot_width),
+                        level.line_style,
+                    )
+                })
+                .collect();
+            let hidden_15 = levels
+                .iter()
+                .find(|level| (level.value - 1.5).abs() < 1e-6)
+                .map(|level| {
+                    (
+                        level.visible,
+                        level.color,
+                        level.width.unwrap_or(plot_width),
+                        level.line_style,
+                    )
+                });
+            (visible, hidden_15)
+        };
+        assert_eq!(
+            drawn_levels(restored.as_ref(), 1.0),
+            (
+                vec![
+                    (0.0, [244, 67, 54, 255], 1.0, LineStyle::Solid),
+                    (0.5, [76, 175, 80, 255], 1.0, LineStyle::Solid),
+                    (1.0, [41, 98, 255, 255], 1.0, LineStyle::Solid),
+                ],
+                Some((false, [41, 98, 255, 255], 1.0, LineStyle::Solid)),
+            )
+        );
+        let mut recoloured_fork = fork.clone();
+        recoloured_fork.settings.plots[0].color = Color32::from_rgb(156, 39, 176);
+        recoloured_fork.settings.plots[0].width = 2.0;
+        let mut restored_recoloured = recoloured_fork.create().unwrap();
+        restored_recoloured.calculate(&bars());
+        let purple = [156, 39, 176, 255];
+        assert_eq!(
+            drawn_levels(restored_recoloured.as_ref(), 2.0),
+            (
+                vec![
+                    (0.0, purple, 2.0, LineStyle::Solid),
+                    (0.5, purple, 2.0, LineStyle::Solid),
+                    (1.0, purple, 2.0, LineStyle::Solid),
+                ],
+                Some((false, purple, 2.0, LineStyle::Solid)),
+            )
+        );
 
         for name in ["Auto Fibonacci Retracement", "Auto Fibonacci Extension"] {
             let mut legacy = complete.clone();

@@ -473,6 +473,8 @@ fn apply_to_other_chart(
             tpo_blocks: source.tpo_blocks,
             tpo_statistics: source.tpo_statistics,
             tpo_statistics_rows: source.tpo_statistics_rows,
+            tpo_statistics_pane: source.tpo_statistics_pane,
+            tpo_statistics_pane_height: source.tpo_statistics_pane_height,
             tpo_colored_blocks: source.tpo_colored_blocks,
             tpo_block_colors: source.tpo_block_colors,
             tpo_block_color: source.tpo_block_color,

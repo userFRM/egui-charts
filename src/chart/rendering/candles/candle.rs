@@ -56,10 +56,13 @@ pub fn render_candle(
     }
 
     // Draw border if configured, inside the body so that it never widens the candle.
-    if colors.has_border() {
-        let border_color = own
-            .and_then(|own| own.border)
-            .unwrap_or_else(|| colors.border_color(rising));
+    let border_color = own
+        .and_then(|own| own.border)
+        .unwrap_or_else(|| colors.border_color(rising));
+    // A border in the colour of an opaque body paints nothing.
+    if colors.has_border()
+        && !(style.body_visible && border_color == body_color && body_color.is_opaque())
+    {
         context.painter.rect_stroke(
             body_rect,
             0.0,

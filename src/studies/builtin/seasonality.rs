@@ -5,7 +5,8 @@
 //! the month would close if it behaved like an average year.
 //!
 //! # Calculation
-//! The change of a month is `(close of its last bar / close of the last bar before it - 1) * 100`.
+//! The change of a month is `(close of its last bar - close of the last bar before it) / |close
+//! of the last bar before it| * 100`, so a month on negative prices keeps the sign of its move.
 //! For every bar of month `m` in year `y`, over the changes of month `m` in the complete years
 //! from the starting year to `y - 1`:
 //!
@@ -13,7 +14,7 @@
 //! - Standard deviation = sample standard deviation of the changes, dividing by one less than
 //!   their number; a single change has none
 //! - Months = number of changes
-//! - Expected = previous month's close * (1 + Average / 100)
+//! - Expected = previous month's close + |previous month's close| * Average / 100
 //!
 //! The values are constant within a month, so the Expected and Previous close lines draw a box
 //! over the month from the previous close to the projected close, filled in the positive
@@ -32,13 +33,16 @@
 //! A new study shows the heatmap in a pane of its own and keeps the Expected and Previous close
 //! lines and the boxes on the price chart; moved to the price pane, it draws everything there.
 //!
-//! Month and Average cells use the change's sign colour, increasing in opacity up to the
-//! cutoff. Positive cells use their distance from 50%; standard deviations have no sign tint.
+//! Month and Average cells use the change's sign colour, from 10% opacity at no change to 50% at
+//! the cutoff and beyond. Positive cells take the same ramp by their distance from 50%, in the
+//! Positive colour from 50% up and the Negative colour below it. Standard deviation cells are
+//! grey at 20% opacity. Older saved studies keep cells that run from transparent at no change to
+//! opaque at the cutoff, with untinted standard deviations.
 //!
 //! # Inputs
 //! Starting year defaults to 2015. Ignored months accepts comma-separated YYYY-MM entries,
 //! excluded from averages, deviations, percentages and projections and shown as Skipped.
-//! Positive colour and Negative colour, `#089981` and `#F23645` by default, set rising and
+//! Positive colour and Negative colour, `#089981` and `#F23745` by default, set rising and
 //! falling cells, price line segments and monthly boxes. Older saved historical bands keep
 //! their own Style tab colours.
 //! Colour intensity cutoff (%) defaults to 10. Show averages, Show standard deviation and
@@ -110,6 +114,9 @@ pub struct Seasonality {
     negative_color: Color32,
     /// The change, in percent, from which a cell or box takes its full colour.
     color_cutoff: f64,
+    /// Cells from transparent to opaque at the cutoff and untinted deviations, as saved
+    /// before the 10% to 50% ramp.
+    original_cells: bool,
     show_averages: bool,
     show_std_dev: bool,
     show_positive: bool,
@@ -172,8 +179,9 @@ impl Seasonality {
             projection_texts: Vec::new(),
             colors: [palette::UP, gray, gray, gray, gray],
             positive_color: palette::UP,
-            negative_color: palette::DOWN,
+            negative_color: Color32::from_rgb(242, 55, 69),
             color_cutoff: 10.0,
+            original_cells: false,
             show_averages: true,
             show_std_dev: true,
             show_positive: true,
@@ -220,6 +228,14 @@ fn month_end_index(data: &[Bar], end: chrono::DateTime<chrono::Utc>) -> f64 {
         (data[right].time - data[left].time).as_seconds_f64() / (right - left) as f64
     };
     right as f64 + (end - data[right].time).as_seconds_f64() / step
+}
+
+/// A month's change in percent from the previous month's close, divided by the close's
+/// magnitude so a month on negative prices keeps the sign of its move. A previous close of 0
+/// gives an infinite or undefined change, which the callers leave out.
+fn month_change(base: f64, last: f64) -> f64 {
+    // Same operations as `last / base - 1.0` for a positive close, so its values are unchanged.
+    (last / base.abs() - base.signum()) * 100.0
 }
 
 impl Default for Seasonality {
@@ -295,10 +311,11 @@ impl Indicator for Seasonality {
 
     crate::studies::inputs::study_inputs!(self;
         start_year: integer("Starting year", 0, 9999),
-        ignored_months: text("Ignored months"),
+        ignored_months: text("Ignored months", |text, _| ignored_months(text).map(drop)),
         positive_color: color("Positive colour"),
         negative_color: color("Negative colour"),
         color_cutoff: number("Colour intensity cutoff (%)", 0.01, f64::MAX),
+        original_cells: toggle("Original cell colours") if original_cells in Vec::new(),
         show_averages: toggle("Show averages"),
         show_std_dev: toggle("Show standard deviation"),
         show_positive: toggle("Show percent positive"),
@@ -386,7 +403,7 @@ impl Indicator for Seasonality {
                 }
                 let new_month = state.month.is_none_or(|(other, _)| other != key);
                 if let Some((done, last)) = state.month.filter(|(other, _)| *other != key) {
-                    let change = state.previous_close.map(|base| (last / base - 1.0) * 100.0);
+                    let change = state.previous_close.map(|base| month_change(base, last));
                     if let Some(change) =
                         change.filter(|c| c.is_finite() && done.0 >= self.start_year)
                     {
@@ -415,8 +432,13 @@ impl Indicator for Seasonality {
                             } else {
                                 f64::NAN
                             };
-                            state.row =
-                                [base * (1.0 + average / 100.0), base, average, deviation, n];
+                            state.row = [
+                                base * (1.0 + base.signum() * average / 100.0),
+                                base,
+                                average,
+                                deviation,
+                                n,
+                            ];
                         }
                     }
                 }
@@ -432,7 +454,7 @@ impl Indicator for Seasonality {
             .and_then(|((year, month), last)| {
                 state
                     .previous_close
-                    .map(|base| (last / base - 1.0) * 100.0)
+                    .map(|base| month_change(base, last))
                     .filter(|c| c.is_finite())
                     .map(|change| (month as usize, year, change))
             });
@@ -442,12 +464,18 @@ impl Indicator for Seasonality {
             .map(|&year| (year, [None; 12]))
             .collect();
         let fill = |value: f64, full: f64| {
+            let reached = (value.abs() / full).min(1.0);
+            let opacity = if self.original_cells {
+                reached
+            } else {
+                0.1 + 0.4 * reached
+            };
             (if value < 0.0 {
                 self.negative_color
             } else {
                 self.positive_color
             })
-            .gamma_multiply((value.abs() / full).min(1.0) as f32)
+            .gamma_multiply(opacity as f32)
         };
         let mut summaries = [Vec::new(), Vec::new(), Vec::new()];
         let mut summary_colors = [Vec::new(), Vec::new(), Vec::new()];
@@ -484,7 +512,8 @@ impl Indicator for Seasonality {
                 summary_colors[index].push(match (index, value) {
                     (_, None) => EMPTY_FILL,
                     (0, Some(value)) => fill(value, self.color_cutoff),
-                    (1, Some(_)) => Color32::TRANSPARENT,
+                    (1, Some(_)) if self.original_cells => Color32::TRANSPARENT,
+                    (1, Some(_)) => LABEL_FILL,
                     (_, Some(value)) => fill(value - 50.0, 50.0),
                 });
             }
@@ -755,7 +784,7 @@ mod tests {
         use crate::widget::{Chart, PaneId, test_frames};
 
         let mut close = 100.0;
-        let bars = (0..39)
+        let bars: Vec<Bar> = (0..39)
             .map(|i| {
                 let month = i % 12 + 1;
                 close *= if month % 2 == 1 { 1.06 } else { 0.97 };
@@ -770,7 +799,7 @@ mod tests {
                 )
             })
             .collect();
-        let mut chart = Chart::new(BarData::from_bars(bars));
+        let mut chart = Chart::new(BarData::from_bars(bars.clone()));
         let id = chart.add_indicator(Box::new(Seasonality::new()));
         let ctx = egui::Context::default();
         test_frames::shapes(&ctx, &mut chart, 0.0, Vec::new());
@@ -821,6 +850,16 @@ mod tests {
         );
         // Four years and three summary rows: 22 * (7 + 2) + 40.
         assert!((chart.pane_height(pane).unwrap() - 238.0).abs() < 0.5);
+        // A table fitted to its rows needs no more pane than that.
+        let mut fitted = Chart::new(BarData::from_bars(bars));
+        let mut fitted_study = Seasonality::new();
+        fitted_study
+            .set_input("table_height", InputValue::Number(0.0))
+            .unwrap();
+        let fitted_id = fitted.add_indicator(Box::new(fitted_study));
+        test_frames::shapes(&egui::Context::default(), &mut fitted, 0.0, Vec::new());
+        let fitted_pane = fitted.series_pane(fitted_id).unwrap();
+        assert!((fitted.pane_height(fitted_pane).unwrap() - 238.0).abs() < 0.5);
         assert_eq!(study.scale(), StudyScale::None);
         let mut options = chart.chart_options().clone();
         options.crosshair.mode = crate::config::CrosshairMode::Magnet;
@@ -900,7 +939,8 @@ mod tests {
     }
 
     /// User colours reach the cells, falling line and remaining-month box through settings,
-    /// and a template round trip retains them.
+    /// and a template round trip retains them. Cells run from 10% to 50% of their colour, while
+    /// saved studies keep theirs.
     #[test]
     fn seasonality_cells_take_the_change_colours_through_settings_and_templates() {
         let bars = heatmap_bars();
@@ -910,15 +950,17 @@ mod tests {
         let fills = &table.cell_colors;
         assert_eq!(fills.len(), table.rows.len());
         assert!(fills.iter().all(|row| row.len() == table.columns.len()));
-        assert_eq!(fills[1][1].to_array(), [8, 153, 129, 255]);
-        assert_eq!(fills[2][1].to_array(), [73, 16, 21, 77]);
-        assert_eq!(
-            fills[0][0],
-            Color32::from_rgba_unmultiplied(120, 123, 134, 51)
-        );
+        // January 2021 rose 12%, past the cutoff: half the positive colour. January 2022 fell
+        // 3%, three tenths of the cutoff: 0.1 + 0.4 * 0.3 = 22% of the negative colour.
+        assert_eq!(fills[1][1].to_array(), [4, 77, 65, 128]);
+        assert_eq!(fills[2][1].to_array(), [53, 12, 15, 56]);
+        // Both Marches rose, so 100% positive, 50 from 50%: half the positive colour.
+        assert_eq!(fills[6][3].to_array(), [4, 77, 65, 128]);
+        let grey = Color32::from_rgba_unmultiplied(120, 123, 134, 51);
+        assert_eq!(fills[0][0], grey);
         let empty = Color32::from_rgba_unmultiplied(120, 123, 134, 128);
         assert_eq!(fills[0][1], empty);
-        assert_eq!(fills[5][3], Color32::TRANSPARENT);
+        assert_eq!(fills[5][3], grey);
 
         assert_eq!(
             (table.position, table.width, table.height),
@@ -927,6 +969,10 @@ mod tests {
         for (id, value) in [
             ("start_year", InputValue::Integer(2015)),
             ("positive_color", InputValue::Color(palette::UP)),
+            (
+                "negative_color",
+                InputValue::Color(Color32::from_rgb(242, 55, 69)),
+            ),
         ] {
             assert_eq!(
                 study
@@ -967,8 +1013,9 @@ mod tests {
             );
             study.calculate(&bars);
             let table = study.table().unwrap();
-            assert_eq!(table.cell_colors[2][1].to_array(), [12, 29, 77, 77]);
-            assert_eq!(table.cell_colors[3][1], Color32::GOLD);
+            // January 2022 fell 3%, January 2023 rose 30%.
+            assert_eq!(table.cell_colors[2][1].to_array(), [9, 22, 56, 56]);
+            assert_eq!(table.cell_colors[3][1].to_array(), [128, 108, 0, 128]);
             assert_eq!(table.cell_colors[1][1], empty);
             assert_eq!(table.rows[1][1], StudyCell::Text("Skipped".into()));
             assert_eq!(study.plot_color(0, 4), Some(Color32::GOLD));
@@ -993,6 +1040,11 @@ mod tests {
             let mut restored = saved.create().unwrap();
             for _ in 0..2 {
                 restored.calculate(&bars[..8]);
+                // Saved cells keep their ramp: both Januaries rose 1%, a tenth of the cutoff,
+                // and their zero deviation has no tint.
+                let cells = &restored.table().unwrap().cell_colors;
+                assert_eq!(cells[3][1].to_array(), [1, 15, 13, 26]);
+                assert_eq!(cells[4][1], Color32::TRANSPARENT);
                 assert_eq!(restored.projections().len(), 1);
                 assert_eq!(restored.projections()[0].bars.start, 7.0);
                 assert_eq!(
@@ -1125,7 +1177,7 @@ mod tests {
             jan_sd: Some(16.522711641858304),
             mar_sd: Some(std::f64::consts::SQRT_2),
             skipped: false,
-            negative: [73, 16, 21, 77],
+            negative: [53, 12, 15, 56],
             projection: [2, 43, 36, 71],
         };
         let bars = heatmap_bars();
@@ -1169,7 +1221,7 @@ mod tests {
             },
             Case {
                 input: Some(("color_cutoff", InputValue::Number(30.0))),
-                negative: [24, 5, 7, 26],
+                negative: [34, 8, 10, 36],
                 projection: [1, 25, 21, 41],
                 ..defaults()
             },
@@ -1212,7 +1264,8 @@ mod tests {
             if case.skipped {
                 assert_eq!(table.rows[3][1], StudyCell::Text("Skipped".into()));
                 assert_eq!(table.rows[6][1], StudyCell::Percent(Some(50.0)));
-                assert_eq!(table.cell_colors[6][1], Color32::TRANSPARENT);
+                // No distance from 50%: a tenth of the positive colour.
+                assert_eq!(table.cell_colors[6][1].to_array(), [1, 15, 13, 26]);
             } else {
                 let StudyCell::Percent(Some(change)) = table.rows[3][1] else {
                     panic!("January change")
@@ -1330,6 +1383,26 @@ mod tests {
         let mut study = ConfiguredStudy::new(Box::new(Seasonality::new()));
         study.set_bar_clock(&crate::model::BarClock::new(crate::model::Timeframe::Day1));
         study.calculate(&bars);
+        let negative: Vec<_> = [
+            (2022, 12, 28, -100.0),
+            (2023, 1, 28, -90.0),
+            (2023, 2, 28, -100.0),
+            (2023, 12, 28, -100.0),
+            (2024, 1, 28, -90.0),
+            (2024, 2, 10, -100.0),
+        ]
+        .into_iter()
+        .map(|(y, m, d, c)| {
+            Bar::new(
+                Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap(),
+                c,
+                c,
+                c,
+                c,
+                1.0,
+            )
+        })
+        .collect();
         let unchanged: Vec<_> = [
             (2020, 12, 100.0),
             (2021, 1, 100.0),
@@ -1377,6 +1450,29 @@ mod tests {
                 ]
                 .as_slice(),
             ),
+            // A rise from -100 to -90 is +10% and a fall from -90 to -100 is -11.11%, for a
+            // complete month and for the month in progress.
+            (
+                &negative[..5],
+                [
+                    ("2023", 1, Some(10.0)),
+                    ("2023", 2, Some(-100.0 / 9.0)),
+                    ("2024", 1, Some(10.0)),
+                    ("Average", 1, Some(10.0)),
+                    ("Positive", 1, Some(100.0)),
+                    ("Positive", 2, Some(0.0)),
+                ]
+                .as_slice(),
+            ),
+            (
+                &negative[..],
+                [
+                    ("2024", 1, Some(10.0)),
+                    ("2024", 2, Some(-100.0 / 9.0)),
+                    ("Average", 2, Some(-100.0 / 9.0)),
+                ]
+                .as_slice(),
+            ),
         ] {
             study.calculate(data);
             let table = study.table().expect("Seasonality heatmap");
@@ -1399,6 +1495,22 @@ mod tests {
                     ),
                     None => assert_eq!(percent(label, month), None, "{label}"),
                 }
+            }
+        }
+        // Each box starts at the previous close and moves the way its caption reads.
+        let january: [(f64, f64, &str); 1] = [(-100.0, -90.0, "+10.00%")];
+        let february: [(f64, f64, &str); 2] =
+            [(-100.0, -90.0, "+10.00%"), (-90.0, -100.0, "-11.11%")];
+        for (data, boxes) in [
+            (&negative[..5], january.as_slice()),
+            (&negative[..], february.as_slice()),
+        ] {
+            study.calculate(data);
+            assert_eq!(study.projections().len(), boxes.len());
+            for (band, &(base, expected, caption)) in study.projections().iter().zip(boxes) {
+                assert!((band.top - expected.max(base)).abs() < 1e-9);
+                assert!((band.bottom - expected.min(base)).abs() < 1e-9);
+                assert_eq!(study.projection_text(band), Some(caption));
             }
         }
         study.calculate(&bars);
@@ -1462,7 +1574,7 @@ mod tests {
         monthly.calculate(&history[..4]);
         assert!(monthly.projections().is_empty());
         assert_eq!(monthly.projection_text(&stale), None);
-        // The average's sign is independent of the base price and price-box orientation.
+        // A positive average applied to a negative previous close projects above it.
         let mut negative_base = monthly_box_bars();
         for bar in &mut negative_base[3..] {
             bar.open = -bar.open;
@@ -1471,8 +1583,8 @@ mod tests {
             bar.close = -bar.close;
         }
         monthly.calculate(&negative_base);
-        assert_eq!(monthly.projections()[0].top, -200.0);
-        assert!((monthly.projections()[0].bottom + 202.0).abs() < 1e-9);
+        assert!((monthly.projections()[0].top + 198.0).abs() < 1e-9);
+        assert_eq!(monthly.projections()[0].bottom, -200.0);
         assert_eq!(
             monthly.projection_text(&monthly.projections()[0]),
             Some("+1.00%")

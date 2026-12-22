@@ -84,7 +84,10 @@ fn upgraded_study(
     let own = configured.map_or(study, crate::studies::ConfiguredStudy::declared_study);
     let builtin_source = configured
         .and_then(|study| study.builtin_source)
-        .unwrap_or_else(|| own.concrete::<crate::studies::WoodiesCCI>().is_some());
+        .unwrap_or_else(|| {
+            own.concrete::<crate::studies::WoodiesCCI>().is_some()
+                || own.concrete::<crate::studies::MassIndex>().is_some()
+        });
     let template = crate::studies::StudyTemplate {
         name: name.clone(),
         inputs,

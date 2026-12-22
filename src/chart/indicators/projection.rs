@@ -160,7 +160,7 @@ mod tests {
                     let color = if custom {
                         Color32::from_rgba_unmultiplied(255, 215, 0, 128)
                     } else if negative {
-                        palette::DOWN
+                        Color32::from_rgb(242, 55, 69)
                     } else {
                         palette::UP
                     };

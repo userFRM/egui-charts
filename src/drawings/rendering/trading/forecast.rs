@@ -26,7 +26,7 @@ impl Drawing {
         };
 
         let style = self.forecast_style();
-        self.draw_projection_main_line(painter, start, end, self.color32());
+        self.draw_projection_main_line(painter, self.color32());
         let anchor = style.anchor_color.map_or(self.color32(), |[r, g, b, a]| {
             Color32::from_rgba_unmultiplied(r, g, b, a)
         });
@@ -198,6 +198,7 @@ mod tests {
     fn forecast_cards_show_prices_dates_direction_and_outcome() {
         use crate::drawings::DrawingToolType;
         use crate::model::Instrument;
+        use crate::painting::point_to_segment_distance;
         use crate::theme::{Theme, apply_to_egui};
         use egui::{Pos2, Rect, Shape};
 
@@ -359,7 +360,31 @@ mod tests {
                         );
                     }
                 }
-                let lines: Vec<_> = output
+                let curves: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Path(path) if !path.closed => Some(&path.points),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(curves.len(), 1, "one curved connector");
+                let [start, end] = [drawing.points[0], drawing.points[1]];
+                assert_eq!((curves[0][0], *curves[0].last().unwrap()), (start, end));
+                // A quarter of the ellipse around (200, end.y) with radii 400 and 100, level at
+                // the start: at x = 200 + 400 cos t it is 100 sin t from the target's height,
+                // 80 px at x = 440 and 60 px at x = 520.
+                let rise = end.y < start.y;
+                for (x, y) in [(440.0, 280.0), (520.0, 260.0)] {
+                    let on_curve = Pos2::new(x, if rise { y } else { 600.0 - y });
+                    assert!(
+                        curves[0]
+                            .windows(2)
+                            .any(|w| point_to_segment_distance(on_curve, w[0], w[1]) < 0.5),
+                        "the curve passes {on_curve:?}"
+                    );
+                }
+                let wings: Vec<_> = output
                     .shapes
                     .iter()
                     .filter_map(|s| match s.shape {
@@ -367,13 +392,17 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                assert_eq!(lines.len(), 3, "line and two arrowhead wings");
-                let end = drawing.points[1];
-                let direction = (end - drawing.points[0]).normalized();
-                for wing in &lines[1..] {
+                assert_eq!(wings.len(), 2, "two arrowhead wings and no straight line");
+                // 12 px before the target, c = cos t solves 400² (1 - c)² + 100² (1 - c²) = 12²:
+                // c = 0.99315, so the curve is 400 (1 - c) = 2.739 px left of the target and
+                // 100 sin t = 11.683 px below or above it. The head points from there.
+                let from = Pos2::new(597.261, if rise { 211.683 } else { 388.317 });
+                let direction = (end - from).normalized();
+                for wing in &wings {
                     assert_eq!(wing[0], end);
                     assert!((wing[1].distance(end) - 12.0).abs() < 0.001);
-                    assert!((wing[1] - end).dot(direction) < 0.0);
+                    // Each wing is 0.4 rad off the reversed direction.
+                    assert!(((wing[1] - end).dot(direction) + 12.0 * 0.4f32.cos()).abs() < 0.01);
                 }
                 output.drop_without_applying_deltas();
             }

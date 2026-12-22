@@ -54,12 +54,14 @@ enum Accumulation {
 const EXTRAS: [&str; 3] = ["Orders", "Obs. chg", "Traded"];
 
 /// Where the ladder stands between frames.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Ladder {
     /// A tick of the middle row, until the ladder has a price to centre on.
     centre: Option<i64>,
-    /// Keeps the ladder where the user scrolled it instead of re-centring on the market.
+    /// Keeps the ladder where the user scrolled it instead of re-centring on the market. New
+    /// ladders start locked; a saved ladder without the field restores unlocked, as before.
+    #[serde(default)]
     locked: bool,
     /// Scrolled distance short of a whole row.
     #[serde(skip)]
@@ -94,6 +96,30 @@ pub(super) struct Ladder {
     /// trades with that stamp arrived after it, as executions often share a stamp. `None`, as in
     /// panels saved before it was kept, leaves out every trade with that stamp.
     reset_seen: Option<usize>,
+}
+
+impl Default for Ladder {
+    /// A new ladder is locked: its rows stay where they are as the market moves until Center,
+    /// Shift+Alt+C or unlocking returns it to the market.
+    fn default() -> Self {
+        Self {
+            centre: None,
+            locked: true,
+            scroll: 0.0,
+            details: false,
+            sizes: Default::default(),
+            changes: Default::default(),
+            observed: false,
+            selected: None,
+            level_menu: None,
+            columns: [false; 3],
+            profile: Profile::default(),
+            accumulation: Accumulation::default(),
+            ticks_per_row: 0,
+            reset_after: None,
+            reset_seen: None,
+        }
+    }
 }
 
 /// The volume traded in each of `rows` rows of `step` ticks, from the row `top` down. Sell
@@ -1196,43 +1222,55 @@ impl Ladder {
                             color,
                         );
                         let menu_id = id.with("menu");
-                        egui::Popup::menu(&tag_response).id(menu_id).show(|ui| {
-                            if group.len() > 1 {
-                                ui.label(l10n::text(ui.ctx(), "Choose an order to drag, edit or cancel"));
-                                for &(order, at, limit) in group {
-                                    let label = format!(
-                                        "{} {} @ {} · {}",
-                                        format_size(order.request.quantity - order.filled),
-                                        l10n::text(ui.ctx(), tag_of(order, limit)),
-                                        numbers.price(at),
-                                        order.id.0,
-                                    );
-                                    if ui
-                                        .selectable_label(order.id == working.id, label)
-                                        .clicked()
-                                    {
-                                        self.selected = Some(order.id.clone());
+                        // A lone order opens on a click; several, or an account that cannot modify
+                        // orders, keep the menu.
+                        let menu = group.len() > 1 || !market.capabilities.modify;
+                        if menu {
+                            egui::Popup::menu(&tag_response).id(menu_id).show(|ui| {
+                                if group.len() > 1 {
+                                    ui.label(l10n::text(ui.ctx(), "Choose an order to drag, edit or cancel"));
+                                    for &(order, at, limit) in group {
+                                        let label = format!(
+                                            "{} {} @ {} · {}",
+                                            format_size(order.request.quantity - order.filled),
+                                            l10n::text(ui.ctx(), tag_of(order, limit)),
+                                            numbers.price(at),
+                                            order.id.0,
+                                        );
+                                        if ui
+                                            .selectable_label(order.id == working.id, label)
+                                            .clicked()
+                                        {
+                                            self.selected = Some(order.id.clone());
+                                        }
                                     }
+                                    ui.separator();
                                 }
-                                ui.separator();
-                            }
-                            if ui.add_enabled(market.capabilities.modify, egui::Button::new(l10n::text(ui.ctx(), "Edit order")))
-                                .on_disabled_hover_text(l10n::text(ui.ctx(), "The account does not support modifying orders"))
-                                .clicked() {
-                                action = Some(Action::Edit(working.clone()));
-                            }
-                            if ui.button(l10n::text(ui.ctx(), "Cancel order")).clicked() {
-                                action = Some(Action::Confirm(Box::new(TradingLineAction::Cancel(working.clone()))));
-                            }
-                        });
-                        let hint = if market.capabilities.modify {
+                                if ui.add_enabled(market.capabilities.modify, egui::Button::new(l10n::text(ui.ctx(), "Edit order")))
+                                    .on_disabled_hover_text(l10n::text(ui.ctx(), "The account does not support modifying orders"))
+                                    .clicked() {
+                                    action = Some(Action::Edit(working.clone()));
+                                }
+                                if ui.button(l10n::text(ui.ctx(), "Cancel order")).clicked() {
+                                    action = Some(Action::Confirm(Box::new(TradingLineAction::Cancel(working.clone()))));
+                                }
+                            });
+                        }
+                        let hint = if !menu {
+                            "{0} {1} @ {2} {label} · {3}. Drag to move, click to edit, right-click to cancel."
+                        } else if market.capabilities.modify {
                             "{0} {1} @ {2} {label} · {3}. Drag to move, double-click to edit, right-click to cancel. {4} order(s) here; click for the menu"
                         } else {
                             "{0} {1} @ {2} {label} · {3}. The account does not support modifying orders; right-click to cancel. {4} order(s) here; click for the menu"
                         };
                         let tag_response = tag_response.on_hover_text(l10n::format_text(ui.ctx(), hint, &[("0", side.label().to_string()), ("1", numbers.quantity(working.request.quantity - working.filled, quantity_decimals)), ("2", numbers.price(at)), ("label", label.to_string()), ("3", working.id.0.to_string()), ("4", format!("{}", group.len()))]));
                         // A recent tab click can count a tag's double click as three clicks.
-                        if tag_response.double_clicked() || tag_response.triple_clicked() {
+                        let edit = if menu {
+                            tag_response.double_clicked() || tag_response.triple_clicked()
+                        } else {
+                            tag_response.clicked()
+                        };
+                        if edit {
                             egui::Popup::close_id(ui.ctx(), menu_id);
                             if market.capabilities.modify {
                                 action = Some(Action::Edit(working.clone()));
@@ -1514,6 +1552,7 @@ impl Ladder {
                     };
                     let mut options = crate::chart::TradingLineOptions::new(market.currency, tick);
                     options.tick_tiers = market.tick_tiers;
+                    options.pip_size = pip_size(market);
                     pnl_text(
                         &ctx,
                         market.pnl_unit,
@@ -1629,7 +1668,9 @@ impl Ladder {
                 }
             }
             field(&mut thirds[1], |ui| {
-                number(ui, "dom_quantity", quantity, quantity_decimals);
+                // No caption sits next to the field, so it carries its name itself.
+                number(ui, "dom_quantity", quantity, quantity_decimals)
+                    .accessible_name(l10n::text(ui.ctx(), "Quantity"));
             });
         });
 
@@ -1681,6 +1722,15 @@ impl Ladder {
         }
         action
     }
+}
+
+/// The price of one pip of the market's symbol: its pip value over the value of one price
+/// unit, which is the instrument's pip size unless the broker's rules set the pip value.
+pub(super) fn pip_size(market: &Market<'_>) -> Option<f64> {
+    market
+        .pip_value
+        .map(|value| value / market.rules.point_value)
+        .filter(|pip| pip.is_finite() && *pip > 0.0)
 }
 
 /// `label` centred in a bordered box the width of `ui`.
@@ -2162,6 +2212,166 @@ mod tests {
         assert!(labels.iter().any(|text| text == "17 | 2"), "{labels:?}");
     }
 
+    /// A recorded session declares, per symbol, the services its events supply, so the depth
+    /// panel and the volume footprint chart type stay offered during playback.
+    #[test]
+    fn recorded_replay_declares_the_services_its_events_supply() {
+        use crate::data::{MarketEvent, OrderEvent, ReplayDriver, ReplayEvent, RestingOrder};
+        use crate::model::{
+            BarData, ChartType, FeedService::*, Instrument, Level1Quote, OrderBook, OrderBookLevel,
+            Timeframe,
+        };
+        use crate::ui::top_toolbar::components::chart_type_selector::ChartTypeSelector;
+
+        struct Row {
+            symbol: &'static str,
+            services: &'static [crate::model::FeedService],
+            depth: bool,
+            footprint: bool,
+        }
+        let t0 = DateTime::<Utc>::UNIX_EPOCH;
+        let t1 = t0 + chrono::TimeDelta::seconds(1);
+        let level = |price, size| OrderBookLevel {
+            price,
+            size,
+            order_cnt: None,
+        };
+        let events = vec![
+            (
+                t0,
+                "A",
+                MarketEvent::DepthSnapshot {
+                    sequence: 1,
+                    book: OrderBook {
+                        ts: t0,
+                        symbol: "A".into(),
+                        bids: vec![level(99.0, 5.0)],
+                        asks: vec![level(101.0, 5.0)],
+                    },
+                },
+            ),
+            (
+                t0,
+                "D",
+                MarketEvent::OrderSnapshot {
+                    sequence: 1,
+                    orders: vec![RestingOrder::new(1, OrderSide::Buy, 20.0, 5.0)],
+                },
+            ),
+            (
+                t1,
+                "A",
+                MarketEvent::Trade(Tick::new(t1, 100.0, 2.0, Some(OrderSide::Buy)).with_id(1)),
+            ),
+            (
+                t1,
+                "B",
+                MarketEvent::Trade(Tick::new(t1, 50.0, 1.0, None).with_id(2)),
+            ),
+            (
+                t1,
+                "C",
+                MarketEvent::Quote(Level1Quote {
+                    ts: t1,
+                    symbol: "C".into(),
+                    bid: 9.0,
+                    bid_size: 1.0,
+                    ask: 11.0,
+                    ask_size: 1.0,
+                }),
+            ),
+            (
+                t1,
+                "D",
+                MarketEvent::Order {
+                    sequence: 2,
+                    event: OrderEvent::Execute {
+                        id: 1,
+                        size: 2.0,
+                        trade: Some(Tick::new(t1, 20.0, 2.0, Some(OrderSide::Sell))),
+                    },
+                },
+            ),
+        ];
+        let events = (events.into_iter().enumerate())
+            .map(|(seq, (time, symbol, event))| ReplayEvent::new(symbol, time, seq as u64, event))
+            .collect();
+        let mut instruments: Vec<_> = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|symbol| Instrument::new(symbol).with_tick_size(1.0))
+            .collect();
+        instruments.push(
+            Instrument::new("E")
+                .with_tick_size(1.0)
+                .with_services([News]),
+        );
+        let driver = std::sync::Arc::new(ReplayDriver::new(events, instruments).unwrap());
+        let ctx = egui::Context::default();
+        for row in [
+            Row {
+                symbol: "A",
+                services: &[LiveTrades, TradeSides, Depth, DepthHistory],
+                depth: true,
+                footprint: true,
+            },
+            Row {
+                symbol: "B",
+                services: &[LiveTrades],
+                depth: false,
+                footprint: true,
+            },
+            Row {
+                symbol: "C",
+                services: &[BestBidAsk],
+                depth: false,
+                footprint: false,
+            },
+            Row {
+                symbol: "D",
+                services: &[LiveTrades, TradeSides, Depth, DepthHistory, OrderDepth],
+                depth: true,
+                footprint: true,
+            },
+            Row {
+                symbol: "E",
+                services: &[],
+                depth: false,
+                footprint: false,
+            },
+        ] {
+            let symbol = row.symbol;
+            let mut chart = crate::widget::Chart::new(BarData::new());
+            chart.set_symbol(symbol);
+            chart.set_timeframe(Timeframe::Min1);
+            chart.set_market_replay(Some(driver.clone()));
+            for _ in 0..4 {
+                if chart.instrument().is_some_and(|i| i.services.is_some()) {
+                    break;
+                }
+                chart.pump(&ctx);
+            }
+            let services = chart.instrument().and_then(|i| i.services.clone());
+            assert_eq!(services.as_deref(), Some(row.services), "{symbol}");
+            assert_eq!(DepthPanel::is_available(&chart), row.depth, "{symbol}");
+            let mut selector = ChartTypeSelector::default();
+            selector.set_feed_capabilities(chart.feed_capabilities(), chart.instrument());
+            let offered = selector.offers(ChartType::VolumeFootprint);
+            assert_eq!(offered, row.footprint, "{symbol}");
+            if symbol == "A" {
+                let all = vec![
+                    LiveTrades,
+                    TradeSides,
+                    BestBidAsk,
+                    Depth,
+                    DepthHistory,
+                    OrderDepth,
+                ];
+                let declared = chart.feed_capabilities().and_then(|c| c.services.clone());
+                assert_eq!(declared, Some(all));
+            }
+        }
+    }
+
     /// Full prices, totals and paired quantities fit their grid cells, including in a narrow ticket.
     #[test]
     fn numeric_columns_fit_their_content_and_scroll_together() {
@@ -2469,10 +2679,12 @@ mod tests {
         ladder.reset_after = Some(at(3));
         assert_eq!(minutes(&ladder, 4, None), Vec::<i64>::new());
         assert_eq!(minutes(&ladder, 6, Some(at(1))), [4, 5]);
-        // A reset saved before it counted the trades at its stamp still leaves them all out.
-        let saved = r#"{"centre":null,"locked":false,"columns":[false,false,false],"profile":"Total","accumulation":"Manual","ticks_per_row":0,"reset_after":"2026-01-05T14:03:00Z"}"#;
+        // A reset saved before it counted the trades at its stamp still leaves them all out, and
+        // one saved without its lock restores unlocked.
+        let saved = r#"{"centre":null,"columns":[false,false,false],"profile":"Total","accumulation":"Manual","ticks_per_row":0,"reset_after":"2026-01-05T14:03:00Z"}"#;
         let saved: Ladder = serde_json::from_str(saved).unwrap();
         assert_eq!(minutes(&saved, 6, None), [4, 5]);
+        assert!(!saved.locked);
     }
 
     /// A Reset counts the executions that arrive after it with the timestamp of the last one before
@@ -2607,10 +2819,16 @@ mod tests {
                     ("cancel", false),
                     ("modify", true),
                     ("cancel", true),
+                    ("edit", true),
+                    ("double-click", true),
                 ] {
                     let ctx = egui::Context::default();
                     crate::theme::apply_to_egui(&ctx, &theme);
-                    let mut ladder = Ladder::default();
+                    // An unlocked ladder follows the market.
+                    let mut ladder = Ladder {
+                        locked: false,
+                        ..Default::default()
+                    };
                     let rules = TradingRules::new("ES");
                     let mut request =
                         OrderRequest::new("ES", OrderSide::Buy, 2.0, OrderType::Limit(99.5));
@@ -2749,6 +2967,40 @@ mod tests {
                         frame(vec![click(choice, true)], 100.0);
                         frame(vec![click(choice, false)], 100.0);
                         frame(vec![], 100.0);
+                        if gesture == "edit" {
+                            frame(vec![egui::Event::PointerMoved(start)], 100.0);
+                            frame(vec![click(start, true)], 100.0);
+                            frame(vec![click(start, false)], 100.0);
+                            let (_, menu) = frame(vec![], 100.0);
+                            let edit = menu["Edit order"];
+                            frame(vec![egui::Event::PointerMoved(edit)], 100.0);
+                            frame(vec![click(edit, true)], 100.0);
+                            assert_eq!(
+                                frame(vec![click(edit, false)], 100.0).0,
+                                Some(Action::Edit(working[1].clone())),
+                                "edit the chosen order at {width}"
+                            );
+                            continue;
+                        }
+                        if gesture == "double-click" {
+                            // Right after the choice a double click counts as three clicks, later as
+                            // two; both edit the chosen order.
+                            for wait in [0, 20] {
+                                for _ in 0..wait {
+                                    frame(vec![], 100.0);
+                                }
+                                frame(vec![egui::Event::PointerMoved(start)], 100.0);
+                                for pressed in [true, false, true] {
+                                    frame(vec![click(start, pressed)], 100.0);
+                                }
+                                assert_eq!(
+                                    frame(vec![click(start, false)], 100.0).0,
+                                    Some(Action::Edit(working[1].clone())),
+                                    "double-click {wait} frames after the choice at {width}"
+                                );
+                            }
+                            continue;
+                        }
                     }
                     let end = if gesture == "modify" {
                         pos2(start.x, labels["99.00"].y)
@@ -3498,18 +3750,19 @@ mod tests {
         }
     }
 
-    /// Center keeps the lock and neither steals another area's shortcut nor typed text.
+    /// A new ladder keeps its rows while the market moves; Center keeps the lock and neither steals
+    /// another area's shortcut nor typed text.
     #[test]
     fn ticket_ladder_centres_on_the_market_and_keeps_its_lock() {
         use crate::model::{Capabilities, TradingRules};
         let rules = TradingRules::new("ES");
-        let market = Market {
+        let market = |at: f64| Market {
             symbol: "ES",
             formatter: None,
             pip_value: None,
-            last: Some(100.0),
-            bid: Some(99.75),
-            ask: Some(100.25),
+            last: Some(at),
+            bid: Some(at - 0.25),
+            ask: Some(at + 0.25),
             tick: 0.25,
             tick_tiers: &[],
             decimals: 2,
@@ -3535,14 +3788,11 @@ mod tests {
             timezone: crate::scales::TimezoneMode::Utc,
         };
         for (over_ladder, focus_text, expected) in
-            [(true, false, 400), (false, false, 398), (true, true, 398)]
+            [(true, false, 800), (false, false, 398), (true, true, 398)]
         {
             let ctx = egui::Context::default();
-            let mut ladder = Ladder {
-                locked: true,
-                ..Default::default()
-            };
-            let frame = |ladder: &mut Ladder, focus_text, events| {
+            let mut ladder = Ladder::default();
+            let frame = |ladder: &mut Ladder, market: &Market<'_>, focus_text, events| {
                 ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
@@ -3572,7 +3822,7 @@ mod tests {
                                 ladder.draw(
                                     ui,
                                     "ES",
-                                    &market,
+                                    market,
                                     Some((&mut 1.0, &mut TimeInForce::Day)),
                                 );
                             },
@@ -3581,9 +3831,10 @@ mod tests {
                 )
                 .drop_without_applying_deltas();
             };
-            frame(&mut ladder, false, vec![]);
+            frame(&mut ladder, &market(100.0), false, vec![]);
             frame(
                 &mut ladder,
+                &market(100.0),
                 false,
                 vec![
                     egui::Event::PointerMoved(pos2(400.0, 300.0)),
@@ -3597,9 +3848,15 @@ mod tests {
                 ],
             );
             for _ in 0..60 {
-                frame(&mut ladder, false, vec![]);
+                frame(&mut ladder, &market(100.0), false, vec![]);
             }
             assert_eq!(ladder.centre, Some(398));
+            frame(&mut ladder, &market(200.0), false, vec![]);
+            assert_eq!(
+                ladder.centre,
+                Some(398),
+                "a new ladder keeps its rows as the market moves"
+            );
             let pointer = if over_ladder {
                 pos2(400.0, 300.0)
             } else {
@@ -3607,11 +3864,13 @@ mod tests {
             };
             frame(
                 &mut ladder,
+                &market(200.0),
                 focus_text,
                 vec![egui::Event::PointerMoved(pointer)],
             );
             frame(
                 &mut ladder,
+                &market(200.0),
                 false,
                 vec![egui::Event::Key {
                     key: egui::Key::C,
@@ -3629,31 +3888,40 @@ mod tests {
             assert!(ladder.locked);
         }
     }
-    /// Both position displays write the same money, tick or percentage result, including below zero.
+    /// Both position displays write the same money, pip, tick or percentage result, including
+    /// below zero, and write pips as ticks without a pip size.
     #[test]
     fn ladder_position_profit_follows_the_position_line_unit() {
-        use crate::chart::{PnlUnit, TradingLineOptions, render_trading_lines};
+        use crate::chart::PnlUnit::{self, Money, Percent, Pips, Ticks};
+        use crate::chart::{TradingLineOptions, render_trading_lines};
         use crate::model::{Capabilities, Position, TradingRules};
-        for (quantity, average, last, unit, broker_pnl, expected) in [
-            (2.0, 99.0, Some(100.0), PnlUnit::Money, None, "+2.00 USD"),
-            (2.0, 99.0, Some(100.0), PnlUnit::Ticks, None, "+4 ticks"),
-            (2.0, 99.0, Some(100.0), PnlUnit::Percent, None, "+1.01%"),
-            (-2.0, 99.0, Some(100.0), PnlUnit::Money, None, "-2.00 USD"),
-            (-2.0, 99.0, Some(100.0), PnlUnit::Ticks, None, "-4 ticks"),
-            (-2.0, 99.0, Some(100.0), PnlUnit::Percent, None, "-1.01%"),
-            (1.0, -10.0, Some(-9.0), PnlUnit::Money, None, "+1.00 USD"),
-            (1.0, -10.0, Some(-9.0), PnlUnit::Ticks, None, "+4 ticks"),
-            (1.0, -10.0, Some(-9.0), PnlUnit::Percent, None, "+10.00%"),
-            (1.0, 0.0, Some(0.25), PnlUnit::Percent, None, "-"),
+        let (es, fx, pips) = (0.25, 0.00001, Some(0.0001));
+        for (quantity, average, last, tick, pip, unit, broker_pnl, expected) in [
+            (2.0, 99.0, Some(100.0), es, None, Money, None, "+2.00 USD"),
+            (2.0, 99.0, Some(100.0), es, None, Ticks, None, "+4 ticks"),
+            (2.0, 99.0, Some(100.0), es, None, Percent, None, "+1.01%"),
+            (-2.0, 99.0, Some(100.0), es, None, Money, None, "-2.00 USD"),
+            (-2.0, 99.0, Some(100.0), es, None, Ticks, None, "-4 ticks"),
+            (-2.0, 99.0, Some(100.0), es, None, Percent, None, "-1.01%"),
+            (1.0, -10.0, Some(-9.0), es, None, Money, None, "+1.00 USD"),
+            (1.0, -10.0, Some(-9.0), es, None, Ticks, None, "+4 ticks"),
+            (1.0, -10.0, Some(-9.0), es, None, Percent, None, "+10.00%"),
+            (1.0, 0.0, Some(0.25), es, None, Percent, None, "-"),
             (
                 2.0,
                 99.0,
                 Some(100.0),
-                PnlUnit::Money,
+                es,
+                None,
+                Money,
                 Some(12.5),
                 "+12.50 USD",
             ),
-            (2.0, 99.0, None, PnlUnit::Ticks, Some(12.5), "+25 ticks"),
+            (2.0, 99.0, None, es, None, Ticks, Some(12.5), "+25 ticks"),
+            (1.0, 1.1, Some(1.101), fx, pips, Pips, None, "+10 pips"),
+            (-1.0, 1.1, Some(1.101), fx, pips, Pips, None, "-10 pips"),
+            (1.0, 1.1, Some(1.10105), fx, pips, Pips, None, "+10.5 pips"),
+            (2.0, 99.0, Some(100.0), es, None, Pips, None, "+4 ticks"),
         ] {
             let mut position = Position::new("ES", quantity, average);
             position.unrealized_pnl = broker_pnl;
@@ -3662,11 +3930,11 @@ mod tests {
             let market = Market {
                 symbol: "ES",
                 formatter: None,
-                pip_value: None,
+                pip_value: pip.map(|pip| pip * rules.point_value),
                 last,
                 bid: None,
                 ask: None,
-                tick: 0.25,
+                tick,
                 tick_tiers: &[],
                 decimals: 2,
                 currency: "USD",
@@ -3712,7 +3980,8 @@ mod tests {
                 chart.show(ui);
             })
             .drop_without_applying_deltas();
-            let mut options = TradingLineOptions::new("USD", 0.25);
+            let mut options = TradingLineOptions::new("USD", tick);
+            options.pip_size = pip;
             options.pnl = Some(unit);
             options.last_price = last;
             let line = labels(ctx.run_ui(input(), |ui| {
@@ -3733,7 +4002,7 @@ mod tests {
             let draw_ladder = |market: &Market<'_>| {
                 labels(ctx.run_ui(input(), |ui| {
                     Ladder {
-                        centre: Some((average / 0.25).round() as i64),
+                        centre: Some((average / tick).round() as i64),
                         ..Default::default()
                     }
                     .draw(
@@ -3757,9 +4026,12 @@ mod tests {
             });
             assert!(ladder.contains(&quantity.to_string()));
             assert!(!ladder.iter().any(|s| s.contains(" @ ") || s == "Flat"));
-            let pnl = ladder
-                .iter()
-                .find(|s| s.ends_with(" USD") || s.ends_with(" ticks") || s.ends_with('%'));
+            let pnl = ladder.iter().find(|s| {
+                s.ends_with(" USD")
+                    || s.ends_with(" ticks")
+                    || s.ends_with(" pips")
+                    || s.ends_with('%')
+            });
             assert_eq!(
                 pnl.map(String::as_str),
                 (unit == PnlUnit::Money && broker_pnl.is_some()).then_some(expected)

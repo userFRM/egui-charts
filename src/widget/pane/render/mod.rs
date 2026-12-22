@@ -416,6 +416,7 @@ impl Chart {
             if pane_id == main_pane {
                 continue;
             }
+            let mut pane_alt_click = false;
             #[cfg(feature = "drawings")]
             let eraser_mode = self.drawings.eraser_mode;
             #[cfg(not(feature = "drawings"))]
@@ -478,23 +479,7 @@ impl Chart {
                 .iter()
                 .map(|at| {
                     let item = &self.price_series[*at];
-                    let close = match self.readout_index {
-                        Some(bar) => self.series_close_at(item, bar),
-                        None => crate::model::last_with_value(&item.bars).map(|bar| bar.close),
-                    };
-                    (
-                        item.id,
-                        crate::widget::series::SeriesLegend::new(
-                            item,
-                            close,
-                            self.series_label_formatter(
-                                item.id,
-                                crate::scales::PriceScaleMode::Normal,
-                            ),
-                            self.series_map(item, panel_rect).price_precision(),
-                            self.series_map(item, panel_rect).thousands_sep(),
-                        ),
-                    )
+                    (item.id, self.series_legend(item, panel_rect))
                 })
                 .collect();
             let pane_plot = Rect::from_x_y_ranges(plot.x_range(), panel_rect.y_range());
@@ -742,6 +727,10 @@ impl Chart {
             #[cfg(feature = "drawings")]
             let mut marks = vec![None; if layered { members.len() } else { 0 }];
             let mut title_selected = false;
+            // The plot under a right click, with its bar and the value at the click on its scale.
+            // A title keeps its own menu over any plot beneath it, as it does for a left click.
+            let mut right_hit = None;
+            let mut title_right_clicked = false;
             for (paint_row, (entry, indicator, mut panel, legend_row_height, assignment)) in
                 panels.into_iter().enumerate()
             {
@@ -1131,6 +1120,41 @@ impl Chart {
                     if self.pane_collapse_click(ui.ctx()) {
                         pane_response.flags.remove(egui::response::Flags::CLICKED);
                     }
+                    // A non-main pane's own click response sits above `pane_plots`, so Alt clicks
+                    // on its plot column are resolved here for `ChartLayout` in both feature sets.
+                    let alt_click_hit = !collapsed
+                        && !control_clicked
+                        && self.layout_alt_click.is_some()
+                        && !self.zoom_mode_active
+                        && pane_response.clicked_by(egui::PointerButton::Primary)
+                        && pane_response
+                            .interact_pointer_pos()
+                            .is_some_and(|pos| chart_rect.contains(pos));
+                    #[cfg(feature = "drawings")]
+                    let row_alt_click = alt_click_hit
+                        && (self.cursor_modes.alt_clicked(&pane_response)
+                            || (!marking
+                                && !drawing_tool_active
+                                && self.drawings.dragging_handle.is_none()
+                                && self.drawings.text_editor.is_none()
+                                && self.drawings.curr_drawing.is_none()
+                                && ui.input(|i| {
+                                    i.pointer.primary_pressed()
+                                        && i.modifiers.alt
+                                        && !i.modifiers.ctrl
+                                        && !i.modifiers.command
+                                })));
+                    #[cfg(not(feature = "drawings"))]
+                    let row_alt_click = alt_click_hit
+                        && ui.input(|i| {
+                            i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command
+                        });
+                    if row_alt_click {
+                        self.layout_alt_click = Some(true);
+                        #[cfg(feature = "drawings")]
+                        self.cursor_modes.move_pointer(None);
+                        pane_alt_click = true;
+                    }
                     let mut pane_coords = coords.to_mapping(chart_rect, y_min, y_max);
                     pane_coords.price = member_map;
                     // Primitives are hit tested at the pointer, before the chart state is
@@ -1262,6 +1286,7 @@ impl Chart {
                         && !drawing_tool_active
                         && !eraser_mode
                         && !marking
+                        && !pane_alt_click
                         && let Some(click_pos) = pane_response.interact_pointer_pos()
                     {
                         // A title takes precedence over any plot beneath it, including later rows.
@@ -1284,6 +1309,39 @@ impl Chart {
                         #[cfg(feature = "drawings")]
                         {
                             pending_confetti = Some((chart_rect, click_pos));
+                        }
+                    }
+                    if !collapsed
+                        && pane_response.secondary_clicked()
+                        && let Some(click_pos) = pane_response.interact_pointer_pos()
+                    {
+                        if id.is_some() && header.contains(click_pos) {
+                            title_right_clicked = true;
+                            right_hit = None;
+                        } else if !title_right_clicked && let Some(element) = study_at(click_pos) {
+                            let (ChartElementId::Indicator(hit) | ChartElementId::Series(hit)) =
+                                element;
+                            // The value on the map the plot was hit on.
+                            let value = if let Some(item) =
+                                self.price_series.iter().find(|item| item.id == hit)
+                            {
+                                self.series_map(item, chart_rect).y_to_price(click_pos.y)
+                            } else if let Some(idx) =
+                                self.study_ids.iter().position(|study| *study == hit)
+                            {
+                                self.pane_study_mapping(
+                                    pane_id,
+                                    studies.indicators()[idx].as_ref(),
+                                    &pane_coords,
+                                )
+                                .y_to_price(click_pos.y)
+                            } else {
+                                drawing_map.y_to_price(click_pos.y)
+                            };
+                            let bar_idx = pane_coords
+                                .x_to_idx(click_pos.x)
+                                .min(self.state.shown().len().saturating_sub(1));
+                            right_hit = Some((element, bar_idx, value));
                         }
                     }
                     if !collapsed
@@ -1566,20 +1624,32 @@ impl Chart {
                     drawing_tool_active
                         || eraser_mode
                         || marking
+                        || pane_alt_click
                         || self.drawings.curr_drawing.is_some()
                         || self.drawings.dragging_handle.is_some()
                         || self.drawings.text_editor.is_some(),
                     self.drawings.selected_ids().collect::<Vec<_>>(),
                 );
                 #[cfg(not(feature = "drawings"))]
-                let drawing_gesture = false;
+                let drawing_gesture = pane_alt_click;
                 #[cfg(feature = "drawings")]
                 let drawing_hit = {
                     let history = self.history.start_drawing_action(&mut self.drawings);
                     let mut drawings = std::mem::take(&mut self.drawings);
                     let mut cursors = std::mem::take(&mut self.cursor_modes);
                     // A mark owns the primary gesture, as on the price pane.
-                    let drawing_response = cursors.drawing_response(&pane_response);
+                    let mut drawing_response = cursors.drawing_response(&pane_response);
+                    if pane_alt_click {
+                        use egui::response::Flags;
+                        drawing_response.flags.remove(
+                            Flags::CLICKED
+                                | Flags::FAKE_PRIMARY_CLICKED
+                                | Flags::DRAG_STARTED
+                                | Flags::DRAGGED
+                                | Flags::DRAG_STOPPED
+                                | Flags::IS_POINTER_BUTTON_DOWN_ON,
+                        );
+                    }
                     let timescale = self.state.time_scale().clone();
                     let painter = ui.painter().clone();
                     // Sampled once: inferred spacing sorts the gaps of the bars in view.
@@ -1693,7 +1763,7 @@ impl Chart {
                 if pane_response.double_clicked() && drawing_hit.is_none() && !drawing_gesture {
                     pending_pane_maximize = Some(pane_id);
                 }
-                if pane_response.clicked() && drawing_hit.is_some() && !marking {
+                if pane_response.clicked() && drawing_hit.is_some() && !marking && !pane_alt_click {
                     pending_pane_selection = None;
                     self.selection.deselect();
                 }
@@ -1715,6 +1785,15 @@ impl Chart {
                         crate::widget::RightClickTarget::Drawing {
                             drawing_id: id,
                             pos,
+                        }
+                    } else if let Some((element, bar_idx, price)) = right_hit {
+                        // A right click selects the plot whose menu it opens, as on the price pane.
+                        self.selection.select(element, Some(bar_idx));
+                        crate::widget::RightClickTarget::Element {
+                            id: element,
+                            bar_idx,
+                            pos,
+                            price,
                         }
                     } else {
                         crate::widget::RightClickTarget::Background {

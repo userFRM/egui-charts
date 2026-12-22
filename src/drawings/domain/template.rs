@@ -90,12 +90,12 @@ impl DrawingTemplate {
             } else {
                 drawing.text.clone()
             },
-            // Only the opacity: each picture keeps its own frame size.
+            // The template's opacity and angle: each picture keeps its own frame size.
             image: match (drawing.image, self.settings.image) {
                 (None, None) => None,
                 (own, template) => Some(crate::drawings::ImageConfig {
                     size: own.and_then(|image| image.size),
-                    opacity: template.map_or(255, |image| image.opacity),
+                    ..template.unwrap_or_default()
                 }),
             },
             ..self.settings.clone()

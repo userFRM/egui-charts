@@ -58,7 +58,7 @@ use egui::{Pos2, Rect, Vec2};
 #[cfg(feature = "ui")]
 pub(crate) use export::ColumnId;
 pub use export::{
-    ChartImage, DataColumn, DataExportOptions, DataTable, DataValues, ExportError,
+    ChartImage, DataColumn, DataExportOptions, DataTable, DataTimeFormat, DataValues, ExportError,
     ImageExportOptions, PixelDensity,
 };
 pub use feed::checkpoint::{
@@ -66,15 +66,13 @@ pub use feed::checkpoint::{
 };
 pub use pane::{IndicatorCoordParams, IndicatorPane, IndicatorPaneConfig, PaneInteraction};
 #[cfg(feature = "ui")]
-pub(crate) use readout::SeriesFingerprint;
+pub(crate) use readout::{SeriesFingerprint, TableFormat};
 use std::collections::BTreeMap;
 
 // Re-export from logic layer
 use pan_zoom::state;
 
 mod accessibility;
-#[cfg(feature = "drawings")]
-#[cfg_attr(docsrs, doc(cfg(feature = "drawings")))]
 mod alerts;
 #[cfg(feature = "drawings")]
 #[cfg_attr(docsrs, doc(cfg(feature = "drawings")))]
@@ -170,7 +168,7 @@ pub use layout::{SymbolDrawing, SymbolDrawings};
 pub(crate) mod sync;
 mod time_scale;
 use feed::FeedLink;
-pub use sync::VisibleTimeRange;
+pub use sync::{VisibleRangeMargin, VisibleTimeRange};
 #[cfg(feature = "drawings")]
 pub(crate) mod tool_interaction;
 
@@ -673,7 +671,10 @@ pub enum RightClickTarget {
         bar_idx: usize,
         /// Screen position of the click (menu anchor).
         pos: Pos2,
-        /// Price under the cursor at the click position.
+        /// Value under the cursor on the hit element's scale: an added series' own scale, a
+        /// study's own scale in a pane without the main series, and the main series' scale for
+        /// the main series, volume and the studies in its pane. A study's menu opened from its
+        /// legend carries the study's value at `bar_idx`.
         price: f64,
     },
     /// A drawing object was hit. The drawing is identified by its
@@ -801,15 +802,17 @@ impl Chart {
     }
 
     /// Sets the right margin in bars and moves to that margin when it changes. The move replaces
-    /// an animated scroll that has not finished, also one queued before the next frame.
+    /// a scroll that has not finished: an animation, also one queued before the next frame, a
+    /// coast, and a start index or time requested with [`Chart::set_start_idx`] or
+    /// [`Chart::scroll_to_time`] before it. A request made after it applies as usual.
     pub fn set_right_margin(&mut self, bars: f32) {
-        let options = &mut self.chart_options.time_scale;
+        let options = &self.chart_options.time_scale;
         if bars.is_finite()
             && bars >= 0.0
             && (options.right_offset != bars || options.right_offset_pixels.is_some())
         {
-            self.history.clear_view_restore();
-            self.scroll_animation = None;
+            self.cancel_view_motion();
+            let options = &mut self.chart_options.time_scale;
             options.right_offset = bars;
             options.right_offset_pixels = None;
             let scale = self.state.time_scale_mut();
@@ -977,7 +980,10 @@ impl Chart {
     ///
     /// Copies candlestick colors (bullish/bearish fill, border, wick) from the given
     /// [`SeriesSettings`] into the chart's [`ChartConfig`], and its scale mode and inversion into
-    /// the main price scale. Its price source becomes the own source of its chart type when that
+    /// the main price scale. Bars, Renko, Line Break, Kagi, Point and Figure, Range and Columns
+    /// draw in their own colours in `chart_type_params`, so these candle colours do not recolour
+    /// them, except styles saved before those colours, whose `Color32::PLACEHOLDER` draws the
+    /// candle body colours. Its price source becomes the own source of its chart type when that
     /// is a Line, Step line, Line with markers, Area or Baseline chart drawing another price;
     /// other chart types ignore it, and [`ChartConfig::price_source`] is left as it is.
     /// Settings of a Heikin-Ashi, hollow candles or volume candles chart keep their
@@ -987,8 +993,9 @@ impl Chart {
     /// are in the old mode's units. An ATR or percentage size whose method is unchanged keeps
     /// its resolved value. A changed TPO period length, profile period or its count drops the
     /// TPO merges and splits carried over from the chart, which were made for the old values;
-    /// [`Chart::set_chart_type_params`] sets them as given. Call this when the user changes
-    /// series appearance in a settings dialog.
+    /// [`Chart::set_chart_type_params`] sets them as given. A price line source in `settings`
+    /// becomes the main series' own; `None` keeps it. Call this when the user changes series
+    /// appearance in a settings dialog.
     pub fn apply_series_settings(&mut self, settings: &SeriesSettings) {
         let mut params = settings.chart_type_params.clone();
         params.drop_stale_tpo_edits(&self.chart_type_params);
@@ -1025,6 +1032,9 @@ impl Chart {
         self.config.show_price_line = settings.show_price_line;
         self.config.show_prev_close_line = settings.show_prev_close_line;
         self.main_series_style.alerts = settings.alerts;
+        if let Some(source) = settings.price_line_source {
+            self.main_series_style.price_line_source = source;
+        }
         self.apply_chart_type_params(params);
         if self.state.price_scale().options().mode != settings.price_scale_mode {
             self.state.price_scale_mut().reset();
@@ -1039,7 +1049,9 @@ impl Chart {
     /// Pass the result to `SeriesSettingsDialog::open`, then apply its accepted settings with
     /// [`Self::apply_series_settings`]. The active chart type selects the dialog's controls and
     /// where the candle colors are read from and written to; applying keeps the chart's type.
-    /// Its price source is the one the active chart type draws. Its `chart_alert_color` is the
+    /// Its `bullish_color` and `bearish_color` are the candle colours, also on chart types with
+    /// colours of their own. Its price source is the one the active chart type draws. Its price
+    /// line source is the main series' own. Its `chart_alert_color` is the
     /// default alert colour; set it to the host's chart-wide alert colour before opening the dialog.
     pub fn series_settings(&self) -> SeriesSettings {
         let mut settings = SeriesSettings {
@@ -1054,6 +1066,7 @@ impl Chart {
             price_source: self.main_price_source(),
             show_price_line: self.config.show_price_line,
             show_prev_close_line: self.config.show_prev_close_line,
+            price_line_source: Some(self.main_series_style.price_line_source),
             alerts: self.main_series_style.alerts,
             price_scale_mode: self.state.price_scale().options().mode,
             invert_scale: self.state.price_scale().options().invert_scale,
@@ -1164,7 +1177,9 @@ impl Chart {
     ///
     /// The view is kept: the bar spacing changes only when `time_scale.bar_spacing` changes or
     /// the new spacing bounds exclude it, and the chart scrolls only when `time_scale.right_offset`
-    /// or `right_offset_pixels` changes, which replaces an animated scroll that has not finished.
+    /// or `right_offset_pixels` changes, which replaces a scroll that has not finished (an
+    /// animation, a coast, a queued start index or time), or when the bar spacing changes at the
+    /// live edge, where the configured margin is kept: a margin in pixels keeps its pixels.
     /// A non-finite `bar_spacing`, `right_offset` or `right_offset_pixels` keeps its previous
     /// value, and a `kinetic_scroll.damping_coeff` outside `0.0..1.0`, a `min_scroll_speed` that
     /// is not a finite number above zero and a `max_scroll_speed` that is NaN or negative are
@@ -1191,19 +1206,24 @@ impl Chart {
         ) {
             let margin_changed = (new.right_offset, new.right_offset_pixels)
                 != (old.right_offset, old.right_offset_pixels);
-            if new.bar_spacing != old.bar_spacing || margin_changed {
+            let spacing_changed = new.bar_spacing != old.bar_spacing;
+            if spacing_changed || margin_changed {
                 self.history.clear_view_restore();
             }
-            // The move to the new margin replaces an animated scroll, even one not yet started.
+            // The move to the new margin replaces any pending or running scroll: an animation,
+            // even one not yet started, a coast, and a start index or time queued before the
+            // next frame.
             if margin_changed {
-                self.scroll_animation = None;
+                self.cancel_view_motion();
             }
             let scale = self.state.time_scale_mut();
+            // A view at the live edge stays there, at the configured margin for the new spacing.
+            let at_live_edge = scale.is_at_live_edge();
             let offset = scale.right_offset_precise();
-            let spacing = if new.bar_spacing == old.bar_spacing {
-                scale.bar_spacing()
-            } else {
+            let spacing = if spacing_changed {
                 new.bar_spacing
+            } else {
+                scale.bar_spacing()
             };
             scale.apply_options(
                 spacing,
@@ -1214,7 +1234,7 @@ impl Chart {
                 new.right_offset,
                 new.right_offset_pixels,
             );
-            if !margin_changed {
+            if !margin_changed && !at_live_edge {
                 scale.set_right_offset(offset);
             }
         }

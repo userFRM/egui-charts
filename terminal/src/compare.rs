@@ -7,7 +7,7 @@ use egui_charts::localization as l10n;
 use egui_charts::model::{ChartType, SeriesScale, SymbolType};
 use egui_charts::scales::PriceScaleMode;
 use egui_charts::services::{StoreKind, SymbolExpression, UserSettings};
-use egui_charts::studies::{StudyScale, StudyTemplateSet};
+use egui_charts::studies::StudyTemplateSet;
 use egui_charts::ui::Control;
 use egui_charts::ui::dialogs::templates::TemplateDialog;
 use egui_charts::ui::floating_replay_control::ReplayControlAction;
@@ -205,14 +205,7 @@ impl Terminal {
         let color = colors[count % colors.len()];
         let chart = self.chart_mut();
         let scale = match placement {
-            // The lowest additional scale id no series or study uses yet.
-            ComparePlacement::NewPriceScale => (1..).map(SeriesScale::Separate).find(|scale| {
-                chart.series_scale(SeriesId::MAIN) != Some(*scale)
-                    && !chart.series().any(|(_, series)| series.scale == *scale)
-                    && !chart
-                        .indicators()
-                        .any(|(_, study)| study.scale() == StudyScale::Shared(*scale))
-            }),
+            ComparePlacement::NewPriceScale => chart.next_separate_series_scale(None),
             ComparePlacement::NewPane => Some(SeriesScale::Right),
             _ => None,
         };
@@ -317,7 +310,8 @@ mod tests {
     use egui_charts::model::Instrument;
     use egui_charts::services::StoreKind;
     use egui_charts::studies::{
-        CustomIndicator, EMA, IndicatorFactory, IndicatorValue, InputValue, RSI, SMA, StudySource,
+        CustomIndicator, EMA, IndicatorFactory, IndicatorValue, InputValue, RSI, SMA, StudyScale,
+        StudySource,
     };
     use egui_charts::ui::top_toolbar::TopToolbarAction;
     use egui_charts::widget::PaneId;
@@ -467,6 +461,48 @@ mod tests {
                 .find(|(id, _)| *id == study)
                 .map(|(_, study)| study.scale()),
             Some(study_scale)
+        );
+    }
+
+    #[test]
+    fn new_comparison_price_scale_reserves_the_pane_axis_after_main_removal() {
+        use egui_charts::widget::PaneScale;
+
+        let mut terminal = terminal();
+        settle(&mut terminal);
+        let main_scale = SeriesScale::Separate(1);
+        let chart = terminal.chart_mut();
+        assert!(chart.set_series_scale(SeriesId::MAIN, main_scale));
+        let study = chart.add_indicator(Box::new(EMA::new(5)));
+        assert!(chart.set_indicator_scale(study, StudyScale::Main));
+        assert!(chart.remove_series(SeriesId::MAIN));
+        assert_eq!(chart.series_scale(SeriesId::MAIN), None);
+        let pane = chart.series_pane(study).expect("study stays in the pane");
+        settle(&mut terminal);
+
+        terminal.run(Action::Compare(CompareAction::AddSymbol(
+            "EURUSD".into(),
+            ComparePlacement::NewPriceScale,
+        )));
+        settle(&mut terminal);
+
+        let [(comparison, _)] = <[_; 1]>::try_from(compared(&terminal)).expect("one comparison");
+        let chart = terminal.chart_mut();
+        assert_eq!(chart.series_pane(comparison), Some(pane));
+        assert_eq!(
+            chart.series_scale(comparison),
+            Some(SeriesScale::Separate(2))
+        );
+        let axis = PaneScale::Named(main_scale);
+        let original_mode = chart.pane_scale(pane, axis).unwrap().options().mode;
+        chart
+            .series_price_scale_mut(comparison)
+            .unwrap()
+            .options_mut()
+            .mode = PriceScaleMode::Percentage;
+        assert_eq!(
+            chart.pane_scale(pane, axis).unwrap().options().mode,
+            original_mode
         );
     }
 

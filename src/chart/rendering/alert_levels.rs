@@ -5,6 +5,18 @@ use egui::{Color32, FontId, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::chart::coords::ChartMapping;
 use crate::model::{Alert, AlertCondition, AlertSource, AlertStatus};
+use crate::scales::TickGrid;
+
+/// Where the levels of one alert source are drawn.
+pub(crate) struct LevelPane<'a> {
+    /// Converts the source's values to y and back; its rect is the extent of that scale, the
+    /// volume band for an overlaid volume.
+    pub(crate) mapping: ChartMapping,
+    /// The plot rect of the pane: clip, hit areas, marker x and the line across the chart.
+    pub(crate) pane: Rect,
+    /// The study that paints the source; it formats volume and study labels.
+    pub(crate) study: Option<&'a dyn crate::studies::Indicator>,
+}
 
 /// Draw threshold markers and optional pane-wide lines, returning a replacement after a drag
 /// or a marker menu change. Submit it through the same service as panel edits so storage and undo
@@ -13,11 +25,45 @@ use crate::model::{Alert, AlertCondition, AlertSource, AlertStatus};
 /// Supply only alerts for this pane, resolving symbol or watchlist membership in the host.
 /// With `active_only` unset, triggered, disabled and expired alerts are drawn dimmed.
 /// Call after drawing the chart, then submit the result through the host's alerts service.
-/// Non-price sources require the host to resolve their own pane and coordinates.
+/// Draws price thresholds only; [`Chart::show_alert_levels`](crate::Chart::show_alert_levels) also
+/// draws volume and study thresholds in their panes.
 /// `format` supplies the instrument's precision and currency for labels.
+/// A dragged level keeps the pointer's price; the levels of
+/// [`Chart::show_alert_levels`](crate::Chart::show_alert_levels) move in steps of the instrument's
+/// tick or of their labels.
 pub fn render_alert_levels<'a>(
     ui: &mut Ui,
     mapping: &ChartMapping,
+    alerts: impl IntoIterator<Item = &'a Alert>,
+    color: Color32,
+    labels: bool,
+    active_only: bool,
+    format: impl Fn(f64) -> String,
+) -> Option<Alert> {
+    paint_alert_levels(
+        ui,
+        |_, source| {
+            (*source == AlertSource::Price).then(|| LevelPane {
+                mapping: mapping.clone(),
+                pane: mapping.rect,
+                study: None,
+            })
+        },
+        None,
+        alerts,
+        color,
+        labels,
+        active_only,
+        format,
+    )
+}
+
+pub(crate) fn paint_alert_levels<'s, 'a>(
+    ui: &mut Ui,
+    pane_of: impl Fn(&Alert, &AlertSource) -> Option<LevelPane<'s>>,
+    // Steps of a dragged level: price thresholds move by the instrument's valid prices, when
+    // given, and other levels by their labels; `None` keeps the pointer's value.
+    steps: Option<Option<TickGrid<'_>>>,
     alerts: impl IntoIterator<Item = &'a Alert>,
     color: Color32,
     labels: bool,
@@ -54,7 +100,6 @@ pub fn render_alert_levels<'a>(
     let dragged = ui.ctx().dragged_id();
     let started = ui.ctx().drag_started_id();
     let stopped = ui.ctx().drag_stopped_id();
-    let painter = ui.painter().with_clip_rect(mapping.rect);
     let now = Utc::now();
     for alert in alerts
         .into_iter()
@@ -74,9 +119,10 @@ pub fn render_alert_levels<'a>(
                 .map(|r| (&r.source, &r.condition)),
         );
         for (index, (source, condition)) in rules.enumerate() {
-            if *source != AlertSource::Price {
+            let Some(at) = pane_of(alert, source) else {
                 continue;
-            }
+            };
+            let painter = ui.painter().with_clip_rect(at.pane);
             let levels = match condition {
                 AlertCondition::EnteringChannel { lower, upper }
                 | AlertCondition::ExitingChannel { lower, upper }
@@ -101,18 +147,22 @@ pub fn render_alert_levels<'a>(
                     }
                     data.get_temp::<f64>(key).unwrap_or(level)
                 });
-                let y = mapping.price_to_y(staged);
-                if !y.is_finite() || !mapping.is_y_visible(y) {
+                let y = at.mapping.price_to_y(staged);
+                if !y.is_finite() || !at.mapping.is_y_visible(y) {
                     continue;
                 }
-                let marker_x = mapping.rect.right() - 12.0;
+                let marker_x = at.pane.right() - 12.0;
                 let unnamed = alert
                     .name
                     .is_empty()
                     .then(|| crate::localization::text(ui.ctx(), "Alert"));
+                let label = |value| {
+                    at.study
+                        .map_or_else(|| format(value), |study| study.format_value(value))
+                };
                 let caption = |value| {
                     let name = unnamed.as_deref().unwrap_or(&alert.name);
-                    format!("{name}  {}", format(value))
+                    format!("{name}  {}", label(value))
                 };
                 let mut galley = labels.then(|| {
                     painter.layout_no_wrap(
@@ -124,7 +174,7 @@ pub fn render_alert_levels<'a>(
                 let label_bounds = |y, size: egui::Vec2| {
                     Rect::from_min_size(
                         pos2(
-                            (marker_x - size.x - 16.0).max(mapping.rect.left()),
+                            (marker_x - size.x - 16.0).max(at.pane.left()),
                             y - size.y - 4.0,
                         ),
                         size + vec2(8.0, 2.0),
@@ -132,11 +182,11 @@ pub fn render_alert_levels<'a>(
                 };
                 let mut hit = Rect::from_min_max(
                     pos2(marker_x - 12.0, y - 9.0),
-                    pos2(mapping.rect.right(), y + 9.0),
+                    pos2(at.pane.right(), y + 9.0),
                 )
-                .intersect(mapping.rect);
+                .intersect(at.pane);
                 if let Some(galley) = &galley {
-                    hit = hit.union(label_bounds(y, galley.size()).intersect(mapping.rect));
+                    hit = hit.union(label_bounds(y, galley.size()).intersect(at.pane));
                 }
                 // A widget sensing both only starts dragging past the click distance, so they split.
                 // The click widgets go on top, or the drag widgets would hide them from hit tests.
@@ -144,10 +194,10 @@ pub fn render_alert_levels<'a>(
                 let mut menu = ui.interact(hit, key.with("menu"), Sense::click());
                 if alert.extend_line {
                     let line = Rect::from_min_max(
-                        pos2(mapping.rect.left(), y - 6.0),
-                        pos2(mapping.rect.right(), y + 6.0),
+                        pos2(at.pane.left(), y - 6.0),
+                        pos2(at.pane.right(), y + 6.0),
                     )
-                    .intersect(mapping.rect);
+                    .intersect(at.pane);
                     response |= ui.interact(line, key.with("line"), Sense::drag());
                     menu |= ui.interact(line, key.with("line_menu"), Sense::click());
                 }
@@ -187,10 +237,19 @@ pub fn render_alert_levels<'a>(
                     value = if moved == 0.0 {
                         level
                     } else {
-                        mapping.y_to_price(
-                            (mapping.price_to_y(level) + moved)
-                                .clamp(mapping.rect.top(), mapping.rect.bottom()),
-                        )
+                        let raw = at.mapping.y_to_price(
+                            (at.mapping.price_to_y(level) + moved)
+                                .clamp(at.mapping.rect.top(), at.mapping.rect.bottom()),
+                        );
+                        match steps {
+                            Some(tick) => snap_level(
+                                raw,
+                                tick.filter(|_| *source == AlertSource::Price),
+                                label,
+                                |value| at.mapping.is_y_visible(at.mapping.price_to_y(value)),
+                            ),
+                            None => raw,
+                        }
                     };
                     if value.is_finite() {
                         ui.ctx().data_mut(|data| data.insert_temp(key, value));
@@ -230,9 +289,9 @@ pub fn render_alert_levels<'a>(
                         }
                     }
                 }
-                let y = mapping.price_to_y(value);
+                let y = at.mapping.price_to_y(value);
                 if alert.extend_line {
-                    painter.hline(mapping.rect.x_range(), y, Stroke::new(1.0, color));
+                    painter.hline(at.pane.x_range(), y, Stroke::new(1.0, color));
                 }
                 let blinking = blinks(alert, now);
                 let marker_color = if blinking {
@@ -304,6 +363,47 @@ fn blinks(alert: &Alert, now: DateTime<Utc>) -> bool {
         && alert
             .last_triggered_at
             .is_some_and(|fired| (0..60).contains(&(now - fired).num_seconds()))
+}
+
+/// The level a drag to `value` stores: the nearest valid price of `tick`, else the roundest
+/// whole multiple of a power of ten, from 10^15 down to 10^-12, whose label reads as `value`'s,
+/// so the stored level reads exactly as its label. Without such a multiple, or with an empty
+/// label, `value` is kept. A level that `shown` puts off the scale takes the value one step back
+/// towards `value`, a tick or the finest power of ten that changes the label, so a drag to the
+/// edge stays visible; when that is off the scale too, the nearest is kept.
+fn snap_level(
+    value: f64,
+    tick: Option<TickGrid<'_>>,
+    label: impl Fn(f64) -> String,
+    shown: impl Fn(f64) -> bool,
+) -> f64 {
+    let powers = || (-12..=15).map(|exp| TickGrid::new(10f64.powi(exp), &[]));
+    let near = match tick {
+        Some(tick) => tick.snap(value),
+        None => {
+            let text = label(value);
+            powers()
+                .rev()
+                .map(|grid| grid.snap(value))
+                .find(|near| !text.is_empty() && label(*near) == text)
+                .unwrap_or(value)
+        }
+    };
+    if shown(near) {
+        return near;
+    }
+    let toward = if near > value { -1.0 } else { 1.0 };
+    let back = match tick {
+        Some(tick) => tick.offset(near, toward),
+        None => {
+            let text = label(near);
+            powers()
+                .map(|grid| grid.offset(near, toward))
+                .find(|back| label(*back) != text)
+                .unwrap_or(near)
+        }
+    };
+    if shown(back) { back } else { near }
 }
 
 #[cfg(test)]
@@ -740,6 +840,115 @@ mod tests {
             let moved = changed.and_then(|alert| alert.condition.level());
             assert_eq!(moved.map(|v| (v * 10.0).round() / 10.0), level, "{case}");
             assert_eq!(egui::Popup::is_any_open(&ctx), menu, "{case}");
+        }
+    }
+
+    #[test]
+    fn dragged_levels_step_by_the_tick_or_the_label() {
+        use AlertCondition::{Above, Crossing, EnteringChannel};
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(400.0, 200.0));
+        // y = 20 + (110 - price) * 10: 100 sits at y = 120, 105 at 70 and 95 at 170.
+        let mapping = ChartMapping::new(
+            rect,
+            6.0,
+            0,
+            0,
+            0.0,
+            PriceMap::new(
+                PriceTransform::default(),
+                PriceRange::new(90.0, 110.0),
+                rect.top(),
+                rect.bottom(),
+                false,
+            ),
+        );
+        let channel = |upper| EnteringChannel { lower: 95.0, upper };
+        // The tick, the alert's condition and additional crossing level, the pointer's press and
+        // end y, the condition it saves and the label while dragging. The pointer moves the level
+        // by its travel: 33.3 points up add 3.333.
+        #[rustfmt::skip]
+        let rows = [
+            (Some(0.01), Above(100.0), None, 120.0, 86.7, Some(Above(103.33)), "103.33"),
+            (Some(0.25), Above(100.0), None, 120.0, 86.7, Some(Above(103.25)), "103.25"),
+            (None, Above(100.0), None, 120.0, 86.7, Some(Above(103.33)), "103.33"),
+            (Some(0.25), channel(105.0), None, 70.0, 36.7, Some(channel(108.25)), "108.25"),
+            (Some(0.25), Above(100.0), Some(95.0), 170.0, 136.7, Some(Crossing(98.25)), "98.25"),
+            // Past the top, 110.1 would leave the scale, so the level stays one tick inside.
+            (Some(0.3), Above(100.0), None, 120.0, 0.0, Some(Above(109.8)), "109.80"),
+            // 99.9 snaps back onto the stored level.
+            (Some(0.25), Above(100.0), None, 120.0, 121.0, None, "100.00"),
+        ];
+        for (tick, condition, additional, from, to, saved, label) in rows {
+            let ctx = egui::Context::default();
+            let mut alert = Alert::new("SYM", condition.clone());
+            alert.id = Some(AlertId("1".into()));
+            alert.additional_conditions = additional
+                .map(|level| crate::model::AlertRule::new(AlertSource::Price, Crossing(level)))
+                .into_iter()
+                .collect();
+            let (start, end) = (pos2(408.0, from), pos2(408.0, to));
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let steps = [
+                vec![egui::Event::PointerMoved(start)],
+                vec![press(start, true)],
+                vec![egui::Event::PointerMoved(end)],
+                vec![press(end, false)],
+                vec![],
+            ];
+            let case = format!("tick {tick:?}, {condition:?} from {from} to {to}");
+            let mut changed = None;
+            for (step, events) in steps.into_iter().enumerate() {
+                let input = egui::RawInput {
+                    time: Some(step as f64 * 0.05),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    changed = changed.take().or(paint_alert_levels(
+                        ui,
+                        |_, source| {
+                            (*source == AlertSource::Price).then(|| LevelPane {
+                                mapping: mapping.clone(),
+                                pane: mapping.rect,
+                                study: None,
+                            })
+                        },
+                        Some(tick.map(|tick| TickGrid::new(tick, &[]))),
+                        [&alert],
+                        Color32::GOLD,
+                        true,
+                        false,
+                        |p| format!("{p:.2}"),
+                    ));
+                });
+                let shapes = std::mem::take(&mut output.shapes);
+                output.drop_without_applying_deltas();
+                if step == 2 {
+                    let text = format!("Alert  {label}");
+                    let shown = shapes.iter().any(
+                        |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == text),
+                    );
+                    assert!(shown, "{case}: no {text:?} while dragging");
+                }
+            }
+            let rules = changed.map(|alert| {
+                let first = alert
+                    .additional_conditions
+                    .first()
+                    .map(|rule| rule.condition.clone());
+                (alert.condition, first)
+            });
+            // The drag moves the additional condition where there is one, else the main one.
+            let expected = saved.map(|saved| match additional {
+                Some(_) => (condition, Some(saved)),
+                None => (saved, None),
+            });
+            assert_eq!(rules, expected, "{case}");
         }
     }
 }

@@ -155,6 +155,73 @@ mod tests {
         );
     }
 
+    /// Each RSI shading has its own row in the Style tab.
+    #[test]
+    fn rsi_shading_is_editable_in_the_style_tab() {
+        use egui::Color32;
+
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        *app.chart = Chart::new(BarData::new());
+        app.chart.set_data(
+            SeriesId::MAIN,
+            (0..30)
+                .map(|i| {
+                    let close = 100.0 + (i % 7) as f64;
+                    Bar::new(
+                        chrono::DateTime::from_timestamp(i * 60, 0).unwrap(),
+                        close,
+                        close,
+                        close,
+                        close,
+                        1.0,
+                    )
+                })
+                .collect(),
+        );
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .allow_missing_glyphs()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(5);
+        press(&mut h, "Indicators");
+        h.get_by_role(Role::TextInput)
+            .type_text("Relative Strength Index");
+        h.run_steps(5);
+        h.get_by_label("Relative Strength Index").click();
+        h.run_steps(5);
+        for _ in 0..2 {
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+        }
+        open_settings(&mut h);
+        press(&mut h, "Style");
+        assert!(h.query_by_label("Oversold gradient fill").is_some());
+        press(&mut h, "Overbought gradient fill");
+        press(&mut h, "Apply");
+        let (_, rsi) = (h.state().chart.indicators())
+            .find(|(_, study)| study.name() == "RSI")
+            .unwrap();
+        let shown: Vec<_> = (rsi.settings().gradients.iter())
+            .map(|fill| fill.visible)
+            .collect();
+        assert_eq!(shown, [false, true]);
+        assert_eq!(
+            rsi.gradients()[1].colors,
+            [Color32::TRANSPARENT, Color32::from_rgb(242, 54, 69)]
+        );
+    }
+
     #[test]
     fn bbw_controls_and_readouts_are_reachable() {
         use egui_charts::scales::CustomPriceFormatter;
@@ -329,10 +396,93 @@ mod tests {
         }
     }
 
-    /// Indicators adds the flag and triple studies, whose legend opens their settings with the
-    /// inputs and path styles of their current rules, in both themes and a narrow window: Cancel
-    /// and Reset inputs drop edits, and Apply brings the inputs and the path's visibility to the
-    /// chart.
+    #[test]
+    fn klinger_method_is_reachable() {
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        app.theme = theme.clone();
+        *app.chart = Chart::new(BarData::new());
+        app.chart.set_data(
+            SeriesId::MAIN,
+            [2.0, 4.0, 2.0, 4.0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, close)| {
+                    Bar::new(
+                        chrono::DateTime::from_timestamp(i as i64 * 60, 0).unwrap(),
+                        close,
+                        close,
+                        close,
+                        close,
+                        1.0,
+                    )
+                })
+                .collect(),
+        );
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .allow_missing_glyphs()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        egui_charts::theme::apply_to_egui(&h.ctx, &theme);
+        let ctx = h.ctx.clone();
+        h.state_mut().chart.set_theme(&ctx, &theme);
+        h.run_steps(5);
+        press(&mut h, "Indicators");
+        h.get_by_role(Role::TextInput).type_text("Klinger");
+        h.run_steps(5);
+        h.get_by_label("Klinger Volume Oscillator").click();
+        h.run_steps(5);
+        for _ in 0..2 {
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+        }
+        let id = h
+            .state()
+            .chart
+            .indicators()
+            .find(|(_, s)| s.name() == "Klinger")
+            .unwrap()
+            .0;
+        let method = |h: &DemoHarness| {
+            h.state()
+                .chart
+                .indicators()
+                .find(|(at, _)| *at == id)
+                .unwrap()
+                .1
+                .inputs()
+                .into_iter()
+                .find(|i| i.id == "volume_method")
+                .unwrap()
+                .value
+        };
+        assert_eq!(method(&h), InputValue::Choice(0));
+        assert_eq!(h.state().chart.indicator_inputs(id), Some("34 55 13"));
+        open_settings(&mut h);
+        h.get_by_role_and_label(Role::ComboBox, "Method").click();
+        h.run_steps(3);
+        h.get_by_label("Volume force").click();
+        h.run_steps(3);
+        press(&mut h, "Apply");
+        assert_eq!(method(&h), InputValue::Choice(1));
+        assert_eq!(h.state().chart.indicator_inputs(id), Some("34 55 13"));
+    }
+
+    /// Indicators adds the flag, triple and double top studies, whose legend opens their settings
+    /// with the inputs and path styles of their current rules, in both themes and a narrow window:
+    /// Cancel and Reset inputs drop edits, and Apply brings the inputs and the path's visibility
+    /// to the chart.
     #[test]
     fn chart_pattern_controls_are_reachable() {
         use eframe::App;
@@ -364,6 +514,14 @@ mod tests {
                     ),
                 ],
                 None,
+            ),
+            (
+                "Double Top",
+                [
+                    ("Trend height %", "trend_height", 70.0),
+                    ("Depth %", "depth", 4.0),
+                ],
+                Some(("In Progress", "in_progress")),
             ),
         ];
         for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
@@ -476,6 +634,157 @@ mod tests {
                         assert_eq!(value(&h, id), InputValue::Toggle(false), "{name} {id}");
                     }
                     assert!(!path_shown(&h), "{name} Price line");
+                }
+            }
+        }
+    }
+
+    /// Indicators adds Spinning Top Black and Three White Soldiers - Bullish, whose settings check
+    /// Keep only the 50 latest labels, Wait for ATR(30) before labelling and, for the formation of
+    /// three candles only, Consecutive candles only, in both themes and a narrow window: Cancel
+    /// keeps them on, and Apply with all of them unchecked labels every detection.
+    #[test]
+    fn single_pattern_choices_apply_in_the_demo_dialog() {
+        use eframe::App;
+        use egui::accesskit::Toggled;
+        use egui_kittest::kittest::NodeT as _;
+        // Seventy cycles of a Spinning Top Black and three white soldiers; a whitespace bar splits
+        // the last soldiers.
+        let mut candles = Vec::new();
+        for cycle in 0..70 {
+            candles.push(Some((100.5, 102.0, 98.0, 100.0)));
+            candles.push(Some((100.0, 102.0, 99.5, 102.0)));
+            if cycle == 69 {
+                candles.push(None);
+            }
+            candles.push(Some((101.0, 103.0, 100.5, 103.0)));
+            candles.push(Some((102.0, 104.0, 101.5, 104.0)));
+        }
+        let bars: Vec<Bar> = candles
+            .into_iter()
+            .zip(0..)
+            .map(|(candle, i)| {
+                let time = chrono::DateTime::from_timestamp(i * 60, 0).unwrap();
+                candle.map_or_else(
+                    || Bar::whitespace(time),
+                    |(open, high, low, close)| Bar::new(time, open, high, low, close, 1.0),
+                )
+            })
+            .collect();
+        let window = ("Keep only the 50 latest labels", "recent_labels");
+        let ready = ("Wait for ATR(30) before labelling", "atr_ready");
+        let consecutive = ("Consecutive candles only", "consecutive_candles");
+        // A study, its choices, the bars it labels while they are on (the 50 latest detections
+        // after ATR(30), on consecutive candles) and every detection, labelled once they are off.
+        let studies: [(&str, Vec<(&str, &str)>, Vec<usize>, Vec<usize>); 2] = [
+            (
+                "Spinning Top Black",
+                vec![window, ready],
+                (20..70).map(|i| 4 * i).collect(),
+                (0..70).map(|i| 4 * i).collect(),
+            ),
+            (
+                "Three White Soldiers - Bullish",
+                vec![window, ready, consecutive],
+                (19..69).map(|i| 4 * i + 3).collect(),
+                (0..69).map(|i| 4 * i + 3).chain([280]).collect(),
+            ),
+        ];
+        for size in [egui::vec2(1440.0, 900.0), egui::vec2(480.0, 640.0)] {
+            for theme in [Theme::light(), Theme::dark()] {
+                for (name, choices, limited, all) in &studies {
+                    let ctx = egui::Context::default();
+                    let mut app = DemoApp::new_at(
+                        &eframe::CreationContext::_new_kittest(ctx),
+                        "2026-11-18T15:30:00Z".parse().unwrap(),
+                        true,
+                    );
+                    app.theme = theme.clone();
+                    *app.chart = Chart::new(BarData::new());
+                    app.chart.set_data(SeriesId::MAIN, bars.clone());
+                    let mut h = Harness::builder()
+                        .with_size(size)
+                        .allow_missing_glyphs()
+                        .with_context_setup(egui_extras::install_image_loaders)
+                        .build_ui_state(
+                            |ui, app: &mut Box<DemoApp>| {
+                                app.ui(ui, &mut eframe::Frame::_new_kittest());
+                            },
+                            app,
+                        );
+                    egui_charts::theme::apply_to_egui(&h.ctx, &theme);
+                    let ctx = h.ctx.clone();
+                    h.state_mut().chart.set_theme(&ctx, &theme);
+                    h.run_steps(5);
+                    press(&mut h, "Indicators");
+                    h.get_by_role(Role::TextInput).type_text(name);
+                    h.run_steps(5);
+                    h.get_by_label(name).click();
+                    h.run_steps(5);
+                    let id = h
+                        .state()
+                        .chart
+                        .indicators()
+                        .find(|(_, study)| study.name() == *name)
+                        .unwrap_or_else(|| panic!("{name} was not added from Indicators"))
+                        .0;
+                    // Escape first clears the query, then closes the browser.
+                    for _ in 0..2 {
+                        h.key_press(egui::Key::Escape);
+                        h.run_steps(3);
+                    }
+                    // The values of the study's choices and the bars its marks label.
+                    let state = |h: &DemoHarness| {
+                        let (_, study) = h
+                            .state()
+                            .chart
+                            .indicators()
+                            .find(|(at, _)| *at == id)
+                            .unwrap();
+                        let inputs = study.inputs();
+                        let values: Vec<_> = choices
+                            .iter()
+                            .map(|(_, input)| {
+                                inputs
+                                    .iter()
+                                    .find(|i| i.id == *input)
+                                    .unwrap()
+                                    .value
+                                    .clone()
+                            })
+                            .collect();
+                        let labelled: Vec<_> = (0..bars.len())
+                            .filter(|&bar| study.plot_text(0, bar).is_some())
+                            .collect();
+                        (values, labelled)
+                    };
+                    let on = vec![InputValue::Toggle(true); choices.len()];
+                    assert_eq!(state(&h), (on.clone(), limited.clone()), "{name} new");
+
+                    open_settings(&mut h);
+                    assert_eq!(
+                        h.query_by_label(consecutive.0).is_some(),
+                        choices.contains(&consecutive),
+                        "{name}"
+                    );
+                    for (label, _) in choices {
+                        assert_eq!(
+                            h.get_by_label(label).accesskit_node().toggled(),
+                            Some(Toggled::True),
+                            "{name} {label}"
+                        );
+                        press(&mut h, label);
+                    }
+                    press(&mut h, "Cancel");
+                    assert_eq!(state(&h), (on, limited.clone()), "{name} Cancel");
+
+                    open_settings(&mut h);
+                    for (label, _) in choices {
+                        press(&mut h, label);
+                    }
+                    press(&mut h, "Apply");
+                    let off = vec![InputValue::Toggle(false); choices.len()];
+                    assert_eq!(state(&h), (off, all.clone()), "{name} Apply");
                 }
             }
         }

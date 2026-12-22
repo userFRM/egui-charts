@@ -70,7 +70,8 @@ pub(crate) fn build(script: &Script) -> CustomIndicator {
                 })
                 .collect(),
         )
-        .with_resume(ScriptState::new(script));
+        .with_resume(ScriptState::new(script))
+        .with_definition(script.compiled.source.clone());
     if let Some(format) = spec.display.format {
         study = study.with_value_format(format);
     }

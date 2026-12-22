@@ -4,7 +4,7 @@
 //! `reference/expected.txt` holds one line per compared output line: the row name, the line index and one
 //! token per fixture bar, `-` where the study has no value. The values were computed once in exact
 //! rational arithmetic, with square roots to 40 digits, from the published definitions (Wilder 1978
-//! for RSI, ATR, the directional indicators, the Commodity Selection Index and Parabolic SAR; Appel for MACD, PPO and
+//! for RSI, ATR, the directional indicators, and the Commodity Selection Index; Appel for MACD, PPO and
 //! the Percentage Volume Oscillator; Bollinger; Lambert
 //! 1980 for CCI; Quong and Soudack for MFI; Chande 1995 for Aroon; Hull; Chaikin; Lane; Williams;
 //! Donchian; Hosoda; ordinary least squares; population standard deviation; Granville for OBV;
@@ -13,12 +13,15 @@
 //! Choppiness Index; Hutson for TRIX; Dorsey for the Mass Index; Chande for the Chande Momentum Oscillator;
 //! Coppock) on the same fixture, and rounded to 12 significant digits. Volume signs use exact integer comparisons; the
 //! volatility rows use decimal logarithms at 50-digit precision. Calendar-window rows are
-//! hand-calculated over an inclusive 364-day window.
+//! hand-calculated over an inclusive 364-day window for 52W HL% and over one calendar year of
+//! dates, the same date a year earlier included, for 52 Week High/Low.
 //!
 //! The rows of later studies come from these definitions, in the same arithmetic:
 //!
 //! - Bill Williams for the Accelerator Oscillator and the Alligator; Chande for the Aroon Oscillator;
-//!   Bollinger for BBTrend; Chaikin for the Chaikin Oscillator; Elder for Bull Bear Power; Martin 1989
+//!   Bollinger for BBTrend; Chaikin for the Chaikin Oscillator; Klinger's oscillator of signed
+//!   volume, the short minus the long EMA of each bar's volume taken positive when its typical
+//!   price is unchanged or higher; Elder for Bull Bear Power; Martin 1989
 //!   for the Ulcer Index; the simple average of the bar range for the Average Daily Range; up and down
 //!   bars against their open for the Advance/Decline Ratio of bars; the detrended price oscillator of
 //!   the conventional definition, aligned and centred.
@@ -56,12 +59,15 @@
 //!   switched off, the largest rise of a high above the line or fall of a low below it.
 //! - McGinley for the McGinley Dynamic; Appel's MACD over simple averages; Wilder's true range under
 //!   simple, exponential and weighted averages.
+//! - Wilder for Parabolic SAR, started on the second bar by a strict close comparison, each bar
+//!   tested for a reversal before the SAR is limited to the two previous bars, and a reversal
+//!   starting from the farther of the old extreme and the bar's own high or low.
 //!
 //! Where a definition leaves a convention open, the expected series follows the one the study
 //! documents (EMA and MACD seed each exponential average with the mean of its first values, PPO and the Percentage Volume Oscillator
 //! seed their EMAs with the mean of the first values and their signal with the mean of the first
 //! values of the oscillator, Force Index, Elder Ray, Bull Bear Power, TRIX and the Mass Index seed their EMAs with the mean of
-//! their first values, the Envelopes EMA and the Chaikin volatility and Chaikin Oscillator EMAs seed with their first input, an
+//! their first values, the Klinger Oscillator counts the first bar's volume as falling and seeds its EMAs with the mean of their first values, the Envelopes EMA and the Chaikin volatility and Chaikin Oscillator EMAs seed with their first input, an
 //! Accumulation/Distribution bar with a high equal to its low adds nothing, a Balance of Power bar with a high equal
 //! to its low has no value and its average skips it, the Price Momentum Oscillator's smoothings
 //! and signal seed with the mean of their first inputs, the Relative Volatility Index and SMI Ergodic EMAs seed with
@@ -105,7 +111,7 @@ use crate::studies::{
 };
 use crate::studies::{
     AcceleratorOscillator, AdvanceDeclineRatioBars, AroonOscillator, AverageDailyRange, BBTrend,
-    BullBearPower, ChaikinOscillator, DetrendedPriceOscillator, KnowSureThing,
+    BullBearPower, ChaikinOscillator, DetrendedPriceOscillator, KlingerOscillator, KnowSureThing,
     RankCorrelationIndex, RelativeVigorIndex, StochasticRSI, UlcerIndex,
 };
 use crate::studies::{
@@ -554,7 +560,9 @@ fn warm_ups_show_each_value_on_a_series_ending_at_its_bar() {
     let studies: [Case; 5] = [
         ("MACD(12,26,9)", || Box::new(MACD::default())),
         ("Chop(14)", || Box::new(ChoppinessIndex::default())),
-        ("Mass(9,25)", || Box::new(MassIndex::default())),
+        ("Mass(9,25)", || {
+            Box::new(MassIndex::new().with_periods(9, 25))
+        }),
         ("SuperTrend(10,3)", || Box::new(SuperTrend::default())),
         ("SuperTrend(10,1)", || Box::new(SuperTrend::new(10, 1.0))),
     ];
@@ -734,7 +742,7 @@ fn staple_studies_match_published_definitions() {
         ("Vortex(14)", Box::new(VortexIndicator::default())),
         ("Chop(14)", Box::new(ChoppinessIndex::default())),
         ("TRIX(15,9)", Box::new(TRIX::new(15))),
-        ("Mass(9,25)", Box::new(MassIndex::default())),
+        ("Mass(9,25)", Box::new(MassIndex::new().with_periods(9, 25))),
         ("%B(20,2)", Box::new(PercentB::default())),
         ("BBW(20,2)", Box::new(BollingerBandsWidth::default())),
         (
@@ -771,6 +779,7 @@ fn staple_studies_match_published_definitions() {
         ("ADR(14)", Box::new(AverageDailyRange::default())),
         ("BBTrend(20,50,2)", Box::new(BBTrend::default())),
         ("ChaikinOsc(3,10)", Box::new(ChaikinOscillator::default())),
+        ("KVO(34,55,13)", Box::new(KlingerOscillator::default())),
         ("BBP(13)", Box::new(BullBearPower::default())),
         (
             "ADRatioBars(9)",
@@ -1344,7 +1353,7 @@ fn staple_studies_match_published_definitions() {
     studies.retain(|(name, _, _)| available(name));
     for (name, study, data) in &mut studies {
         study.calculate(data);
-        if name.starts_with("RVOL-") {
+        if name.starts_with("RVOL-") || name.starts_with("PSAR") {
             let line = |study: &dyn Indicator| {
                 (0..study.values().len())
                     .map(|at| study.plot_value(0, at))
@@ -1357,7 +1366,10 @@ fn staple_studies_match_published_definitions() {
                 incremental.update(&data[..end], end - 1);
                 assert_eq!(line(incremental.as_ref()), expected[..end], "{name} {end}");
                 let mut corrected = data[..end].to_vec();
+                // A wider bar can turn the SAR; relative volume reads the doubled volume.
                 corrected[end - 1].volume *= 2.0;
+                corrected[end - 1].high += 1.0;
+                corrected[end - 1].low -= 1.0;
                 incremental.update(&corrected, end - 1);
                 let mut fresh = study.clone_box();
                 fresh.calculate(&corrected);

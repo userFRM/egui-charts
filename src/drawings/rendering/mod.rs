@@ -26,7 +26,7 @@ pub(crate) mod utils {
 }
 
 pub(crate) use gann::ratio_label as gann_ratio_label;
-pub(crate) use media::UnpaintedPicture;
+pub(crate) use media::{UnpaintedPicture, turned};
 pub(crate) use outline::Outline;
 pub(crate) use trading::anchored_vwap_through;
 pub use traits::DrawingRenderer;
@@ -268,12 +268,10 @@ impl Drawing {
             DrawingToolType::GannBox => self.render_gann_box(painter),
 
             // Pitchforks (4 tools)
-            DrawingToolType::Pitchfork => self.render_pitchfork(painter, rect),
-            DrawingToolType::SchiffPitchfork => self.render_pitchfork(painter, rect),
-            DrawingToolType::ModifiedSchiffPitchfork => {
-                self.render_modified_schiff_pitchfork(painter, rect)
-            }
-            DrawingToolType::InsidePitchfork => self.render_inside_pitchfork(painter, rect),
+            DrawingToolType::Pitchfork
+            | DrawingToolType::SchiffPitchfork
+            | DrawingToolType::ModifiedSchiffPitchfork
+            | DrawingToolType::InsidePitchfork => self.render_pitchfork(painter, rect),
 
             // Channels (4 tools)
             DrawingToolType::ParallelChannel
@@ -515,7 +513,9 @@ impl Drawing {
             );
         }
         if self.tool_type == T::Image {
-            return self.image_frame().map(|frame| frame.expand(PAINT_MARGIN));
+            return self
+                .image_corners()
+                .map(|corners| Rect::from_points(&corners).expand(PAINT_MARGIN));
         }
         let hull = self.bounding_rect()?;
         // Room for the drawing's text: one and a half ems per character covers the widest glyph
@@ -800,6 +800,37 @@ mod tests {
         }
     }
 
+    /// While its second anchor is placed, every pitchfork draws a hairline from its first anchor
+    /// to the pointer in its colour.
+    #[test]
+    fn pitchforks_draw_their_first_leg_while_the_second_anchor_is_placed() {
+        use egui::{Stroke, pos2};
+        let leg = [pos2(100., 100.), pos2(300., 200.)];
+        for tool in [
+            DrawingToolType::Pitchfork,
+            DrawingToolType::SchiffPitchfork,
+            DrawingToolType::ModifiedSchiffPitchfork,
+            DrawingToolType::InsidePitchfork,
+        ] {
+            let mut drawing = Drawing::new(1, tool);
+            drawing.points = leg.to_vec();
+            drawing.color = [200, 40, 40, 255];
+            drawing.line_style = crate::model::LineStyle::Solid;
+            let segments: Vec<_> = paint(&drawing)
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::LineSegment { points, stroke } => Some((*points, *stroke)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                segments,
+                [(leg, Stroke::new(1.0, Color32::from_rgb(200, 40, 40)))],
+                "{tool:?}"
+            );
+        }
+    }
+
     /// The settings the properties dialog offers for a tool are the ones its renderer uses: a
     /// fill colour reaches a filled area, extension moves geometry (each flag flipped from the
     /// tool's default, since an extended line starts extended), the text is painted, each line
@@ -947,6 +978,7 @@ mod tests {
                 if tool == DrawingToolType::Image {
                     drawing.image = Some(crate::drawings::ImageConfig {
                         size: Some([1500.0, 800.0]),
+                        angle: if i == 1 { 30.0 } else { 0.0 },
                         ..Default::default()
                     });
                 }

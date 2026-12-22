@@ -1,8 +1,8 @@
 //! Volume tools: anchored VWAP and the fixed range and anchored volume profiles
 
 use crate::data::{
-    FootprintBarView, FootprintView, ProfilePlacement, ProfileSource, StudyDataRequest,
-    VolumeProfile, VolumeProfileConfig,
+    FootprintBar, FootprintBarView, FootprintView, ProfilePlacement, ProfileSource,
+    StudyDataRequest, VolumeProfile, VolumeProfileConfig,
 };
 use crate::drawings::domain::Drawing;
 use crate::drawings::domain::DrawingToolType;
@@ -62,8 +62,12 @@ impl Drawing {
         if let Some((first, bars)) = bars_between(view.bars, anchor_at.bar_idx, f32::INFINITY) {
             self.draw_vwap(painter, view, first, bars);
         }
-        // Drawn whatever bars are in view, at the values the price axis tags.
-        for (price, line) in self.anchored_vwap_tracked(view.bars, view.revision, view.executions) {
+        // Drawn whatever bars are in view, at the latest values.
+        for (price, line) in
+            self.anchored_vwap_latest(view.bars, view.revision, view.executions, |line| {
+                line.track_price
+            })
+        {
             let clip = painter.clip_rect();
             let y = (view.price_to_y)(price);
             if clip.y_range().contains(y) {
@@ -195,55 +199,97 @@ impl Drawing {
         );
     }
 
-    /// The values at the last of `bars`, the pane's bars at `revision`, with the chart's
-    /// `executions`, of the anchored VWAP's tracked lines, each with its style: the VWAP while
-    /// its line shows, in the drawing's colour, then the shown band lines of the enabled bands.
-    /// Empty for other drawings, before volume trades and while the last bar has no value.
+    /// The anchored VWAP's drawn lines that `shows` picks, in order: the VWAP while its line
+    /// shows, in the drawing's colour, then the shown upper and lower line of each enabled band.
+    /// Each comes with its name ("VWAP", "Upper band n", "Lower band n", as its alert levels are
+    /// named), its style and its value at bar `at` of `bars`, the pane's bars at `revision`, with
+    /// the chart's `executions`: `None` before the anchor, past the last bar, before volume trades
+    /// and where the value is not finite. Empty for other drawings and when no line is picked.
+    pub(crate) fn anchored_vwap_lines(
+        &self,
+        bars: &[Bar],
+        revision: u64,
+        executions: Option<FootprintView<'_>>,
+        at: usize,
+        shows: impl Fn(&VwapBandLine) -> bool,
+    ) -> Vec<(String, Option<f64>, VwapBandLine)> {
+        if self.tool_type != DrawingToolType::AnchoredVWAP {
+            return Vec::new();
+        }
+        let config = self.vwap.unwrap_or_default();
+        let lines: Vec<_> = std::iter::once(("VWAP".to_owned(), 0.0, config.vwap_line(self.color)))
+            .chain(
+                config
+                    .bands
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, band)| band.enabled)
+                    .flat_map(|(i, band)| {
+                        [
+                            (
+                                format!("Upper band {}", i + 1),
+                                band.multiplier(),
+                                band.upper,
+                            ),
+                            (
+                                format!("Lower band {}", i + 1),
+                                -band.multiplier(),
+                                band.lower,
+                            ),
+                        ]
+                    }),
+            )
+            .filter(|(_, _, line)| line.visible && shows(line))
+            .collect();
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let value = self
+            .chart_points
+            .first()
+            .and_then(|anchor| bars_between(bars, anchor.bar_idx, f32::INFINITY))
+            .and_then(|(first, span)| {
+                let at = at.checked_sub(first).filter(|at| *at < span.len())?;
+                let checkpoints = cached_checkpoints(config.source, first, span, revision);
+                anchored_vwap(span, &checkpoints, &config, executions, at..at + 1).next()?
+            });
+        lines
+            .into_iter()
+            .map(|(name, k, line)| {
+                let price = value
+                    .map(|(vwap, unit)| vwap + k * unit)
+                    .filter(|price| price.is_finite());
+                (name, price, line)
+            })
+            .collect()
+    }
+
+    /// The latest values of the lines `shows` picks, as [`Self::anchored_vwap_lines`] gives them
+    /// at the last of `bars`; empty while the last bar has no value.
+    fn anchored_vwap_latest(
+        &self,
+        bars: &[Bar],
+        revision: u64,
+        executions: Option<FootprintView<'_>>,
+        shows: impl Fn(&VwapBandLine) -> bool,
+    ) -> Vec<(f64, VwapBandLine)> {
+        let Some(last) = bars.len().checked_sub(1) else {
+            return Vec::new();
+        };
+        self.anchored_vwap_lines(bars, revision, executions, last, shows)
+            .into_iter()
+            .filter_map(|(_, price, line)| Some((price?, line)))
+            .collect()
+    }
+
+    /// The latest values the price axis tags: those of the lines whose price scale choice is on.
     pub(crate) fn anchored_vwap_tracked(
         &self,
         bars: &[Bar],
         revision: u64,
         executions: Option<FootprintView<'_>>,
     ) -> Vec<(f64, VwapBandLine)> {
-        if self.tool_type != DrawingToolType::AnchoredVWAP {
-            return Vec::new();
-        }
-        let config = self.vwap.unwrap_or_default();
-        let vwap =
-            (config.track_price && config.show_line).then(|| (0.0, VwapBandLine::new(self.color)));
-        let tracked: Vec<_> = vwap
-            .into_iter()
-            .chain(
-                config
-                    .bands
-                    .iter()
-                    .filter(|band| band.enabled)
-                    .flat_map(|band| {
-                        [
-                            (band.multiplier(), band.upper),
-                            (-band.multiplier(), band.lower),
-                        ]
-                    })
-                    .filter(|(_, line)| line.visible && line.track_price),
-            )
-            .collect();
-        if tracked.is_empty() {
-            return tracked;
-        }
-        let latest = || {
-            let anchor = self.chart_points.first()?.bar_idx;
-            let (first, bars) = bars_between(bars, anchor, f32::INFINITY)?;
-            let checkpoints = cached_checkpoints(config.source, first, bars, revision);
-            let last = bars.len() - 1;
-            anchored_vwap(bars, &checkpoints, &config, executions, last..bars.len()).next()?
-        };
-        let Some((vwap, unit)) = latest() else {
-            return Vec::new();
-        };
-        tracked
-            .into_iter()
-            .map(|(k, line)| (vwap + k * unit, line))
-            .collect()
+        self.anchored_vwap_latest(bars, revision, executions, |line| line.price_scale)
     }
 
     /// Bars from this anchored VWAP's anchor that trade but use their source price because
@@ -500,7 +546,11 @@ impl Drawing {
         if let (Some(flow), Some(start), Some(end)) = (view.executions, bars.first(), bars.last())
             && flow.span_is_complete(start.time, end.time)
         {
-            let executed = flow.profile(start.time, end.time);
+            let executed = if config.candle_sides {
+                candle_sided_profile(flow, bars)
+            } else {
+                flow.profile(start.time, end.time)
+            };
             let levels = executed.levels.keys();
             let config = match (tick, levels.clone().next(), levels.clone().next_back()) {
                 (Some(_), Some(&low), Some(&high)) => {
@@ -580,7 +630,9 @@ impl Drawing {
     /// with its [source](VolumeProfile::source): executed volume, in the drawing's rows as the
     /// volume profile studies group executions, when [`ChartView::executions`] holds complete
     /// bars in the selected span, including prepared bars before a missing join, else the finer
-    /// bars of [`ChartView::finer`], else the bar estimate. An estimate from a single chart bar
+    /// bars of [`ChartView::finer`], else the bar estimate. With
+    /// [`VolumeProfileConfig::candle_sides`], executed volume is split by each bar's direction
+    /// instead of its aggressor side. An estimate from a single chart bar
     /// counts it as up volume only when it closes above its open, so a bar that closes at its open
     /// is down volume; over two or more bars an unchanged close is up. Rows set in ticks take the
     /// tick size of [`ChartView::instrument`], or the row count without one. A row count draws the
@@ -1048,6 +1100,37 @@ fn finer_inputs<'a>(view: &ChartView<'a>, first: usize, bars: &[Bar]) -> Option<
     })
 }
 
+/// [`FootprintView::profile`] of the span of `bars`, with each held bar's executions on the side
+/// of the chart bar that opens its slot, as the volume profile studies count them by candle
+/// direction. Executions in a slot that no bar of the span opens keep their aggressor sides.
+fn candle_sided_profile(flow: FootprintView<'_>, bars: &[Bar]) -> FootprintBar {
+    let open = |time| flow.clock().bar_open(time);
+    let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+        return FootprintBar::empty(DateTime::UNIX_EPOCH);
+    };
+    let (first, last) = (open(first.time), open(last.time));
+    let mut profile = FootprintBar::empty(first);
+    if first <= last {
+        let mut candles = bars.iter().peekable();
+        for bar in flow.complete_bars(first..=last) {
+            while candles
+                .next_if(|candle| open(candle.time) < bar.time)
+                .is_some()
+            {}
+            // Peeked, not taken: prepared and raw parts of one slot share its candle.
+            let sided = candles
+                .peek()
+                .filter(|candle| open(candle.time) == bar.time)
+                .and_then(|candle| VolumeProfile::candle_sided(bar, candle, bars.len() == 1));
+            match &sided {
+                Some(sided) => profile.absorb_grouped(sided, 1),
+                None => profile.absorb_grouped(bar, 1),
+            }
+        }
+    }
+    profile
+}
+
 /// Replaces chart bars by the suggested finer bars inside them, when any are held in the span.
 fn finer_profile(
     view: &ChartView,
@@ -1507,38 +1590,48 @@ mod tests {
         assert_eq!(shapes.len(), 5);
     }
 
-    /// A tracked VWAP paints its latest-value line whenever its axis tag shows it, also while the
-    /// view lies before the anchor: 100 bars at 10 with volume 1, anchored at bar 80, which sits
-    /// at x = 900, right of the 800 px pane. The VWAP from bar 80 is 200 / 20 = 10, at y = 100.
+    /// The VWAP's price axis tag and its dotted latest-value line follow their own switches, the
+    /// line also while the view lies before the anchor: 100 bars at 10 with volume 1, anchored at
+    /// bar 80, which sits at x = 900, right of the 800 px pane. The VWAP from bar 80 is
+    /// 200 / 20 = 10, at y = 100.
     #[test]
-    fn tracked_vwap_draws_its_latest_value_line_with_the_anchor_out_of_view() {
+    fn vwap_price_tag_and_price_line_follow_their_own_switches() {
         let bars: Vec<_> = (0..100)
             .map(|i| {
                 let time = chrono::DateTime::from_timestamp(i * 60, 0).unwrap();
                 Bar::new(time, 10.0, 10.0, 10.0, 10.0, 1.0)
             })
             .collect();
-        let config = crate::drawings::VwapConfig {
-            track_price: true,
-            ..Default::default()
-        };
-        let mut drawing = Drawing::new(1, DrawingToolType::AnchoredVWAP);
-        drawing.vwap = Some(config);
-        drawing.chart_points = vec![crate::drawings::ChartPoint::new(80.0, 50.0)];
-        // The price axis tags this value.
-        let tracked = drawing.anchored_vwap_tracked(&bars, 0, None);
-        assert_eq!(
-            tracked.iter().map(|(price, _)| *price).collect::<Vec<_>>(),
-            [10.0]
-        );
-        let shapes = render_vwap(&bars, 80.0, 1.0, LineStyle::Solid, Some(config));
-        let line = shapes.iter().any(|shape| {
-            matches!(shape, Shape::Mesh(mesh) if !mesh.vertices.is_empty()
-                && mesh.vertices.iter().all(|v| (v.pos.y - 100.0).abs() <= 1.0)
-                && mesh.vertices.iter().any(|v| v.pos.x < 5.0)
-                && mesh.vertices.iter().any(|v| v.pos.x > 795.0))
-        });
-        assert!(line, "no latest-value line among {} shapes", shapes.len());
+        for (price_scale, track_price, tags, line) in [
+            (true, false, &[10.0][..], false),
+            (false, true, &[][..], true),
+            (true, true, &[10.0][..], true),
+        ] {
+            let config = crate::drawings::VwapConfig {
+                price_scale,
+                track_price,
+                ..Default::default()
+            };
+            let mut drawing = Drawing::new(1, DrawingToolType::AnchoredVWAP);
+            drawing.vwap = Some(config);
+            drawing.chart_points = vec![crate::drawings::ChartPoint::new(80.0, 50.0)];
+            let switches = format!("price scale {price_scale}, price line {track_price}");
+            // The price axis tags these values.
+            let tracked = drawing.anchored_vwap_tracked(&bars, 0, None);
+            assert_eq!(
+                tracked.iter().map(|(price, _)| *price).collect::<Vec<_>>(),
+                tags,
+                "{switches}"
+            );
+            let shapes = render_vwap(&bars, 80.0, 1.0, LineStyle::Solid, Some(config));
+            let painted = shapes.iter().any(|shape| {
+                matches!(shape, Shape::Mesh(mesh) if !mesh.vertices.is_empty()
+                    && mesh.vertices.iter().all(|v| (v.pos.y - 100.0).abs() <= 1.0)
+                    && mesh.vertices.iter().any(|v| v.pos.x < 5.0)
+                    && mesh.vertices.iter().any(|v| v.pos.x > 795.0))
+            });
+            assert_eq!(painted, line, "{switches}: {} shapes", shapes.len());
+        }
     }
 
     /// Paints an anchored VWAP of a blue drawing in `style` over `bars` from `anchor`, as the
@@ -1869,10 +1962,13 @@ mod tests {
             let mut config = VwapConfig {
                 executions,
                 track_price: true,
+                price_scale: true,
                 ..VwapConfig::default()
             };
             config.bands[0].upper.track_price = true;
             config.bands[0].lower.track_price = true;
+            config.bands[0].upper.price_scale = true;
+            config.bands[0].lower.price_scale = true;
             drawing.vwap = Some(config);
             let expected = [mean, mean + sigma, mean - sigma];
             let tracked = drawing.anchored_vwap_tracked(bars, 0, flow);
@@ -2862,6 +2958,120 @@ mod tests {
             let profile = drawing.volume_profile_of(&view).unwrap();
             assert_eq!(profile.source(), source, "{tool:?} at {anchors:?}");
             assert_close(profile.volume().iter().sum(), total);
+        }
+    }
+
+    /// With candle sides enabled, both volume profile drawings classify complete executions by
+    /// their chart bar's direction instead of aggressor side (single-bar flat down, multi-bar
+    /// flat up, unknown aggressors included, totals kept) for Up / down and Delta, while
+    /// incomplete spans still fall back to the bar estimate.
+    #[test]
+    fn candle_sides_count_drawing_executions_by_bar_direction() {
+        use crate::data::{Footprint, ProfileDisplay, ProfileSource, VolumeProfileConfig};
+        use crate::drawings::ChartPoint;
+        use crate::model::{BarClock, OrderSide, Tick, Timeframe};
+        let at = |minutes: i64| DateTime::from_timestamp(minutes * 60, 0).unwrap();
+        let bars = [
+            Bar::new(at(0), 10.0, 11.0, 10.0, 11.0, 5.0),
+            Bar::new(at(1), 11.0, 11.0, 10.0, 10.0, 6.0),
+            Bar::new(at(2), 10.5, 11.0, 10.0, 10.5, 3.0),
+            Bar::new(at(3), 10.0, 11.0, 10.0, 11.0, 4.0),
+        ];
+        let mut flow = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
+        for (bar, price, size, side) in [
+            (1, 11.0, 4.0, Some(OrderSide::Buy)),
+            (1, 10.0, 2.0, None),
+            (2, 11.0, 3.0, Some(OrderSide::Buy)),
+            (3, 11.0, 4.0, Some(OrderSide::Sell)),
+        ] {
+            flow.push(&Tick::new(bars[bar].time, price, size, side))
+                .unwrap();
+        }
+        let view = ChartView {
+            price_formatter: None,
+            thousands_sep: None,
+            time_formatter: None,
+            bar_seconds: 0,
+            instrument: None,
+            bars: &bars,
+            revision: 0,
+            bar_to_x: &|x| x,
+            bar_spacing: 1.0,
+            price_to_y: &|price| price as f32,
+            y_to_price: &f64::from,
+            time_axis: true,
+            executions: Some((&flow).into()),
+            timeframe: None,
+            finer: &[],
+        };
+        let executed = ProfileSource::Executions { complete: true };
+        let fixed = DrawingToolType::FixedRangeVolumeProfile;
+        let anchored = DrawingToolType::AnchoredVolumeProfile;
+        for display in [ProfileDisplay::UpDown, ProfileDisplay::Delta] {
+            for candle_sides in [false, true] {
+                for (tool, anchors, off, on, total, source) in [
+                    (
+                        fixed,
+                        [3.0, 3.0].as_slice(),
+                        (0.0, 4.0),
+                        (4.0, 0.0),
+                        4.0,
+                        executed,
+                    ),
+                    (
+                        fixed,
+                        [2.0, 2.0].as_slice(),
+                        (3.0, 0.0),
+                        (0.0, 3.0),
+                        3.0,
+                        executed,
+                    ),
+                    (
+                        fixed,
+                        [1.0, 2.0].as_slice(),
+                        (7.0, 0.0),
+                        (3.0, 6.0),
+                        9.0,
+                        executed,
+                    ),
+                    (
+                        anchored,
+                        [1.0].as_slice(),
+                        (7.0, 4.0),
+                        (7.0, 6.0),
+                        13.0,
+                        executed,
+                    ),
+                    (
+                        fixed,
+                        [0.0, 1.0].as_slice(),
+                        (5.0, 6.0),
+                        (5.0, 6.0),
+                        11.0,
+                        ProfileSource::Estimated,
+                    ),
+                ] {
+                    let mut config = VolumeProfileConfig::drawing_default();
+                    config.display = display;
+                    config.candle_sides = candle_sides;
+                    let mut drawing = Drawing::new(1, tool);
+                    drawing.volume_profile = Some(config);
+                    drawing.chart_points = anchors
+                        .iter()
+                        .map(|&bar| ChartPoint::new(bar, 10.5))
+                        .collect();
+                    let profile = drawing.volume_profile_of(&view).unwrap();
+                    let (want_up, want_down) = if candle_sides { on } else { off };
+                    assert_eq!(
+                        profile.source(),
+                        source,
+                        "{display:?} candle_sides={candle_sides} {tool:?} {anchors:?}"
+                    );
+                    assert_close(profile.up().iter().sum(), want_up);
+                    assert_close(profile.down().iter().sum(), want_down);
+                    assert_close(profile.volume().iter().sum(), total);
+                }
+            }
         }
     }
 

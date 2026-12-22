@@ -356,6 +356,8 @@ pub(super) fn declared_settings<S: Indicator + ?Sized>(study: &S) -> StudySettin
         mfi_auto_range: false,
         tsi_unit_range: false,
         seasonality_month_boxes: false,
+        bbtrend_symbol_precision: study.name() == "BBTrend"
+            && study.value_format() == crate::scales::StudyFormat::Price,
         untagged_plots: (0..study.line_count())
             .filter(|&line| !study.plot_tagged(line))
             .collect(),
@@ -511,7 +513,8 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
             *variants = declared;
             // Saved before this plot had alternate states, all its bars used the plot's width.
             if let Some(plot) = settings.plots.get(line) {
-                for variant in variants.iter_mut() {
+                let zone_fill = study.zone_fill_variant(line);
+                for (index, variant) in variants.iter_mut().enumerate() {
                     variant.width = plot.width;
                     // These older single-colour styles drew every value in the plot colour.
                     let one_colour = match study.name() {
@@ -521,6 +524,10 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
                     };
                     if one_colour {
                         variant.color = plot.color;
+                    } else if zone_fill == Some(index) {
+                        // Zones saved before their fill had a state were filled in their plot
+                        // colour at 15%.
+                        variant.color = plot.color.gamma_multiply(0.15);
                     }
                 }
             }
@@ -545,6 +552,77 @@ fn match_declared_styles(study: &dyn Indicator, settings: &mut StudySettings) {
             inverted_color: fill.inverted_color,
             ..FillStyle::new(fill.color)
         }));
+    if study.name() == "BBTrend" && study.value_format() == crate::scales::StudyFormat::Price {
+        settings.bbtrend_symbol_precision = true;
+    }
+}
+
+thread_local! {
+    /// Set while a saved study is restored, whose saved guide and band styles stand whatever its
+    /// inputs declare.
+    static AS_SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `restore` with the guide and band styles it applies kept as passed, as a saved study
+/// restores them.
+#[cfg(feature = "studies")]
+pub(super) fn as_saved<R>(restore: impl FnOnce() -> R) -> R {
+    let outer = AS_SAVED.replace(true);
+    let result = restore();
+    AS_SAVED.set(outer);
+    result
+}
+
+/// The colours `study` declares for its guides and gradient bands, which inputs can change.
+fn declared_colours(study: &dyn Indicator) -> (Vec<Color32>, Vec<[Color32; 2]>) {
+    (
+        study.pane().levels.iter().map(|level| level.1).collect(),
+        study.gradients().iter().map(|band| band.colors).collect(),
+    )
+}
+
+/// Gives the guide and band styles of `settings` the colours an input edit changed in the
+/// declaration of `study` from `before`. A style the caller changed from `held`, the styles the
+/// study held, keeps the caller's colour; `None` means the caller kept every style. Nothing
+/// follows while a saved study is restored.
+fn follow_declared_colours(
+    settings: &mut StudySettings,
+    held: Option<&StudySettings>,
+    before: &(Vec<Color32>, Vec<[Color32; 2]>),
+    study: &dyn Indicator,
+) {
+    if AS_SAVED.get() {
+        return;
+    }
+    let (levels, bands) = declared_colours(study);
+    if levels.len() == before.0.len() {
+        for (index, (was, now)) in before.0.iter().zip(&levels).enumerate() {
+            let kept = held.is_none_or(|held| {
+                held.levels.get(index).map(|style| style.color)
+                    == settings.levels.get(index).map(|style| style.color)
+            });
+            if was != now
+                && kept
+                && let Some(style) = settings.levels.get_mut(index)
+            {
+                style.color = *now;
+            }
+        }
+    }
+    if bands.len() == before.1.len() {
+        for (index, (was, now)) in before.1.iter().zip(&bands).enumerate() {
+            let kept = held.is_none_or(|held| {
+                held.gradients.get(index).map(|style| style.colors)
+                    == settings.gradients.get(index).map(|style| style.colors)
+            });
+            if was != now
+                && kept
+                && let Some(style) = settings.gradients.get_mut(index)
+            {
+                style.colors = *now;
+            }
+        }
+    }
 }
 
 /// Fits `settings` to the plots and bands of `study` after its inputs changed them from `lines`
@@ -630,6 +708,7 @@ fn former_guides(study: &dyn Indicator, saved: usize) -> Option<(Guides, Option<
             ],
             None,
         ),
+        ("Advance/Decline", 1) => (vec![], vec![(1.0, GRAY, "Equality")], None),
         _ => return None,
     };
     (study.pane().levels == current).then_some((former, fill))
@@ -737,7 +816,8 @@ pub struct StudySettings {
     /// Oscillator saved with its zero guide alone, or with none, keeps that guide and adds those
     /// at 90 and -90 hidden.
     /// A Connors RSI or a Correlation Coefficient with three levels keeps the guides it
-    /// opened with before: 70, 50 and 30 with the band between 70 and 30, or 1, -1 and 0.
+    /// opened with before: 70, 50 and 30 with the band between 70 and 30, or 1, -1 and 0, and an
+    /// Advance/Decline with one level keeps its equality guide at 1.
     #[serde(default)]
     pub levels: Vec<LevelStyle>,
     /// Whether the band between the boundary levels is filled.
@@ -757,6 +837,9 @@ pub struct StudySettings {
     /// Complete labelled Seasonality boxes; absence retains its earlier historical bands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) seasonality_month_boxes: bool,
+    /// BBTrend automatic precision follows the symbol; absent in saves made before that default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) bbtrend_symbol_precision: bool,
     /// Plots, as indices into [`plots`](Self::plots), whose last value has no tag on the price
     /// scale while the chart shows study values; the legend still shows it. A study starts
     /// with the plots its [`Indicator::plot_tagged`] leaves out, every plot of a study with more
@@ -810,6 +893,7 @@ impl Default for StudySettings {
             mfi_auto_range: false,
             tsi_unit_range: false,
             seasonality_month_boxes: false,
+            bbtrend_symbol_precision: false,
             untagged_plots: Vec::new(),
             price_line_plots: Vec::new(),
             plot_variants: Vec::new(),
@@ -953,6 +1037,10 @@ impl StudySettingsSnapshot {
 /// added plots start with the study's own style. `apply_settings` sets an input the study
 /// refuses as unknown again after the others, which can add it.
 ///
+/// An input edit that changes the colour a study declares for a guide or gradient band, through
+/// `set_input` or `apply_settings`, recolours that guide's or band's style, unless the same
+/// `apply_settings` call restyles it. Restored templates keep their saved styles.
+///
 /// Calculated on another interval or symbol, a study's volume profiles, zones and candles span
 /// the chart bars that share time with their bars. Each candle keeps the colour of its first
 /// source bar. Its markers and the anchors of its drawings sit on the last such chart bar once
@@ -1048,6 +1136,19 @@ impl ConfiguredStudy {
     #[cfg(all(feature = "widget", feature = "studies"))]
     pub(crate) fn declared_study(&self) -> &(dyn Indicator + 'static) {
         self.study.as_ref()
+    }
+
+    #[cfg(all(feature = "widget", feature = "studies"))]
+    pub(crate) fn rebind_historical_option_chain(
+        &mut self,
+        chain: crate::data::OptionChain,
+    ) -> bool {
+        if let Some(profile) = self.study.concrete_mut::<super::OptionsVolumeProfile>() {
+            return profile.rebind_historical_chain(chain);
+        }
+        self.study
+            .concrete_mut::<Self>()
+            .is_some_and(|inner| inner.rebind_historical_option_chain(chain))
     }
 
     /// Only main-bar calculations can be regenerated from a trade checkpoint. In particular,
@@ -1342,6 +1443,15 @@ impl ConfiguredStudy {
         self.kept.as_ref().map_or(0, |kept| kept.shift)
     }
 
+    /// The chart's Offset for plot `line`, zero for a plot the study keeps in place.
+    fn line_offset(&self, line: usize) -> isize {
+        if self.offset != 0 && self.study.moves_with_offset(line) {
+            self.offset as isize
+        } else {
+            0
+        }
+    }
+
     /// The inner study's bar for a bar this study is asked about, through its shift and its
     /// alignment to another interval.
     fn inner_bar(&self, bar: usize) -> Option<usize> {
@@ -1445,6 +1555,9 @@ impl Indicator for ConfiguredStudy {
         self.registered = name.to_owned();
         true
     }
+    fn definition(&self) -> Option<&str> {
+        self.study.definition()
+    }
     fn set_input_defaults(&mut self, defaults: &[(String, InputValue)]) {
         self.input_defaults = defaults.to_vec();
     }
@@ -1459,6 +1572,9 @@ impl Indicator for ConfiguredStudy {
     }
     fn offset_range(&self) -> std::ops::RangeInclusive<i32> {
         self.study.offset_range()
+    }
+    fn moves_with_offset(&self, line: usize) -> bool {
+        self.study.moves_with_offset(line)
     }
     fn inputs(&self) -> Vec<super::StudyInput> {
         let mut inputs = self.study.inputs();
@@ -1686,7 +1802,9 @@ impl Indicator for ConfiguredStudy {
                 self.study.line_names(),
                 self.study.fills().len(),
             );
+            let declared = declared_colours(self.study.as_ref());
             self.study.set_input(id, value)?;
+            follow_declared_colours(&mut self.settings, None, &declared, self.study.as_ref());
             if self.study.value_format() != format {
                 self.formatter = None;
             }
@@ -2227,14 +2345,14 @@ impl Indicator for ConfiguredStudy {
     fn plot_offset(&self, line: usize) -> isize {
         self.study
             .plot_offset(line)
-            .saturating_add(self.offset as isize)
+            .saturating_add(self.line_offset(line))
     }
     fn plot_source_bar(&self, line: usize, bar: usize) -> Option<usize> {
         if self.aligned.is_some() {
             bar.checked_add_signed(self.plot_offset(line).checked_neg()?)
         } else {
             let bar = bar
-                .checked_add_signed((self.offset as isize).checked_neg()?)?
+                .checked_add_signed(self.line_offset(line).checked_neg()?)?
                 .checked_add(self.shift())?;
             self.study
                 .plot_source_bar(line, bar)?
@@ -2248,7 +2366,7 @@ impl Indicator for ConfiguredStudy {
             self.study
                 .plot_display_bar(line, bar.checked_add(self.shift())?)?
                 .checked_sub(self.shift())?
-                .checked_add_signed(self.offset as isize)
+                .checked_add_signed(self.line_offset(line))
         }
     }
     fn draws_only_plots(&self) -> bool {
@@ -2280,7 +2398,7 @@ impl Indicator for ConfiguredStudy {
         } else {
             self.study.plot_value(
                 line,
-                bar.checked_add_signed((self.offset as isize).checked_neg()?)?,
+                bar.checked_add_signed(self.line_offset(line).checked_neg()?)?,
             )
         }
     }
@@ -2499,6 +2617,7 @@ impl Indicator for ConfiguredStudy {
                 _ => 2,
             });
         }
+        let declared = (!inputs.is_empty()).then(|| declared_colours(self.study.as_ref()));
         // An input can list inputs that come before it, such as slots before their count.
         while !inputs.is_empty() {
             let tried = inputs.len();
@@ -2546,6 +2665,14 @@ impl Indicator for ConfiguredStudy {
             if plot.color != edited.study.plot_style(line).color {
                 edited.study.set_color(line, plot.color);
             }
+        }
+        if let Some(declared) = &declared {
+            follow_declared_colours(
+                &mut settings,
+                Some(&self.settings),
+                declared,
+                edited.study.as_ref(),
+            );
         }
         #[cfg(feature = "studies")]
         restore_seasonality_boxes(edited.study.as_mut(), settings.seasonality_month_boxes);
@@ -2774,6 +2901,12 @@ impl Indicator for ConfiguredStudy {
     }
     fn zones_cover_whole_bars(&self) -> bool {
         self.study.zones_cover_whole_bars()
+    }
+    fn zones_outlined(&self) -> bool {
+        self.study.zones_outlined()
+    }
+    fn zone_fill_variant(&self, plot: usize) -> Option<usize> {
+        self.study.zone_fill_variant(plot)
     }
     fn labels(&self) -> &[super::StudyLabel] {
         // Source bars of a study on another interval or symbol are not chart bars.
@@ -3657,6 +3790,49 @@ mod tests {
                 "{saved}"
             );
             assert_eq!(serde_json::to_string(&plot_type).unwrap(), json, "{saved}");
+        }
+    }
+
+    /// Offset moves the average and leaves its smoothing average and bands on their own
+    /// bars. Closes 9, 7, 6, 2 with Length 2 and an SMA(2) + Bollinger Bands smoothing:
+    /// SMA 8, 6.5, 4 from bar 1; EMA 8, 20/3, 32/9. On bar 3 the smoothing reads
+    /// 5.25, 7.75, 2.75 (SMA) and 46/9, 74/9, 2 (EMA).
+    #[test]
+    fn an_offset_moves_a_moving_average_but_not_its_smoothing() {
+        use super::super::{IndicatorFactory, test_support::make_bar};
+        let bars: Vec<_> = [9.0, 7.0, 6.0, 2.0].into_iter().map(make_bar).collect();
+        for (name, average, smoothing) in [
+            ("SMA", [6.5, 4.0], [5.25, 7.75, 2.75]),
+            (
+                "EMA",
+                [20.0 / 3.0, 32.0 / 9.0],
+                [46.0 / 9.0, 74.0 / 9.0, 2.0],
+            ),
+        ] {
+            let mut study = ConfiguredStudy::new(IndicatorFactory::new().create(name).unwrap());
+            for (id, value) in [
+                ("period", InputValue::Length(2)),
+                ("smoothing", InputValue::Choice(2)),
+                ("smoothing_length", InputValue::Length(2)),
+                ("plot_offset", InputValue::Integer(1)),
+            ] {
+                study.set_input(id, value).unwrap();
+            }
+            study.calculate(&bars);
+            let offsets: Vec<_> = (0..4).map(|line| study.plot_offset(line)).collect();
+            assert_eq!(offsets, [1, 0, 0, 0], "{name}");
+            for (bar, want) in [(3, average[0]), (4, average[1])] {
+                assert!(
+                    (study.plot_value(0, bar).unwrap() - want).abs() < 1e-9,
+                    "{name} {bar}"
+                );
+            }
+            for (line, want) in (1..4).zip(smoothing) {
+                assert!(
+                    (study.plot_value(line, 3).unwrap() - want).abs() < 1e-9,
+                    "{name} {line}"
+                );
+            }
         }
     }
 
@@ -5451,7 +5627,16 @@ mod tests {
                 .iter()
                 .map(|l| (l.value, l.color, l.pattern, l.visible))
                 .collect::<Vec<_>>(),
-            [(None, palette::MUTED, LineStyle::Dashed, true); 3]
+            [
+                (None, palette::MUTED, LineStyle::Dashed, true),
+                (None, palette::MUTED, LineStyle::Dashed, true),
+                (
+                    None,
+                    palette::MUTED.gamma_multiply_u8(128),
+                    LineStyle::Dashed,
+                    true
+                ),
+            ]
         );
         assert!(declared.fill_between_levels);
         assert_eq!(
@@ -5548,6 +5733,7 @@ mod tests {
         let mut inputs = template.inputs.clone();
         inputs.push(("custom_interval".to_owned(), InputValue::Toggle(false)));
         inputs.push(("aggregation".to_owned(), InputValue::Choice(0)));
+        inputs.push(("classification".to_owned(), InputValue::Choice(0)));
         assert!(older.order_flow_inputs().is_empty());
         assert_eq!(older.data_requests()[0].timeframe, Some(Timeframe::Min1));
         assert_eq!(restored.inputs, inputs);
@@ -5786,7 +5972,7 @@ mod tests {
         let factory = IndicatorFactory::new();
         let (gray, faint) = (palette::MUTED, palette::MUTED.gamma_multiply_u8(128));
         let blue = Color32::from_rgba_unmultiplied(41, 98, 255, 26);
-        let (dashed, solid) = (LineStyle::Dashed, LineStyle::Solid);
+        let dashed = LineStyle::Dashed;
         let rows: [Row; 11] = [
             (
                 "Aroon Oscillator",
@@ -5823,7 +6009,7 @@ mod tests {
                         0.5,
                         palette::BLUE.gamma_multiply_u8(128),
                         "Middle Band",
-                        solid,
+                        dashed,
                     ),
                 ],
                 true,
@@ -5831,14 +6017,8 @@ mod tests {
                 None,
                 blue,
                 vec![
-                    (
-                        palette::RED.gamma_multiply_u8(26),
-                        Some(Color32::TRANSPARENT),
-                    ),
-                    (
-                        Color32::TRANSPARENT,
-                        Some(palette::TEAL.gamma_multiply_u8(26)),
-                    ),
+                    (palette::RED.gamma_multiply_u8(26), None),
+                    (palette::TEAL.gamma_multiply_u8(26), None),
                 ],
             ),
             (
@@ -6113,6 +6293,9 @@ mod tests {
             let saved: StudyTemplate = serde_json::from_str(text).unwrap();
             let older = saved.create().unwrap();
             let mut expected = saved.settings.clone();
+            if saved.name == "BBTrend" {
+                expected.bbtrend_symbol_precision = true;
+            }
             match saved.name.as_str() {
                 "BBTrend" | "Bull Bear Power" => expected.levels.push(hidden(
                     ConfiguredStudy::new(factory.create(&saved.name).unwrap())

@@ -297,7 +297,7 @@ fn handle_cursor(manager: &DrawingManager, id: usize, handle: HandlePos) -> egui
             d.id == id
                 && matches!(
                     d.tool_type,
-                    DrawingToolType::FontIcon | DrawingToolType::Sticker
+                    DrawingToolType::FontIcon | DrawingToolType::Sticker | DrawingToolType::Image
                 )
         })
         .filter(|_| {
@@ -310,6 +310,12 @@ fn handle_cursor(manager: &DrawingManager, id: usize, handle: HandlePos) -> egui
             )
         })
         .and_then(|d| {
+            // An image's corner resizes along its turned diagonal, whatever its proportions.
+            if d.tool_type == DrawingToolType::Image {
+                return Some(
+                    egui::emath::Rot2::from_angle(d.image_radians()) * egui::vec2(1.0, 1.0),
+                );
+            }
             let center = *d.points.first()?;
             let (_, point) = manager
                 .get_handles(d)

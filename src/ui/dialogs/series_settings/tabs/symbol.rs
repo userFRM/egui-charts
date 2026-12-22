@@ -6,7 +6,8 @@ use crate::localization as l10n;
 use crate::model::{
     BaselineLevel, BoxSizeMethod, ChartType, ChartTypeParams, FootprintColor, FootprintIntensity,
     FootprintMode, FootprintStatistic, HighLowStyle, LinePlotStyle, LineStyle, PriceBasedSource,
-    PriceSource, ProfileRows, ProfileSession, TPOProfilePeriod, TimezoneId, TradeProfileSettings,
+    PriceLineSource, PriceSource, ProfileRows, ProfileSession, TPOProfilePeriod, TimezoneId,
+    TradeProfileSettings,
 };
 use crate::theme::ThemeExt;
 use crate::ui_kit::color_picker::keep_opacity;
@@ -201,13 +202,24 @@ impl SymbolTab {
                         ui.end_row();
                     }
                     let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.kagi;
                     Self::own_color_rows(
                         ui,
                         [
-                            ("Thick line colour", &mut styles.kagi.up_color),
-                            ("Thin line colour", &mut styles.kagi.down_color),
+                            ("Thick line colour", &mut style.up_color),
+                            ("Thin line colour", &mut style.down_color),
                         ],
                         candles,
+                    );
+                    let completed = [
+                        crate::model::or_candle(style.up_color, candles[0]),
+                        crate::model::or_candle(style.down_color, candles[1]),
+                    ];
+                    Self::forming_row(
+                        ui,
+                        "Forming line",
+                        [&mut style.forming_up, &mut style.forming_down],
+                        completed,
                     );
                 }
                 ChartType::PointAndFigure => {
@@ -220,6 +232,16 @@ impl SymbolTab {
                             ("Falling column colour", &mut style.down_color),
                         ],
                         candles,
+                    );
+                    let completed = [
+                        crate::model::or_candle(style.up_color, candles[0]),
+                        crate::model::or_candle(style.down_color, candles[1]),
+                    ];
+                    Self::forming_row(
+                        ui,
+                        "Forming boxes",
+                        [&mut style.forming_up, &mut style.forming_down],
+                        completed,
                     );
                 }
                 ChartType::Columns => {
@@ -244,9 +266,20 @@ impl SymbolTab {
                     );
                 }
                 ChartType::Renko => {
-                    Self::candle_colors_section(ui, settings);
-                    let body = [settings.bullish_color, settings.bearish_color];
-                    let style = &mut settings.chart_type_params.styles.renko;
+                    let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.renko;
+                    Self::own_color_rows(
+                        ui,
+                        [
+                            ("Rising brick colour", &mut style.up_color),
+                            ("Falling brick colour", &mut style.down_color),
+                        ],
+                        candles,
+                    );
+                    let body = [
+                        crate::model::or_candle(style.up_color, candles[0]),
+                        crate::model::or_candle(style.down_color, candles[1]),
+                    ];
                     Self::switch(ui, "Borders", &mut style.border_visible);
                     Self::custom_colors_row(
                         ui,
@@ -262,15 +295,40 @@ impl SymbolTab {
                     );
                 }
                 ChartType::LineBreak => {
-                    Self::candle_colors_section(ui, settings);
-                    let body = [settings.bullish_color, settings.bearish_color];
-                    let style = &mut settings.chart_type_params.styles.line_break;
+                    let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.line_break;
+                    Self::own_color_rows(
+                        ui,
+                        [
+                            ("Rising line colour", &mut style.up_color),
+                            ("Falling line colour", &mut style.down_color),
+                        ],
+                        candles,
+                    );
+                    let body = [
+                        crate::model::or_candle(style.up_color, candles[0]),
+                        crate::model::or_candle(style.down_color, candles[1]),
+                    ];
                     Self::switch(ui, "Borders", &mut style.border_visible);
+                    let default_borders = body.map(crate::chart::rendering::candles::brick_border);
                     Self::custom_colors_row(
                         ui,
                         "Border",
                         [&mut style.border_up, &mut style.border_down],
-                        body.map(crate::chart::rendering::candles::brick_border),
+                        default_borders,
+                    );
+                    let completed_border = [
+                        style.border_up.unwrap_or(default_borders[0]),
+                        style.border_down.unwrap_or(default_borders[1]),
+                    ];
+                    Self::forming_rows(
+                        ui,
+                        "Forming line",
+                        [
+                            [&mut style.forming_up, &mut style.forming_down],
+                            [&mut style.forming_border_up, &mut style.forming_border_down],
+                        ],
+                        [body, completed_border],
                     );
                 }
                 ChartType::Range => {
@@ -296,21 +354,64 @@ impl SymbolTab {
                         crate::model::or_candle(style.up_color, candles[0]),
                         crate::model::or_candle(style.down_color, candles[1]),
                     ];
-                    ui.label(l10n::text(ui.ctx(), "Forming bar"));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for (color, body) in [&mut style.forming_up, &mut style.forming_down]
-                            .into_iter()
-                            .zip(body)
-                        {
-                            // A style saved before shows the body colour it draws in until picked.
-                            let mut shown = crate::model::or_candle(*color, body);
-                            if Self::color_picker(ui, &mut shown) {
-                                *color = shown;
-                            }
-                        }
+                    Self::forming_row(
+                        ui,
+                        "Forming bar",
+                        [&mut style.forming_up, &mut style.forming_down],
+                        body,
+                    );
+                    // The chart's own price line source, also offered under Scales and lines.
+                    let current = settings.price_line_source.unwrap_or_default();
+                    let mut shown = current;
+                    let label = ui.label(l10n::text(ui.ctx(), "Last price follows"));
+                    ui.label_inputs_by(label.id, |ui| {
+                        ui.combo_select(
+                            "range_price_line_source",
+                            &mut shown,
+                            [PriceLineSource::LastBar, PriceLineSource::LastVisible],
+                            |source| {
+                                match source {
+                                    PriceLineSource::LastBar => "Newest bar",
+                                    PriceLineSource::LastVisible => "Newest bar in view",
+                                }
+                                .to_owned()
+                            },
+                        );
                     });
                     ui.end_row();
+                    if shown != current {
+                        settings.price_line_source = Some(shown);
+                    }
+                }
+                ChartType::Bars => {
+                    let candles = [settings.bullish_color, settings.bearish_color];
+                    let style = &mut styles.bars;
+                    Self::own_color_rows(
+                        ui,
+                        [
+                            ("Rising bar colour", &mut style.up_color),
+                            ("Falling bar colour", &mut style.down_color),
+                        ],
+                        candles,
+                    );
+                }
+                ChartType::Candles => {
+                    Self::candle_colors_section(ui, settings);
+                    let fill = [settings.bullish_color, settings.bearish_color];
+                    let border = [
+                        settings.bullish_border_color.unwrap_or(fill[0]),
+                        settings.bearish_border_color.unwrap_or(fill[1]),
+                    ];
+                    let style = &mut settings.chart_type_params.styles.candles;
+                    Self::forming_rows(
+                        ui,
+                        "Forming candle",
+                        [
+                            [&mut style.forming_up, &mut style.forming_down],
+                            [&mut style.forming_border_up, &mut style.forming_border_down],
+                        ],
+                        [fill, border],
+                    );
                 }
                 _ => Self::candle_colors_section(ui, settings),
             }
@@ -1427,6 +1528,13 @@ impl SymbolTab {
                 ui.checkbox(&mut params.tpo_statistics, "")
                     .labelled_by(label.id);
                 ui.end_row();
+                let label = ui.label(l10n::text(ui.ctx(), "Statistics in separate pane"));
+                ui.add_enabled(
+                    params.tpo_statistics,
+                    egui::Checkbox::new(&mut params.tpo_statistics_pane, ""),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
                 let label = ui.label(l10n::text(ui.ctx(), "Statistics rows"));
                 ui.label_inputs_by(label.id, |ui| {
                     // One switch a line: the longer names would wrap into each other.
@@ -1836,7 +1944,35 @@ impl SymbolTab {
         }
     }
 
-    pub(super) fn color_picker(ui: &mut Ui, color: &mut Color32) -> bool {
+    /// The forming element's body row, labelled `label`, and its border row, as [`Self::forming_row`].
+    fn forming_rows(
+        ui: &mut Ui,
+        label: &str,
+        [fill, border]: [[&mut Color32; 2]; 2],
+        [completed_fill, completed_border]: [[Color32; 2]; 2],
+    ) {
+        Self::forming_row(ui, label, fill, completed_fill);
+        Self::forming_row(ui, "Forming border", border, completed_border);
+    }
+
+    /// A row of an element's rising and falling forming colours, labelled `label`, each well
+    /// showing the completed colour it draws in while the style holds `Color32::PLACEHOLDER`; a
+    /// pick stores the colour.
+    fn forming_row(ui: &mut Ui, label: &str, colors: [&mut Color32; 2], completed: [Color32; 2]) {
+        ui.label(l10n::text(ui.ctx(), label));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (color, completed) in colors.into_iter().zip(completed) {
+                let mut shown = crate::model::or_candle(*color, completed);
+                if Self::color_picker(ui, &mut shown) {
+                    *color = shown;
+                }
+            }
+        });
+        ui.end_row();
+    }
+
+    pub(crate) fn color_picker(ui: &mut Ui, color: &mut Color32) -> bool {
         let id = ui.next_auto_id();
         let mut state = ui
             .data(|data| data.get_temp::<ColorPickerState>(id))

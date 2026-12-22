@@ -5,13 +5,51 @@ use crate::studies::stepper::Stepper;
 use crate::studies::{Indicator, IndicatorValue, IndicatorValues};
 use egui::Color32;
 
-/// Klinger Volume Oscillator, as defined by Stephen J. Klinger in "Identifying Trends With Volume Analysis", Technical Analysis of Stocks & Commodities, V.15:12 (December 1997).
+/// How [`KlingerOscillator`] weighs each bar's volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KlingerMethod {
+    /// The bar's volume, positive when its typical price, (high + low + close) / 3, is unchanged
+    /// or higher than the previous bar's, and negative when it is lower. Typical prices within
+    /// 1e-10 of each other count as unchanged, and the first bar counts as lower.
+    #[default]
+    SignedVolume,
+    /// Stephen J. Klinger's 1997 volume force. Studies saved before the Method input existed
+    /// restore with it.
+    VolumeForce,
+}
+
+impl KlingerMethod {
+    /// The label study inputs show for this choice.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::SignedVolume => "Signed volume",
+            Self::VolumeForce => "Volume force",
+        }
+    }
+}
+
+/// Klinger Volume Oscillator: the short minus the long exponential average of each bar's
+/// weighted volume, with an exponential average of the result as its signal line.
 ///
-/// The trend is up when a bar's high + low + close is above the previous bar's sum, down when it is below, and unchanged when the sums are equal. `dm` is the bar's range and `cm` the cumulative range of the current trend: the previous `cm` plus `dm` while the trend continues, the previous bar's `dm` plus `dm` when it changes. The volume force is `volume * |2 * (dm / cm - 1)| * trend * 100`, the oscillator is its short EMA minus its long EMA, and the signal line is an EMA of the oscillator.
+/// With [`KlingerMethod::SignedVolume`], the default, a bar's volume counts positive when its
+/// typical price, (high + low + close) / 3, is unchanged or higher than the previous bar's and
+/// negative when it is lower. Typical prices within 1e-10 of each other count as unchanged, and
+/// the first bar counts as lower, so the oscillator starts on bar `long - 1`.
 ///
-/// There is no trend, and so no volume force, until a bar's sum first differs from the bar before. On that first trend bar `cm` is the bar's `dm`, and a bar with `cm = 0` has a volume force of 0. Each EMA starts at the mean of its first `n` inputs.
+/// With [`KlingerMethod::VolumeForce`], volume is weighted by the volume force of Stephen J.
+/// Klinger, "Identifying Trends With Volume Analysis", Technical Analysis of Stocks & Commodities,
+/// V.15:12 (December 1997). The trend is up when a bar's high + low + close is above the previous
+/// bar's sum, down when it is below, and unchanged when the sums are equal. `dm` is the bar's
+/// range and `cm` the cumulative range of the current trend: the previous `cm` plus `dm` while
+/// the trend continues, the previous bar's `dm` plus `dm` when it changes. The volume force is
+/// `volume * |2 * (dm / cm - 1)| * trend * 100`. There is no trend, and so no volume force,
+/// until a bar's sum first differs from the bar before. On that first trend bar `cm` is the
+/// bar's `dm`, and a bar with `cm = 0` has a volume force of 0.
 ///
-/// Values are `None` until the oscillator exists, then `[oscillator, signal]`, with the signal NaN until it exists.
+/// Each exponential average starts at the mean of its first `n` inputs. A bar with a non-finite
+/// high, low, close or volume has no value and is skipped. Values are `None` until the
+/// oscillator exists, then `[oscillator, signal]`, with the signal NaN until it exists.
 #[derive(Clone, Debug)]
 pub struct KlingerOscillator {
     /// Short EMA period (typically 34)
@@ -20,6 +58,7 @@ pub struct KlingerOscillator {
     long_period: usize,
     /// Signal line period (typically 13)
     signal_period: usize,
+    volume_method: KlingerMethod,
     values: IndicatorValues,
     stepper: Stepper<State>,
     /// Colors: [Klinger, Signal]
@@ -42,6 +81,7 @@ impl KlingerOscillator {
             short_period: 34,
             long_period: 55,
             signal_period: 13,
+            volume_method: KlingerMethod::default(),
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
             colors: vec![
@@ -57,6 +97,12 @@ impl KlingerOscillator {
         self.short_period = short.max(1);
         self.long_period = long.max(1);
         self.signal_period = signal.max(1);
+        self
+    }
+
+    /// Set how each bar's volume is weighed; [`KlingerMethod::SignedVolume`] by default.
+    pub fn with_method(mut self, method: KlingerMethod) -> Self {
+        self.volume_method = method;
         self
     }
 
@@ -77,7 +123,8 @@ impl Indicator for KlingerOscillator {
     crate::studies::inputs::study_inputs!(self;
         short_period: length("Short period", 1, usize::MAX),
         long_period: length("Long period", 1, usize::MAX),
-        signal_period: length("Signal period", 1, usize::MAX)
+        signal_period: length("Signal period", 1, usize::MAX),
+        volume_method: choice("Method", [KlingerMethod::SignedVolume, KlingerMethod::VolumeForce])
     ; {});
 
     fn value_format(&self) -> crate::scales::StudyFormat {
@@ -97,6 +144,7 @@ impl Indicator for KlingerOscillator {
     }
 
     fn update(&mut self, data: &[Bar], from: usize) {
+        let method = self.volume_method;
         self.stepper
             .run(data, from, &mut self.values, |state, bar| {
                 if ![bar.high, bar.low, bar.close, bar.volume]
@@ -105,42 +153,56 @@ impl Indicator for KlingerOscillator {
                 {
                     return IndicatorValue::None;
                 }
-                let Some(previous) = state.previous.replace([bar.high, bar.low, bar.close]) else {
-                    return IndicatorValue::None;
-                };
-                let sum = bar.high + bar.low + bar.close;
-                let previous_sum = previous[0] + previous[1] + previous[2];
-                let trend = if sum > previous_sum {
-                    1.0
-                } else if sum < previous_sum {
-                    -1.0
-                } else {
-                    state.trend
-                };
-                if trend == 0.0 {
-                    return IndicatorValue::None;
-                }
-                let dm = bar.high - bar.low;
-                state.cm = if state.trend == 0.0 {
-                    dm
-                } else if trend == state.trend {
-                    state.cm + dm
-                } else {
-                    previous[0] - previous[1] + dm
-                };
-                state.trend = trend;
-                let force = if state.cm == 0.0 {
-                    0.0
-                } else {
-                    bar.volume * (2.0 * (dm / state.cm - 1.0)).abs() * trend * 100.0
+                let previous = state.previous.replace([bar.high, bar.low, bar.close]);
+                let input = match method {
+                    KlingerMethod::SignedVolume => {
+                        let typical = |[high, low, close]: [f64; 3]| (high + low + close) / 3.0;
+                        // An unchanged typical price, within the usual 1e-10, counts as rising;
+                        // the first bar has none to compare with and counts as falling.
+                        let rising = previous.is_some_and(|previous| {
+                            typical([bar.high, bar.low, bar.close]) - typical(previous) >= -1e-10
+                        });
+                        if rising { bar.volume } else { -bar.volume }
+                    }
+                    KlingerMethod::VolumeForce => {
+                        let Some(previous) = previous else {
+                            return IndicatorValue::None;
+                        };
+                        let sum = bar.high + bar.low + bar.close;
+                        let previous_sum = previous[0] + previous[1] + previous[2];
+                        let trend = if sum > previous_sum {
+                            1.0
+                        } else if sum < previous_sum {
+                            -1.0
+                        } else {
+                            state.trend
+                        };
+                        if trend == 0.0 {
+                            return IndicatorValue::None;
+                        }
+                        let dm = bar.high - bar.low;
+                        state.cm = if state.trend == 0.0 {
+                            dm
+                        } else if trend == state.trend {
+                            state.cm + dm
+                        } else {
+                            previous[0] - previous[1] + dm
+                        };
+                        state.trend = trend;
+                        if state.cm == 0.0 {
+                            0.0
+                        } else {
+                            bar.volume * (2.0 * (dm / state.cm - 1.0)).abs() * trend * 100.0
+                        }
+                    }
                 };
                 let short = state.ema[0].next(
-                    force,
+                    input,
                     self.short_period,
                     2.0 / (self.short_period as f64 + 1.0),
                 );
                 let long = state.ema[1].next(
-                    force,
+                    input,
                     self.long_period,
                     2.0 / (self.long_period as f64 + 1.0),
                 );
@@ -226,9 +288,10 @@ mod tests {
         }
     }
 
-    /// Expected values follow Stephen J. Klinger, "Identifying Trends With Volume Analysis",
-    /// Technical Analysis of Stocks & Commodities, V.15:12 (December 1997), computed
-    /// independently with this file's EMA seeding (the mean of the first `n` inputs).
+    /// Pins [`KlingerMethod::VolumeForce`]: expected values follow Stephen J. Klinger,
+    /// "Identifying Trends With Volume Analysis", Technical Analysis of Stocks & Commodities,
+    /// V.15:12 (December 1997), computed independently with this file's EMA seeding (the mean of
+    /// the first `n` inputs).
     #[test]
     fn matches_klingers_definition() {
         let mut data: Vec<Bar> = (0..80)
@@ -282,7 +345,7 @@ mod tests {
             (-1382.6286621873223, -3314.135843503349),
         ];
 
-        let mut klinger = KlingerOscillator::new();
+        let mut klinger = KlingerOscillator::new().with_method(KlingerMethod::VolumeForce);
         klinger.calculate(&data);
 
         let values = klinger.values().to_rows();
@@ -331,5 +394,36 @@ mod tests {
                 .iter()
                 .all(|v| matches!(v, IndicatorValue::None))
         );
+    }
+
+    #[test]
+    fn signed_volume_counts_unchanged_typical_prices_as_rising() {
+        let data = [
+            make_bar(0.6, 0.2, 0.4, 2.0),
+            make_bar(0.7, 0.1, 0.4, 4.0),
+            make_bar(0.7, 0.1, 0.3, 6.0),
+            make_bar(0.7, 0.1, 0.3, 8.0),
+        ];
+        let mut klinger = KlingerOscillator::new().with_periods(1, 2, 1);
+        klinger.calculate(&data);
+
+        let rows = klinger.values().to_rows();
+        assert!(matches!(rows[0], IndicatorValue::None));
+        let expected = [3.0, -7.0 / 3.0, 35.0 / 9.0];
+        for (offset, &want) in expected.iter().enumerate() {
+            let bar = 1 + offset;
+            match &rows[bar] {
+                IndicatorValue::Multiple(values) => {
+                    assert_eq!(values.len(), 2, "bar {bar}");
+                    for (line, &got) in values.iter().enumerate() {
+                        assert!(
+                            (got - want).abs() <= 1e-12 * want.abs(),
+                            "bar {bar} line {line}: {got} != {want}"
+                        );
+                    }
+                }
+                other => panic!("bar {bar}: expected two lines, got {other:?}"),
+            }
+        }
     }
 }

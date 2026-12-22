@@ -1,5 +1,6 @@
 //! Lower-interval candles that the volume studies request from the host: the interval they read,
-//! the reply they accept, the chart bar each candle belongs to and the volume delta of a bar.
+//! the reply they accept, the chart bar each candle belongs to and the volume delta of a bar,
+//! and the notice shown while the chart's bars have no volume.
 
 use crate::model::{Bar, BarClock, Timeframe};
 use crate::studies::{
@@ -30,7 +31,7 @@ pub(super) fn below(clock: &BarClock) -> Option<Timeframe> {
     })
 }
 
-/// The interval the Lower interval input reads on a chart of `clock`'s interval: `chosen` when it
+/// The interval the Timeframe input reads on a chart of `clock`'s interval: `chosen` when it
 /// is a time interval no longer than the chart's, also one that does not divide it, and `None`
 /// when it is longer or trade-based. Unset, five minutes on charts of whole days, such as 1D and
 /// 2D, and [`below`] on the others. `None` on tick, volume, range, delta and subsecond charts,
@@ -50,7 +51,7 @@ pub(super) fn lower_timeframe(clock: &BarClock, chosen: Option<Timeframe>) -> Op
     }
 }
 
-/// The table `study` shows while the interval chosen in its Lower interval input is not read,
+/// The table `study` shows while the interval chosen in its Timeframe input is not read,
 /// being longer than the chart's or trade-based, on a chart that reads lower-interval candles.
 pub(super) fn notice(
     study: &str,
@@ -61,7 +62,7 @@ pub(super) fn notice(
     let chart = clock.timeframe()?;
     (below(clock).is_some() && lower_timeframe(clock, Some(chosen)).is_none()).then(|| StudyTable {
         title: study.to_owned(),
-        columns: vec!["Lower interval".to_owned()],
+        columns: vec!["Timeframe".to_owned()],
         rows: vec![vec![StudyCell::Text(format!(
             "{chosen} is not used: choose {chart} or shorter"
         ))]],
@@ -78,11 +79,11 @@ pub(super) fn request(timeframe: Timeframe) -> StudyDataRequest {
     }
 }
 
-/// The Lower interval input and its Use custom timeframe switch. Off, the study reads the
+/// The Timeframe input and its Use custom timeframe switch. Off, the study reads the
 /// automatic interval and keeps the chosen one for when the switch is turned on again.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct Choice {
-    /// The interval chosen in the Lower interval input; `None` is Auto.
+    /// The interval chosen in the Timeframe input; `None` is Auto.
     pub(super) chosen: Option<Timeframe>,
     /// The Use custom timeframe switch.
     pub(super) custom: bool,
@@ -134,12 +135,12 @@ impl Choice {
     }
 }
 
-/// The Lower interval input. Unset, it reads the interval [`lower_timeframe`] picks on a chart of
+/// The Timeframe input. Unset, it reads the interval [`lower_timeframe`] picks on a chart of
 /// `clock`'s interval, which its kind names for the settings to show.
 fn input(clock: &BarClock, chosen: Option<Timeframe>, default: Option<Timeframe>) -> StudyInput {
     StudyInput::new(
         "lower_interval",
-        "Lower interval",
+        "Timeframe",
         InputValue::Timeframe(chosen),
         InputKind::AutoTimeframe(lower_timeframe(clock, None)),
     )
@@ -322,6 +323,47 @@ fn side(candles: &[Bar], at: usize) -> Option<bool> {
     }
 }
 
+/// The notice a volume study shows while none of the chart's loaded bars has volume, as on a
+/// symbol whose data has none. It goes once a bar with volume loads.
+#[derive(Clone, Debug, Default)]
+pub(super) struct NoVolume {
+    /// Chart bars read so far; the next update reads again from here at the latest.
+    read: usize,
+    /// The first bar read with a finite volume above zero.
+    first: Option<usize>,
+    notice: Option<StudyTable>,
+}
+
+impl NoVolume {
+    /// Reads the chart bars `data[from..]` of the study `title`, keeping a volume found before
+    /// `from`.
+    pub(super) fn update(&mut self, title: &str, data: &[Bar], from: usize) {
+        let from = from.min(self.read).min(data.len());
+        if self.first.is_none_or(|at| at >= from) {
+            self.first = data[from..]
+                .iter()
+                .position(|bar| bar.volume.is_finite() && bar.volume > 0.0)
+                .map(|at| at + from);
+        }
+        self.read = data.len();
+        let wanted = !data.is_empty() && self.first.is_none();
+        if wanted != self.notice.is_some() {
+            self.notice = wanted.then(|| StudyTable {
+                title: title.to_owned(),
+                columns: vec!["Volume".to_owned()],
+                rows: vec![vec![StudyCell::Text(
+                    "This symbol's data has no volume".into(),
+                )]],
+                ..StudyTable::default()
+            });
+        }
+    }
+
+    pub(super) fn notice(&self) -> Option<&StudyTable> {
+        self.notice.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::model::{Bar, BarClock, Timeframe};
@@ -340,7 +382,8 @@ mod tests {
         &'static [[f64; 3]],
     );
 
-    /// Disabling a chosen interval keeps it for the next enable and through template restore.
+    /// Disabling a chosen interval keeps it for the next enable and through template restore;
+    /// new studies hold one minute.
     #[test]
     fn custom_timeframe_switch_keeps_the_chosen_interval() {
         use crate::studies::{ConfiguredStudy, Indicator, InputValue, StudyTemplate};
@@ -401,14 +444,12 @@ mod tests {
         for name in ["Volume Delta", "Cumulative Volume Delta"] {
             let mut study = factory.create(name).unwrap();
             study.set_bar_clock(&BarClock::new(Timeframe::Day1));
-            assert_eq!(
-                value(study.as_ref(), "lower_interval"),
-                InputValue::Timeframe(None)
-            );
+            assert_eq!(value(study.as_ref(), "lower_interval"), minute, "{name}");
+            assert_eq!(requested(study.as_ref()), Some(Timeframe::Min5), "{name}");
             study
                 .set_input("custom_interval", InputValue::Toggle(true))
                 .unwrap();
-            assert_eq!(requested(study.as_ref()), Some(Timeframe::Min5));
+            assert_eq!(requested(study.as_ref()), Some(Timeframe::Min1), "{name}");
         }
         for name in ["Up/Down Volume", "Volume Delta", "Cumulative Volume Delta"] {
             let mut study = factory.create(name).unwrap();
@@ -501,7 +542,7 @@ mod tests {
         }
     }
 
-    /// The three volume studies saved with the Lower interval unset, read or not read, on time,
+    /// The three volume studies saved with the Timeframe unset, read or not read, on time,
     /// tick and subsecond charts, restore from their templates with the inputs they were saved
     /// with, before and after the chart gives them its interval.
     #[test]
@@ -551,17 +592,114 @@ mod tests {
                 "{name} on {chart}, on the chart"
             );
         }
-        // A literal default template on origin/main 50da7fab2 keeps Auto with the switch off.
-        let saved = r#"{"name":"Up/Down Volume","inputs":[["lower_interval",{"Timeframe":null}],["custom_interval",{"Toggle":false}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.UpDownVolume.html","plots":[{"color":[30,70,32,102],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[97,22,28,102],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"Dashes","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[2,4,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
-        let template: StudyTemplate = serde_json::from_str(saved).unwrap();
-        let mut restored = template.create_with(&factory).unwrap();
-        restored.set_bar_clock(&BarClock::new(Timeframe::Day1));
-        assert_eq!(restored.settings(), template.settings);
-        let inputs = restored.inputs();
-        for (id, value) in &template.inputs {
-            assert_eq!(&inputs.iter().find(|i| i.id == *id).unwrap().value, value);
+        // Literal default templates keep Auto with the switch off, and read it once the switch is
+        // on: Up/Down Volume from origin/main 50da7fab2, Volume Delta from origin/main 88b1cfc56.
+        for saved in [
+            r#"{"name":"Up/Down Volume","inputs":[["lower_interval",{"Timeframe":null}],["custom_interval",{"Toggle":false}]],"settings":{"show_legend_values":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.UpDownVolume.html","plots":[{"color":[30,70,32,102],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[97,22,28,102],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true},{"color":[120,123,134,255],"width":1.0,"pattern":"Solid","plot_type":"Dashes","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[],"fill_between_levels":false,"level_fill_color":[2,4,2,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+            r#"{"name":"Volume Delta","inputs":[["lower_interval",{"Timeframe":null}],["custom_interval",{"Toggle":false}],["aggregation",{"Choice":0}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.VolumeDelta.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":false},{"color":[8,153,129,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true},{"color":[242,54,69,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":null,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":false,"level_fill_color":[3,6,16,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[],[],[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#,
+        ] {
+            let template: StudyTemplate = serde_json::from_str(saved).unwrap();
+            let mut restored = template.create_with(&factory).unwrap();
+            restored.set_bar_clock(&BarClock::new(Timeframe::Day1));
+            assert_eq!(restored.settings(), template.settings, "{}", template.name);
+            let inputs = restored.inputs();
+            for (id, value) in &template.inputs {
+                assert_eq!(
+                    &inputs.iter().find(|i| i.id == *id).unwrap().value,
+                    value,
+                    "{}: {id}",
+                    template.name
+                );
+            }
+            assert_eq!(restored.data_requests()[0].timeframe, Some(Timeframe::Min5));
+            restored
+                .set_input("custom_interval", InputValue::Toggle(true))
+                .unwrap();
+            assert_eq!(
+                restored.data_requests()[0].timeframe,
+                Some(Timeframe::Min5),
+                "{}",
+                template.name
+            );
         }
-        assert_eq!(restored.data_requests()[0].timeframe, Some(Timeframe::Min5));
+        // Saves that omit the interval read Auto, as they did before new studies held one minute.
+        for name in ["Volume Delta", "Cumulative Volume Delta"] {
+            let mut study = factory.create(name).unwrap();
+            study
+                .set_input("custom_interval", InputValue::Toggle(true))
+                .unwrap();
+            let mut saved = StudyTemplate::from_study(study.as_ref());
+            saved.inputs.retain(|(id, _)| id != "lower_interval");
+            let mut restored = saved.create_with(&factory).unwrap();
+            restored.set_bar_clock(&BarClock::new(Timeframe::Day1));
+            let inputs = restored.inputs();
+            let value = |id: &str| &inputs.iter().find(|i| i.id == id).unwrap().value;
+            assert_eq!(
+                value("lower_interval"),
+                &InputValue::Timeframe(None),
+                "{name}"
+            );
+            assert_eq!(
+                value("custom_interval"),
+                &InputValue::Toggle(true),
+                "{name}"
+            );
+            assert_eq!(
+                restored.data_requests()[0].timeframe,
+                Some(Timeframe::Min5),
+                "{name}"
+            );
+        }
+    }
+
+    /// While no chart bar has volume the three studies say so, before a refused interval, until a
+    /// bar with volume loads.
+    #[test]
+    fn studies_without_volume_show_a_notice() {
+        use crate::studies::{Indicator, InputValue, StudyCell};
+        let factory = IndicatorFactory::new();
+        let bar = |s: i64, volume: f64| {
+            Bar::new(Utc.timestamp_opt(s, 0).unwrap(), 1.0, 1.0, 1.0, 1.0, volume)
+        };
+        let without = [bar(0, 0.0), bar(300, 0.0), bar(600, f64::NAN)];
+        let mut with = without.to_vec();
+        with.push(bar(900, 2.0));
+        let shown = |study: &dyn Indicator| {
+            study
+                .table()
+                .map(|t| (t.title.clone(), t.columns.clone(), t.rows.clone()))
+        };
+        let text = |s: &str| vec![vec![StudyCell::Text(s.into())]];
+        for name in ["Up/Down Volume", "Volume Delta", "Cumulative Volume Delta"] {
+            let mut study = factory.create(name).unwrap();
+            study.set_bar_clock(&BarClock::new(Timeframe::Min5));
+            study
+                .set_input(
+                    "lower_interval",
+                    InputValue::Timeframe(Some(Timeframe::Hour1)),
+                )
+                .unwrap();
+            study.update_data(&without, 0, &[]);
+            assert_eq!(
+                shown(study.as_ref()),
+                Some((
+                    name.to_owned(),
+                    vec!["Volume".to_owned()],
+                    text("This symbol's data has no volume")
+                )),
+                "{name}"
+            );
+            study.update_data(&with, 3, &[]);
+            assert_eq!(
+                shown(study.as_ref()),
+                Some((
+                    name.to_owned(),
+                    vec!["Timeframe".to_owned()],
+                    text("1h is not used: choose 5min or shorter")
+                )),
+                "{name}"
+            );
+        }
     }
 
     /// A lower-interval candle that closes at its open and at the previous close takes the side
