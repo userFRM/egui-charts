@@ -1039,7 +1039,6 @@ fn held_values_follow_press_release_and_switch() {
             if touch {
                 chart.chart_options.tooltip.touch_long_press = false;
             }
-            chart.chart_options.tooltip.show_time = false;
             #[cfg(feature = "studies")]
             chart.add_indicator(Box::new(crate::studies::SMA::new(3)));
             frame(&ctx, &mut chart, 0.0, vec![]);
@@ -1103,7 +1102,7 @@ fn held_values_follow_press_release_and_switch() {
                         "volume study details are opt-in"
                     );
                     assert!(labels.contains(&"Time"));
-                    assert!(!labels.contains(&"Change"));
+                    assert!(labels.contains(&"Change"));
                     assert!(labels.contains(&"Vol"));
                     #[cfg(feature = "studies")]
                     {
@@ -1131,6 +1130,48 @@ fn held_values_follow_press_release_and_switch() {
                         if text.galley.text() == "110.00" && text.galley.job.sections[0].format.color == egui::Color32::BLUE)));
                 }
             }
+        }
+    }
+}
+
+/// The floating card, hovered or held, lists the time and the change only while their switches
+/// are on.
+#[test]
+fn floating_values_follow_the_time_and_change_switches() {
+    for held in [false, true] {
+        let ctx = egui::Context::default();
+        let mut chart = chart(&[100.0], &[110.0, 120.0]);
+        chart.chart_options.tooltip.on_long_press = held;
+        frame(&ctx, &mut chart, 0.0, vec![]);
+        let map = chart.get_chart_mapping();
+        let pos = Pos2::new(map.idx_to_x(50), map.rect.center().y);
+        for (step, (time, change)) in [(true, true), (false, true), (true, false), (false, false)]
+            .into_iter()
+            .enumerate()
+        {
+            chart.chart_options.tooltip.show_time = time;
+            chart.chart_options.tooltip.show_change = change;
+            let mut events = vec![Event::PointerMoved(pos)];
+            if held {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                });
+            }
+            let painted = shapes(&ctx, &mut chart, (step + 1) as f64 * 0.1, events);
+            let shown = |label: &str| {
+                painted
+                    .iter()
+                    .any(|shape| matches!(shape, Shape::Text(text) if text.galley.text() == label))
+            };
+            assert!(shown("Open"), "held {held}, step {step}");
+            assert_eq!(
+                (shown("Time"), shown("Change")),
+                (time, change),
+                "held {held}, step {step}"
+            );
         }
     }
 }
@@ -1571,9 +1612,9 @@ fn touch_readout_tracks_and_exits_without_following_the_live_edge() {
                             "study {label}: {mode:?}, panes {panes}, time {time}"
                         );
                     }
-                    // The held layout has no change row; the mouse hover card below has one.
+                    // The held layout lists the change, as the mouse hover card below does.
                     assert!(
-                        !painted.iter().any(|shape| matches!(shape, Shape::Text(text)
+                        painted.iter().any(|shape| matches!(shape, Shape::Text(text)
                             if text.galley.text() == "Change")),
                         "held layout: {mode:?}, panes {panes}, time {time}"
                     );
