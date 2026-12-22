@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- The terminal's chart settings offer back adjustment of continuous futures and settlement as close for a futures chart when the host supplies a callback with `Terminal::with_futures_data`. The terminal hands a futures chart's symbol and choices to the callback once its instrument resolves and whenever they differ from what it last told the host for that chart, including after Apply, undo, redo or a symbol switch, and again when a layout is opened, a layout tab is shown or the grid adds a slot. Slots beyond the arrangement's chart count are not told; tabs count every slot. Within one frame the active chart is told last, so a layout tab shown again leaves the feed on the active chart's choices for its symbol, while after a layout is opened the chart that resolves last decides. When the callback reports that the feed's history changed, every chart showing that symbol reloads. ([#4852](https://github.com/userFRM/egui-charts/issues/4852))
+
 - Options Volume Profile can draw the cumulative net gamma exposure by strike for the selected expiries in Gamma exposure mode, using the selected weight. The curve is off by default, including in saved studies, and stops before a strike whose contribution is unknown. ([#4931](https://github.com/userFRM/egui-charts/issues/4931))
 
 - Hosts can supply an exact UTC cutoff for each expiry in Options Volume Profile. The implied-volatility band uses the time left until that instant, and both expected-move methods hide the band at expiry. Date-only inputs still use the next UTC midnight. ([#4845](https://github.com/userFRM/egui-charts/issues/4845))
