@@ -320,7 +320,7 @@ pub(super) struct Frame {
     /// What [`Terminal::show`] returned.
     pub(super) actions: Vec<Action>,
     labels: Vec<(String, Pos2)>,
-    painted_labels: Vec<(String, Pos2)>,
+    painted_labels: Vec<(String, Pos2, bool)>,
     pub(super) text_input: Option<Pos2>,
 }
 
@@ -336,12 +336,19 @@ impl Frame {
     pub(super) fn painted_text_at(&self, label: &str) -> Option<Pos2> {
         self.painted_labels
             .iter()
-            .find_map(|(text, pos)| (text == label).then_some(*pos))
+            .find_map(|(text, pos, _)| (text == label).then_some(*pos))
+    }
+
+    /// The centre of the first colour-font text labelled `label`.
+    pub(super) fn painted_colour_text_at(&self, label: &str) -> Option<Pos2> {
+        self.painted_labels
+            .iter()
+            .find_map(|(text, pos, colour)| (text == label && *colour).then_some(*pos))
     }
 
     /// Every text label painted in the chart, including canvas price and time axes.
     pub(super) fn painted_texts(&self) -> impl Iterator<Item = &str> {
-        self.painted_labels.iter().map(|(text, _)| text.as_str())
+        self.painted_labels.iter().map(|(text, ..)| text.as_str())
     }
 
     /// The centre of the first control or text whose label starts with `prefix`.
@@ -402,10 +409,18 @@ pub(super) fn frame_with(
     while let Some(shape) = pending.pop() {
         match shape {
             egui::Shape::Vec(shapes) => pending.extend(shapes),
-            egui::Shape::Text(text) => painted_labels.push((
-                text.galley.text().to_owned(),
-                text.pos + text.galley.size() / 2.0,
-            )),
+            egui::Shape::Text(text) => {
+                let colour = text
+                    .galley
+                    .rows
+                    .iter()
+                    .any(|row| row.glyphs.iter().any(|glyph| glyph.is_color));
+                painted_labels.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                    colour,
+                ));
+            }
             _ => {}
         }
     }
