@@ -50,8 +50,8 @@ pub use services::{ExportContents, ExportFile};
 use egui_charts::data::Datafeed;
 use egui_charts::model::Timeframe;
 use egui_charts::services::{
-    Alerts, Broker, Chats, Marks, Notification, Notifications, Quotes, SettingsStore, Signals,
-    Storage, SymbolSearch,
+    Alerts, Broker, Chats, Marks, Notification, Notifications, PaperAccount, Quotes, SettingsStore,
+    Signals, Storage, SymbolSearch,
 };
 use egui_charts::theme::Theme;
 use egui_charts::ui::Control;
@@ -262,7 +262,25 @@ impl Terminal {
 
     /// Offers `service` in the broker picker as `tile`. Call once per broker.
     pub fn with_broker(mut self, tile: BrokerTile, service: Arc<dyn Broker>) -> Self {
-        self.services.brokers.push((tile, service));
+        self.services
+            .brokers
+            .push((tile, services::Offered::Broker(service)));
+        self
+    }
+
+    /// Offers the paper account `paper` in the broker picker as `tile`, like
+    /// [`with_broker`](Self::with_broker). While it is connected, Account settings in the account
+    /// panel open its leverage and commissions, and Reset account starts it again. A reset to
+    /// another currency or initial capital connects a new account from
+    /// [`PaperAccount::restart_with`] and offers that one in its place. The new account keeps
+    /// the settings, symbol rules, symbol types, expiries, continuous contracts, prices, quotes
+    /// and replay clock of the account it replaces, which is left as it was and is no longer
+    /// connected. Nothing is returned to the host for such a reset, so feed prices to the account
+    /// [`paper_account`](Self::paper_account) returns rather than to `paper`.
+    pub fn with_paper_account(mut self, tile: BrokerTile, paper: Arc<PaperAccount>) -> Self {
+        self.services
+            .brokers
+            .push((tile, services::Offered::Paper(paper)));
         self
     }
 
@@ -322,6 +340,42 @@ impl Terminal {
     ) -> Self {
         self.services.sounds = names;
         self.services.play = Some(Box::new(play));
+        self
+    }
+
+    /// Offers back adjustment of continuous futures and settlement as close on the Symbol tab of
+    /// the chart settings, for a chart whose instrument is a
+    /// [`SymbolType::Futures`](egui_charts::model::SymbolType::Futures) contract, and tells the
+    /// host's feed about them.
+    ///
+    /// The terminal calls `set` with a futures chart's symbol, whether to back-adjust and
+    /// whether to use the settlement as the close once the chart's instrument resolves, and then
+    /// whenever the symbol or either choice differs from what `set` was last told for that chart,
+    /// for example after the choices are applied, undone or redone, or after switching to another
+    /// futures symbol. Only the slots within the arrangement's chart count are told; tabs count
+    /// every slot. A slot forgets what `set` was told for it when it takes another chart (a
+    /// layout is opened, a layout tab is shown or the grid adds a slot), when it falls beyond the
+    /// arrangement's chart count and while its chart is not a resolved futures contract, so `set`
+    /// is called again, possibly with unchanged values, once the slot is counted and its chart
+    /// resolved.
+    ///
+    /// Within one frame the active chart is told last. For charts already resolved, as when a
+    /// layout tab is shown again, charts sharing a symbol with the active chart therefore leave
+    /// the feed on its choices. After a layout is opened each new chart is told in the frame its
+    /// instrument resolves, so the feed ends on the choices of the chart that resolves last.
+    /// `set` passes the choices to the host's feed and returns whether that changed the feed's
+    /// history: `true` reloads every chart showing that symbol, `false` leaves the charts'
+    /// history as it is.
+    ///
+    /// History requests carry no futures data choices, so charts showing the same symbol share
+    /// the feed's choices, which are the ones last handed to `set` for that symbol. A chart
+    /// starts with back adjustment off and settlement as close on; a feed that starts on those
+    /// can return `false` for a chart that keeps them.
+    pub fn with_futures_data(
+        mut self,
+        set: impl FnMut(&str, bool, bool) -> bool + 'static,
+    ) -> Self {
+        self.services.futures_data = Some(Box::new(set));
         self
     }
 
@@ -423,6 +477,42 @@ mod tests {
         assert!(
             fonts.font_data.contains_key("NotoEmoji-Regular"),
             "terminal egui build has no monochrome emoji font"
+        );
+    }
+
+    #[test]
+    fn drawing_bar_picker_offers_colour_emoji() {
+        let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("AAPL");
+        for _ in 0..6 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let screen = frame(&mut terminal, SIZE, vec![]);
+        click(
+            &mut terminal,
+            SIZE,
+            screen.text_at("Icons/Emojis").expect("Icons/Emojis button"),
+        );
+        let screen = frame(&mut terminal, SIZE, vec![]);
+        click(
+            &mut terminal,
+            SIZE,
+            screen.text_input.expect("glyph picker search"),
+        );
+        frame(
+            &mut terminal,
+            SIZE,
+            vec![egui::Event::Text("flag: france".into())],
+        );
+        let screen = frame(&mut terminal, SIZE, vec![]);
+        assert!(
+            screen.text_at("Flag: France").is_some(),
+            "the drawing bar picker must offer emoji outside the monochrome set"
+        );
+        assert!(
+            screen
+                .painted_colour_text_at("\u{1f1eb}\u{1f1f7}")
+                .is_some(),
+            "the drawing bar picker must draw emoji in colour"
         );
     }
 
