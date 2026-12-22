@@ -474,10 +474,7 @@ impl Terminal {
                     .map(|drawing| drawing.id)
                     .collect();
                 let _ = manager.edit_drawings(&ids, |drawing| drawing.visible = false);
-                let ids: Vec<SeriesId> = chart.indicators().map(|(id, _)| id).collect();
-                for id in ids {
-                    chart.set_indicator_visible(id, false);
-                }
+                chart.set_editable_indicators_hidden(true);
             }
             DrawingToolbarAction::RemoveDrawingsAndIndicators => {
                 chart.drawings_mut().clear_all();
@@ -1591,12 +1588,7 @@ mod tests {
                 .iter()
                 .all(|d| !d.visible)
         );
-        assert!(
-            terminal
-                .chart()
-                .indicators()
-                .all(|(_, study)| !study.is_visible())
-        );
+        assert!(terminal.chart().editable_indicators_hidden());
         terminal.run(Action::TopToolbar(TopToolbarAction::Undo));
         assert!(
             terminal

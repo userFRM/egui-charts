@@ -215,9 +215,8 @@ impl Terminal {
             ) => self.user_action(Self::remove_all_studies),
             Action::DrawingToolbar(DrawingToolbarAction::HideAllIndicators) => {
                 // The toolbar belongs to the drawings group, so the toggle follows the chart:
-                // hide while any study shows, show once none does. The chart's group switches
-                // hide without touching each study's own visibility, and showing also lifts a
-                // hide of every study, as the action's docs describe.
+                // The chart's group switches hide without touching each study's own visibility,
+                // and showing also lifts a hide of every study, as the action's docs describe.
                 let hide =
                     !self.chart().indicators_hidden() && !self.chart().editable_indicators_hidden();
                 self.user_action(|terminal| {
