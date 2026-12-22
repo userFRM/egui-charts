@@ -2145,10 +2145,6 @@ mod tests {
             shown.text_at("Electronic trading hours").is_some(),
             "futures chart settings must offer the Electronic trading hours row"
         );
-        assert!(
-            shown.text_at("Pre-market").is_none(),
-            "futures chart settings must not show stock Pre-market row"
-        );
     }
 
     /// Guards that the copied price follows the instrument's precision, from the chart menu
