@@ -60,6 +60,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - Completed time-based footprint aggregates and session totals survive raw tape eviction within their own bar and row budgets. History overlaps replay only the mutable suffix; incomplete coverage stays marked, and reload and replay reset replace the retained prefix.
 
+- Saved layouts keep the main series' last value label, price line and base line visibility, its base line stroke and its click tolerance, which a restored chart reset to the defaults. ([#4763](https://github.com/userFRM/egui-charts/issues/4763))
 - SVG snapshots retain Baseline fills and built-in drawings after repeated frames. ([#4762](https://github.com/userFRM/egui-charts/issues/4762))
 
 - Terminal alerts on a script study keep calculating the version of the script they were created with, also after a restart, when the Script editor applies an edited script under the same title. Before, they ran the latest script of that title. `Terminal::with_indicator_factory` gives the host's factory the same script rebuilding.
