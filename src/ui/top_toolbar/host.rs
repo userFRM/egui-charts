@@ -1,6 +1,7 @@
 //! Host buttons and dropdown entries rendered alongside the built-in toolbar controls.
 
 use crate::icons::Icon;
+use crate::ui::top_toolbar::buttons::ToolbarMenu;
 use crate::ui_kit::buttons::Button;
 use crate::ui_kit::list_item::{LabelContent, ListItem};
 use egui::Ui;
@@ -76,7 +77,7 @@ impl ToolbarEntry {
                     *action = TopToolbarAction::Host(self.id.clone());
                 }
             } else {
-                egui::Popup::menu(&response).show(|ui| {
+                egui::Popup::menu(&response).show_for(&response, |ui| {
                     ui.set_width(crate::tokens::DESIGN_TOKENS.sizing.dialog.submenu_width);
                     for item in self.items.iter().filter(|item| item.visible) {
                         ui.push_id(&item.id, |ui| {

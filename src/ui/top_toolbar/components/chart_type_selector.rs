@@ -8,6 +8,7 @@ use crate::localization as l10n;
 use crate::model::ChartType;
 use crate::theme::{Theme, ThemeExt};
 use crate::tokens::DESIGN_TOKENS;
+use crate::ui::top_toolbar::buttons::ToolbarMenu;
 use crate::ui::top_toolbar::buttons::Trigger;
 use crate::ui::top_toolbar::components::timeframe_selector::{
     favorite_star, favorite_strip, menu_frame, menu_list_height, menu_row_focus,
@@ -244,7 +245,7 @@ impl ChartTypeSelector {
             .align_alternatives(&[])
             .frame(menu_frame(ui, &theme))
             .gap(theme.spacing.xs)
-            .show(|ui| self.menu_ui(ui, &theme, max_height))
+            .show_for(&btn_res, |ui| self.menu_ui(ui, &theme, max_height))
             .map_or(ChartTypeAction::None, |menu| menu.inner);
         self.is_open = egui::Popup::is_id_open(ui.ctx(), id);
         if action == ChartTypeAction::None {

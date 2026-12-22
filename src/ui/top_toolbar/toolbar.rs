@@ -9,6 +9,7 @@ use crate::icons::{Icon, icons as embedded_icons};
 use crate::localization as l10n;
 use crate::model::Timeframe;
 use crate::theme::ThemeExt;
+use crate::ui::top_toolbar::buttons::ToolbarMenu;
 use crate::ui_kit::buttons::IconButton;
 use crate::ui_kit::list_item::{LabelContent, ListItem};
 use egui::{Role, Ui, WidgetInfo};
@@ -481,7 +482,7 @@ impl TopToolbar {
             .show(ui);
         egui::Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
+            .show_for(&response, |ui| {
                 ui.set_width(DESIGN_TOKENS.sizing.dialog.submenu_width);
                 for (control, visible) in [S::QuickSearch, S::Theme].into_iter().zip(visible) {
                     if !visible {
@@ -635,7 +636,7 @@ impl TopToolbar {
                     .align(egui::RectAlign::BOTTOM_START)
                     .align_alternatives(&[])
                     .frame(egui::Frame::popup(ui.style()).fill(ui.active_theme().ui.panel_bg))
-                    .show(|ui| self.show_indicator_templates(ui, action));
+                    .show_for(&response, |ui| self.show_indicator_templates(ui, action));
                 return;
             }
             S::Save => {
@@ -646,7 +647,7 @@ impl TopToolbar {
                     .align(egui::RectAlign::BOTTOM_START)
                     .align_alternatives(&[])
                     .frame(egui::Frame::popup(ui.style()).fill(ui.active_theme().ui.panel_bg))
-                    .show(|ui| {
+                    .show_for(&arrow, |ui| {
                         let layout_action = self.layout_menu.show_menu(ui);
                         if layout_action != LayoutAction::None {
                             *action = TopToolbarAction::Layout(layout_action);
@@ -664,7 +665,7 @@ impl TopToolbar {
                     .align(egui::RectAlign::BOTTOM_START)
                     .align_alternatives(&[])
                     .frame(egui::Frame::popup(ui.style()).fill(ui.active_theme().ui.panel_bg))
-                    .show(|ui| {
+                    .show_for(&response, |ui| {
                         ui.set_width((ui.ctx().content_rect().width() - 24.0).clamp(0.0, 240.0));
                         let font = egui::FontId::proportional(14.0);
                         ui.style_mut().override_font_id = Some(font.clone());
@@ -1218,6 +1219,67 @@ mod tests {
                 assert_eq!(chip.rect().height(), 18.0, "the {key} chip of {label}");
             }
         }
+    }
+
+    #[test]
+    fn escape_returns_focus_to_the_opening_toolbar_button() {
+        use egui::Key;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let mut toolbar = TopToolbar::new();
+        toolbar
+            .timeframe_selector
+            .set_supported_timeframes(Some(vec![Timeframe::Day1, Timeframe::Sec1]));
+        let mut harness = Harness::builder()
+            .with_size(vec2(1440.0, 900.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, (toolbar, actions): &mut (TopToolbar, Vec<TopToolbarAction>)| {
+                    let action = toolbar.show_with_menu(ui, &State, |ui| {
+                        ui.label("Host option");
+                    });
+                    if action != TopToolbarAction::None {
+                        actions.push(action);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        let _ = ui.button("Outside");
+                    });
+                },
+                (toolbar, Vec::new()),
+            );
+        harness.run_steps(4);
+        for (button, entry) in [("Menu", "Host option"), ("1 day", "Custom interval…")] {
+            harness.get_by_label(button).focus();
+            harness.run_steps(2);
+            harness.key_press(Key::Enter);
+            harness.run_steps(4);
+            harness.get_by_label(entry);
+            harness.key_press(Key::ArrowDown);
+            harness.run_steps(2);
+            harness.get_by_label(entry);
+            harness.key_press(Key::Escape);
+            harness.run_steps(3);
+            assert!(harness.query_by_label(entry).is_none());
+            assert!(harness.get_by_label(button).is_focused());
+            harness.key_press(Key::Enter);
+            harness.run_steps(4);
+            harness.get_by_label(entry);
+            harness.get_by_label("Outside").click();
+            harness.run_steps(3);
+            assert!(harness.query_by_label(entry).is_none());
+            assert!(!harness.get_by_label(button).is_focused());
+        }
+        assert!(harness.state().1.is_empty());
+
+        harness.get_by_label("1 day").click();
+        harness.run_steps(4);
+        harness.get_by_label("1 second").click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().1,
+            [TopToolbarAction::IntervalSelected(Timeframe::Sec1)]
+        );
+        assert!(harness.query_by_label("Custom interval…").is_none());
     }
 
     #[test]

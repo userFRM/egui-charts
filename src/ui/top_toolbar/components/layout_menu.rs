@@ -11,6 +11,7 @@ use crate::theme::ThemeExt;
 use crate::ui::Control;
 use crate::ui::dialogs::keyboard_shortcuts::shortcut_key_labels;
 use crate::ui::share_controls::ShareControls;
+use crate::ui::top_toolbar::buttons::ToolbarMenu;
 use crate::ui::top_toolbar::toolbar::DOWNLOAD_ICON;
 use crate::ui_kit::buttons::{ButtonSize, IconButton};
 use crate::ui_kit::list_item::{ContentContext, ListItem, ListItemContent};
@@ -935,7 +936,7 @@ impl LayoutMenu {
         crate::styles::focus::draw_focus_ring(ui, &button, ui.active_theme().radius.sm);
         egui::Popup::menu(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
+            .show_for(&button, |ui| {
                 action = self.show_menu(ui);
             });
         action
