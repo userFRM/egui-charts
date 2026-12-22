@@ -83,6 +83,14 @@ side shaded in four strengths by where its volume falls in that side's range. Th
 dominates under the imbalance settings gets a strip along its outer edge, and two dotted lines mark the value area.
 `text_color` defaults to white, so set the theme's text colour on a light chart.
 
+When the footprint depends on the chart's feed, use [`Chart::show_footprint_with`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.show_footprint_with) to prepare
+it after the chart applies updates and before it paints. The callback can read [`Chart::bars`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.bars)
+and [`Chart::trades`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.trades) and return a footprint or borrow one from a cache. It runs once per
+call, so a repeated egui pass can call it again. Trades arriving during preparation wait
+for the next draw. Candle replay skips the callback. Market replay supplies its recorded
+feed. To include the same rows in an export, reuse the prepared footprint with
+[`show_footprint`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.show_footprint) inside [`export_layout_svg`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.export_layout_svg) or [`export_layout_image`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/widget/struct.Chart.html#method.export_layout_image) before advancing the chart.
+
 ### Sell x buy profile appearance
 
 In footprint display settings, **Sell x buy profile** applies one sell x buy numeric

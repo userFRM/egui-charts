@@ -74,7 +74,7 @@ impl Chart {
     ///
     /// Returns an [`egui::Response`] for additional interaction handling.
     pub fn show(&mut self, ui: &mut Ui) -> Response {
-        self.show_content(ui, None)
+        self.show_content(ui, None, |_| None::<&Footprint>)
     }
 
     /// Keeps a cropped distribution's session and central levels readable at its visible edge.
@@ -170,17 +170,36 @@ impl Chart {
         flow: &Footprint,
         config: &FootprintConfig,
     ) -> Response {
-        self.show_content(ui, Some((flow.into(), config)))
+        self.show_footprint_with(ui, config, |_| flow)
     }
 
-    fn show_content(
+    /// Like [`show_footprint`](Self::show_footprint), but prepares the footprint after this
+    /// draw applies feed updates. `prepare` can read [`bars`](Self::bars) and [`trades`](Self::trades)
+    /// and return an owned footprint or a reference to a caller's cached one. The chart
+    /// borrows it for this draw only. Updates arriving during preparation wait for the next draw.
+    ///
+    /// Candle replay skips preparation. Market replay uses the replay feed. Otherwise
+    /// `prepare` runs once per call, including a repeated egui pass. Keep it fast and
+    /// safe to repeat. To export the same rows, pass the prepared footprint to
+    /// [`show_footprint`](Self::show_footprint) in [`export_layout_svg`](Self::export_layout_svg).
+    pub fn show_footprint_with<F: std::borrow::Borrow<Footprint>>(
         &mut self,
         ui: &mut Ui,
-        footprint: Option<(FootprintView<'_>, &FootprintConfig)>,
+        config: &FootprintConfig,
+        prepare: impl FnOnce(&Self) -> F,
+    ) -> Response {
+        self.show_content(ui, Some(config), |chart| Some(prepare(chart)))
+    }
+
+    fn show_content<F: std::borrow::Borrow<Footprint>>(
+        &mut self,
+        ui: &mut Ui,
+        config: Option<&FootprintConfig>,
+        prepare: impl FnOnce(&Self) -> Option<F>,
     ) -> Response {
         #[cfg(feature = "drawings")]
         self.layered_drawings.clear();
-        let footprint = footprint.filter(|_| self.replay.is_none());
+        let config = config.filter(|_| self.replay.is_none());
         let theme = self.theme_override.clone();
         let _theme_scope = theme
             .as_ref()
@@ -195,7 +214,10 @@ impl Chart {
             if let Some(theme) = &theme {
                 crate::theme::apply_to_style(ui.style_mut(), theme);
             }
-            self.show_themed_content(ui, footprint)
+            self.begin_frame(ui, config);
+            let prepared = config.and_then(|_| prepare(self));
+            let view = prepared.as_ref().map(|flow| flow.borrow().into());
+            self.show_themed_content(ui, view.zip(config))
         };
         // Keep the same UI scope when an override is cleared, preserving focus and widget state.
         match size {
@@ -218,11 +240,7 @@ impl Chart {
         }
     }
 
-    fn show_themed_content(
-        &mut self,
-        ui: &mut Ui,
-        footprint: Option<(FootprintView<'_>, &FootprintConfig)>,
-    ) -> Response {
+    fn begin_frame(&mut self, ui: &mut Ui, footprint: Option<&FootprintConfig>) {
         self.follow_chart_theme(&ui.active_theme());
         self.pointer_dot = false;
         self.host_events.volume_map = None;
@@ -240,13 +258,20 @@ impl Chart {
         self.sync_stored_drawings(ui.ctx());
         self.frame_clock = Some(super::change_marks::FrameClock::shown_in(ui.ctx()));
         // The pump keeps only requested series, so the open interest rows ask for theirs first.
-        self.footprint_open_interest = self
-            .footprint_statistics_rows(footprint.as_ref().map(|(_, config)| *config))
-            .is_some_and(|rows| {
-                rows.iter()
-                    .any(|row| crate::chart::overlays::OPEN_INTEREST_ROWS.contains(row))
-            });
+        self.footprint_open_interest =
+            self.footprint_statistics_rows(footprint)
+                .is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| crate::chart::overlays::OPEN_INTEREST_ROWS.contains(row))
+                });
         self.pump(ui.ctx());
+    }
+
+    fn show_themed_content(
+        &mut self,
+        ui: &mut Ui,
+        footprint: Option<(FootprintView<'_>, &FootprintConfig)>,
+    ) -> Response {
         if let Some(wait) = self.refresh_studies(ui.input(|i| i.time)) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(wait));
