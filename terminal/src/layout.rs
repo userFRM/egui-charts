@@ -71,14 +71,23 @@ impl Terminal {
         } else {
             panel_bg
         };
-        egui::Panel::top("egui_charts_terminal_toolbar")
+        let mut toolbar = egui::Panel::top("egui_charts_terminal_toolbar")
             .exact_size(self.top_toolbar.config.height + 4.0)
             .show_separator_line(false)
             .frame(panel_frame(toolbar_bg).outer_margin(egui::Margin {
                 bottom: 4,
                 ..egui::Margin::ZERO
             }))
-            .show(ui, |ui| self.show_top_toolbar(ui));
+            .show(ui, |ui| ui.new_child(egui::UiBuilder::new()))
+            .inner;
+        // Let the layout hit-test a press before drawing the toolbar, without replaying the
+        // frame. Keep the usual tab order and menu handling on other inputs.
+        let defer_toolbar = self.charts.len() > 1
+            && ui.input(|i| i.pointer.any_pressed())
+            && ui.rect_contains_pointer(ui.available_rect_before_wrap());
+        if !defer_toolbar {
+            self.show_top_toolbar(&mut toolbar);
+        }
         self.show_region(ui, Region::Left);
         self.show_region(ui, Region::Right);
         self.show_region(ui, Region::Bottom);
@@ -114,6 +123,9 @@ impl Terminal {
         }
         if self.layout.active() != self.active {
             self.activate_slot(self.layout.active());
+        }
+        if defer_toolbar {
+            self.show_top_toolbar(&mut toolbar);
         }
         for (index, chart) in self.charts.iter_mut().enumerate() {
             self.emitted.extend(
