@@ -256,6 +256,199 @@ fn older_trades_page_through_a_refused_session_but_not_an_offscreen_footprint() 
 }
 
 #[test]
+fn unpriced_history_withholds_a_retained_footprint_before_the_first_draw() {
+    use crate::model::{ChartTypeParams, FootprintStatistic, OrderSide};
+
+    let tape = [
+        (7, 41.5, 137.0),
+        (22, 42.625, 259.0),
+        (37, 43.5, 381.0),
+        (52, 44.0, 29.0),
+    ]
+    .map(|(minute, price, size)| Tick::new(at(minute), price, size, Some(OrderSide::Buy)));
+    let candles = |tf| {
+        let clock = BarClock::new(tf);
+        tape.iter()
+            .map(|t| {
+                Bar::new(
+                    clock.bar_open(t.ts),
+                    t.price,
+                    t.price,
+                    t.price,
+                    t.price,
+                    t.size,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for declared in [false, true] {
+        let feed = Arc::new(Script::default());
+        feed.prepared_footprints.store(true, Ordering::Relaxed);
+        let mut chart = fed(&feed, Some("A"));
+        chart.set_timeframe(Timeframe::Min5);
+        let mut frames = Frames::new();
+        let instrument = || Instrument::new("A").with_tick_size(0.5);
+        let send_tape = || {
+            feed.trades
+                .lock()
+                .unwrap()
+                .remove(0)
+                .send(Ok(TradePage::new(tape.to_vec(), true)))
+        };
+        frames.run(&mut chart);
+        feed.resolve().send(Ok(instrument()));
+        frames.run(&mut chart);
+        feed.page().send(page(candles(Timeframe::Min5), true));
+        send_tape();
+        frames.run(&mut chart);
+
+        chart.set_timeframe(Timeframe::Min15);
+        chart.set_chart_type(ChartType::VolumeFootprint);
+        chart.set_chart_type_params(ChartTypeParams {
+            footprint_row_ticks: 1,
+            footprint_statistics: true,
+            footprint_statistics_rows: vec![
+                FootprintStatistic::Volume,
+                FootprintStatistic::PointOfControl,
+            ],
+            ..Default::default()
+        });
+        frames.run(&mut chart);
+        feed.resolve().send(Ok(instrument()));
+        frames.run(&mut chart);
+        let bars = candles(Timeframe::Min15);
+        let mut history = HistoryPage::new(bars.clone(), true);
+        if declared {
+            history = history.with_unpriced_footprints(vec![at(15), at(15), at(37), at(60)]);
+        }
+        feed.page().send(Ok(history));
+        chart.apply_synced_time_scale(100.0, 1.0);
+        frames.time += 1.0 / 60.0;
+        let painted = shapes(&frames.ctx, &mut chart, frames.time, vec![]);
+        let bottom = chart.get_rendered_price_rect().bottom();
+        let svg = chart.export_svg(&frames.ctx, &Default::default()).unwrap();
+        for (text, visible) in [("137", true), ("259", !declared), ("381", true)] {
+            assert_eq!(
+                painted
+                    .iter()
+                    .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == text)),
+                visible,
+                "first draw: {text}"
+            );
+            assert_eq!(
+                svg.contains(&format!(">{text}</text>")),
+                visible,
+                "first export: {text}"
+            );
+        }
+        let rounded_poc = painted.iter().any(|s| {
+            matches!(s, egui::Shape::Text(t)
+                if t.pos.y >= bottom && t.galley.text().parse() == Ok(42.5_f64))
+        });
+        assert_eq!(rounded_poc, !declared);
+        let check = |chart: &Chart| {
+            assert_eq!(chart.bars(SeriesId::MAIN), bars);
+            assert!(chart.trades(SeriesId::MAIN).eq(tape.iter()));
+            let view = prepared_view(chart);
+            assert_eq!(view.span_is_complete(at(0), at(30)), !declared);
+            if declared {
+                assert!(view.bar_at(at(15)).is_none());
+            } else {
+                let bar = view.complete_bar_at(at(15)).unwrap();
+                assert_eq!(bar.levels.get(&85).unwrap().ask, 259.0);
+            }
+        };
+        check(&chart);
+        let frozen = chart.export_snapshot(&frames.ctx, &Default::default());
+        feed.footprints
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Err(FeedError::NotSupported));
+        send_tape();
+        frames.run(&mut chart);
+        check(&chart);
+        assert_eq!(
+            prepared_view(&frozen).span_is_complete(at(0), at(30)),
+            !declared
+        );
+    }
+}
+
+#[test]
+fn unpriced_history_only_applies_to_accepted_candles_on_the_current_tape() {
+    for reset in [false, true] {
+        let feed = Arc::new(Script::default());
+        let mut chart = fed(&feed, Some("A"));
+        chart.set_chart_type(ChartType::VolumeFootprint);
+        let mut frames = Frames::new();
+        frames.run(&mut chart);
+        feed.resolve()
+            .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+        frames.run(&mut chart);
+        let reply = feed.page();
+        if reset {
+            feed.sink().reset_replay(at(4));
+            frames.run(&mut chart);
+        }
+        // A conflicting candle on the page loses to this streamed bar.
+        feed.sink()
+            .push_bar(Bar::new(at(0), 110.0, 110.0, 110.0, 110.0, 5.0));
+        frames.run(&mut chart);
+        let mut candles = bars(3);
+        candles[2].volume = -1.0;
+        candles[1].time += TimeDelta::seconds(5);
+        reply.send(Ok(HistoryPage::new(candles, true)
+            .with_unpriced_footprints(vec![at(0), at(1), at(2), at(3)])));
+        frames.run(&mut chart);
+        for minute in 0..4 {
+            feed.sink().push_tick(Tick::new(
+                at(minute) + TimeDelta::seconds(10),
+                100.0,
+                3.0,
+                None,
+            ));
+        }
+        frames.run(&mut chart);
+        assert_eq!(chart.trades(SeriesId::MAIN).count(), 4);
+        let view = prepared_view(&chart);
+        for minute in 0..4 {
+            assert_eq!(
+                view.bar_at(at(minute)).is_some(),
+                reset || minute != 1,
+                "minute {minute}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unpriced_history_leaves_prepared_rows_authoritative() {
+    let feed = Arc::new(Script::default());
+    feed.prepared_footprints.store(true, Ordering::Relaxed);
+    let mut chart = fed(&feed, Some("A"));
+    chart.set_chart_type(ChartType::VolumeFootprint);
+    let mut frames = Frames::new();
+    frames.run(&mut chart);
+    feed.resolve()
+        .send(Ok(Instrument::new("A").with_tick_size(1.0)));
+    frames.run(&mut chart);
+    feed.page().send(Ok(
+        HistoryPage::new(bars(5), true).with_unpriced_footprints(vec![at(1)])
+    ));
+    frames.run(&mut chart);
+    frames.run(&mut chart);
+    deliver(
+        &feed,
+        &mut chart,
+        &mut frames,
+        prepared_page(&five_bar_tape(), at(5), true),
+    );
+    assert_five_bar_profile(&mut chart, &mut frames);
+}
+
+#[test]
 fn off_grid_trade_in_unavailable_first_page_leaves_whole_minute_unpriced() {
     check_off_grid_refusal(false);
 }

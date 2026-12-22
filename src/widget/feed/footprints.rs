@@ -475,6 +475,19 @@ impl Chart {
 }
 
 impl FeedLink {
+    /// History can still supply candles after a seek, but its declarations and
+    /// any prepared answers belong to the previous tape.
+    pub(super) fn reset_footprint_requests(&mut self) {
+        let keep = |request: &mut Request| {
+            if let Request::History { before_reset, .. } = request {
+                *before_reset = true;
+            }
+            !matches!(request, Request::Footprints(_))
+        };
+        self.pending.retain_mut(|(_, request, _)| keep(request));
+        self.retries.retain_mut(|(_, request, _)| keep(request));
+    }
+
     /// Record the whole refused bar, not just the unplaceable trade: a partial price ladder
     /// would still certify the wrong distribution. Other consumers keep the original tape.
     pub(super) fn note_unpriced_trade(
@@ -484,7 +497,7 @@ impl FeedLink {
         tick_size: Option<f64>,
         trade: &crate::model::Tick,
     ) -> bool {
-        if refused.is_empty() {
+        if refused.is_empty() && slots.is_empty() {
             return false;
         }
         let open = clock.instant_open(trade.ts);

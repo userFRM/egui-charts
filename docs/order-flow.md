@@ -143,6 +143,14 @@ A bounded request names `[since, before)`. Each reply answers one contiguous suf
 at `before`: its first bar starts the answered span, or an empty page uses
 `with_continue_before(from)`. An available empty span certifies that no executions occurred.
 Earlier unanswered history remains requestable; `count` still limits the number of bars.
+When a feed already knows that trades in a closed candle cannot be priced on the tick grid,
+it can call [`HistoryPage::with_unpriced_footprints`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/data/struct.HistoryPage.html#method.with_unpriced_footprints) with that candle's open from the request
+clock. The candle and tape stay intact. From the first draw, the chart leaves a gap instead
+of rounding those trades into footprint rows. This also applies to trades retained across
+an interval change and trades that arrive later. The declaration only affects reconstruction
+from trades. A valid prepared page can still supply the rows. Without a declaration the
+usual nearest-tick rounding applies until the feed reports an unavailable span.
+
 Use [`FootprintPage::unavailable(from, before)`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/data/struct.FootprintPage.html#method.unavailable)
 when the recording cannot supply that span. This is not empty history or a transport error.
 The chart skips automatic prepared-page retries of that span until refresh/reconnect and

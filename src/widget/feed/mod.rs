@@ -107,7 +107,9 @@ pub(crate) struct FeedLink {
     footprints_stopped: bool,
     /// Unavailable spans suppressed only for the current feed context.
     footprint_unavailable: Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
-    /// Refused time bars containing a trade that cannot be assigned its exact price row.
+    /// Declarations for kept candles survive a resume, unlike inferred gaps on an old grid.
+    declared_unpriced: BTreeSet<chrono::DateTime<chrono::Utc>>,
+    /// Time bars declared unpriced by history or found off-grid in an unavailable span.
     footprint_unpriced: BTreeSet<chrono::DateTime<chrono::Utc>>,
     /// Where older history continues after an empty page, by source: bars, trades, depth. The
     /// bar cursor keeps the oldest bar held when the feed named it and lapses once that bar goes.
@@ -161,6 +163,7 @@ enum Request {
     History {
         request: HistoryRequest,
         scroll_back: bool,
+        before_reset: bool,
     },
     Trades(TradeRequest),
     Footprints(FootprintRequest),
@@ -278,6 +281,7 @@ impl FeedLink {
             footprints_complete: true,
             footprints_stopped: true,
             footprint_unavailable: Vec::new(),
+            declared_unpriced: self.declared_unpriced.clone(),
             footprint_unpriced: self.footprint_unpriced.clone(),
             bar_cursor: None,
             trade_cursor: None,
@@ -706,6 +710,7 @@ impl Chart {
             footprints_complete: false,
             footprints_stopped: false,
             footprint_unavailable: Vec::new(),
+            declared_unpriced: BTreeSet::new(),
             footprint_unpriced: BTreeSet::new(),
             bar_cursor: None,
             trade_cursor: None,

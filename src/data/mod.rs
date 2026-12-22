@@ -633,6 +633,12 @@ pub struct HistoryPage {
     /// the chart stops paging and reports [`FeedError::InvalidData`] instead of repeating the
     /// request. Ignored on a page with bars, which continues before its oldest bar.
     pub continue_before: Option<DateTime<Utc>>,
+    /// Opens of closed time bars on this page whose trades cannot be priced on the
+    /// instrument's tick grid. Use the exact opens from [`HistoryRequest::clock`].
+    /// The chart keeps the candles and trades but leaves gaps in footprints reconstructed
+    /// from those trades, including trades already held or received later. Prepared rows
+    /// supplied by [`Datafeed::footprints`] remain authoritative. Empty by default.
+    pub unpriced_footprints: Vec<DateTime<Utc>>,
 }
 
 impl HistoryPage {
@@ -642,7 +648,15 @@ impl HistoryPage {
             bars,
             end_of_history,
             continue_before: None,
+            unpriced_footprints: Vec::new(),
         }
+    }
+
+    /// Sets [`unpriced_footprints`](Self::unpriced_footprints). An open outside the
+    /// requested range or without a matching candle on this page is ignored.
+    pub fn with_unpriced_footprints(mut self, opens: Vec<DateTime<Utc>>) -> Self {
+        self.unpriced_footprints = opens;
+        self
     }
 
     /// Sets [`continue_before`](Self::continue_before).

@@ -170,10 +170,7 @@ impl Chart {
             .any(|(id, updates)| link.subscription == Some(*id) && updates.reset);
         // A reset in this drain invalidates earlier footprint answers before admission.
         if reset {
-            link.pending
-                .retain(|(_, request, _)| !matches!(request, Request::Footprints(_)));
-            link.retries
-                .retain(|(_, request, _)| !matches!(request, Request::Footprints(_)));
+            link.reset_footprint_requests();
         }
         let mut paged_rates = false;
         let mut answers = std::collections::VecDeque::from(drained.answers);
@@ -217,8 +214,12 @@ impl Chart {
                 Request::History {
                     request: asked,
                     scroll_back,
+                    before_reset,
                 } => match result::<HistoryPage>(answer) {
-                    Ok(page) => {
+                    Ok(mut page) => {
+                        if before_reset {
+                            page.unpriced_footprints.clear();
+                        }
                         paged_rates |= !page.bars.is_empty();
                         self.apply_page(&mut link, &asked, page, scroll_back);
                     }
@@ -321,11 +322,9 @@ impl Chart {
                 link.footprints_complete = false;
                 link.footprints_stopped = false;
                 link.footprint_unavailable.clear();
+                link.declared_unpriced.clear();
                 link.footprint_unpriced.clear();
-                link.pending
-                    .retain(|(_, request, _)| !matches!(request, Request::Footprints(_)));
-                link.retries
-                    .retain(|(_, request, _)| !matches!(request, Request::Footprints(_)));
+                link.reset_footprint_requests();
                 if link.footprint.is_some() {
                     link.footprint = link
                         .footprint(None, &[])
@@ -718,6 +717,7 @@ impl Chart {
         link.footprint_unavailable.clear();
         link.footprint_unpriced.clear();
         if !resume {
+            link.declared_unpriced.clear();
             link.footprints_complete = false;
             link.footprint = link
                 .footprint(None, &[])
@@ -734,6 +734,12 @@ impl Chart {
             // The last bar may have missed trades while paused: the page or the stream rebuilds it.
             let last = self.pop_bars(SeriesId::MAIN, 1);
             link.resumed_from = last.first().map(|bar| link.clock.bar_open(bar.time));
+            let held = self.bars(SeriesId::MAIN);
+            link.declared_unpriced.retain(|open| {
+                held.binary_search_by_key(open, |bar| link.clock.bar_open(bar.time))
+                    .is_ok()
+            });
+            link.footprint_unpriced.extend(&link.declared_unpriced);
             // Kept bars from the stream are history now: the latest page counts their trades too.
             self.from_ticks.clear();
         } else {
@@ -778,6 +784,7 @@ impl Chart {
         let reply = link.reply(Request::History {
             request: request.clone(),
             scroll_back: false,
+            before_reset: false,
         });
         link.feed.history(request, reply);
     }
@@ -812,13 +819,13 @@ impl Chart {
             flow.live.replay_before().is_some()
                 && Some(flow.live.tick_size()) != link.instrument.as_ref().and_then(|i| i.tick_size)
         }) {
+            link.footprint_unpriced.clone_from(&link.declared_unpriced);
             link.footprint = link
                 .footprint(None, &self.state.data().bars)
                 .map(crate::data::FootprintState::new);
             link.footprints_complete = false;
             link.footprints_stopped = false;
             link.footprint_unavailable.clear();
-            link.footprint_unpriced.clear();
         }
         link.rebuild_bubbles(&self.state.data().bars);
         if !allowed {
@@ -883,6 +890,39 @@ impl Chart {
         };
         let reply = link.reply(Request::Trades(request.clone()));
         link.feed.trades(request, reply);
+    }
+
+    /// Match exact opens on the accepted page. As in the merge, a streamed candle
+    /// wins over conflicting history, but a candle built from ticks can join the page.
+    fn unpriced_opens(
+        &self,
+        asked: &HistoryRequest,
+        page: &mut HistoryPage,
+    ) -> Vec<chrono::DateTime<chrono::Utc>> {
+        if page.unpriced_footprints.is_empty() || asked.timeframe.is_trade_based() {
+            return Vec::new();
+        }
+        let held = self.bars(SeriesId::MAIN);
+        let mut unpriced = Vec::new();
+        page.unpriced_footprints.sort_unstable();
+        for bar in &page.bars {
+            let open = asked.clock.bar_open(bar.time);
+            if asked.since.is_some_and(|since| open < since)
+                || page.unpriced_footprints.binary_search(&open).is_err()
+                || !crate::data::merge::valid(bar)
+                || bar.is_whitespace()
+            {
+                continue;
+            }
+            if let Ok(i) = held.binary_search_by_key(&open, |b| asked.clock.bar_open(b.time))
+                && !self.from_ticks.contains_key(&held[i].time)
+                && !same_values(&held[i], bar)
+            {
+                continue;
+            }
+            unpriced.push(open);
+        }
+        unpriced
     }
 
     /// Merges a page of history and ends scroll-back when the feed has nothing older. An empty
@@ -954,8 +994,22 @@ impl Chart {
                 })
                 .map(|bar| bar.time)
         });
+        let unpriced = self.unpriced_opens(asked, &mut page);
         let incoming = page.bars.into_iter().map(|bar| (bar, Origin::History));
         self.apply_by(&link.clock, incoming.collect());
+        if !unpriced.is_empty() {
+            let held = self.bars(SeriesId::MAIN);
+            for open in unpriced {
+                if let Ok(i) = held.binary_search_by_key(&open, |bar| link.clock.bar_open(bar.time))
+                    && !held[i].is_whitespace()
+                    && !self.from_ticks.contains_key(&held[i].time)
+                {
+                    link.declared_unpriced.insert(open);
+                    link.footprint_unpriced.insert(open);
+                }
+            }
+            link.discard_unpriced_footprints();
+        }
         // Paged executions on a trade-based interval fill the bars they rebuild.
         if link.footprint.is_some() && link.clock.timeframe().is_some_and(|tf| tf.is_trade_based())
         {
@@ -1400,6 +1454,7 @@ impl Chart {
         let reply = link.reply(Request::History {
             request: request.clone(),
             scroll_back: true,
+            before_reset: false,
         });
         link.feed.history(request, reply);
     }
