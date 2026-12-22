@@ -395,12 +395,12 @@ impl CandlestickPatterns {
         for (on, pattern) in self.patterns.iter_mut().zip(&PATTERNS) {
             *on = keep(pattern.label);
         }
-        // A choice that splits a family's sides keeps the side toggles, so it saves as chosen.
-        self.sided |= PATTERNS.iter().zip(self.patterns).any(|(pattern, on)| {
-            PATTERNS.iter().zip(self.patterns).any(|(other, other_on)| {
-                family(other.label) == family(pattern.label) && other_on != on
-            })
-        });
+        // A family's sides are adjacent in toggle order. Keep side toggles once split.
+        self.sided = self.sided
+            || PATTERNS
+                .windows(2)
+                .zip(self.patterns.windows(2))
+                .any(|(pair, on)| on[0] != on[1] && family(pair[0].label) == family(pair[1].label));
         self
     }
 
@@ -2024,6 +2024,36 @@ mod tests {
         ("Upside Tasuki Gap - Bullish", 0, "UTG",
             &[(100.0, 104.25, 99.75, 104.0), (104.5, 105.25, 104.25, 105.0), (104.25, 104.5, 104.0, 104.125)], &[]),
     ];
+
+    #[test]
+    fn pattern_families_are_contiguous_in_toggle_order() {
+        let mut families = std::collections::HashSet::new();
+        for group in PATTERNS.chunk_by(|a, b| family(a.label) == family(b.label)) {
+            let name = family(group[0].label);
+            assert!(families.insert(name), "{name} has non-adjacent toggles");
+        }
+    }
+
+    #[test]
+    fn choosing_patterns_visits_each_label_once_and_keeps_side_toggles() {
+        let next = std::cell::Cell::new(0);
+        let study = CandlestickPatterns::new(PatternTrend::Sma50).with_patterns(|label| {
+            let i = next.get();
+            assert_eq!(label, PATTERNS[i].label);
+            next.set(i + 1);
+            label == "Abandoned Baby - Bullish"
+        });
+        assert_eq!(next.get(), PATTERNS.len());
+        assert!(study.sided);
+        let doji = study.with_patterns(|label| label == "Doji");
+        assert!(doji.sided);
+        assert_eq!(doji.patterns, PATTERNS.map(|p| p.label == "Doji"));
+        assert!(
+            !CandlestickPatterns::default()
+                .with_patterns(|label| label == "Doji")
+                .sided
+        );
+    }
 
     /// Each pattern's own study, after bars of body 1 that set the body average and without
     /// a trend filter, marks its abbreviation on its own line and rejects each near miss.
