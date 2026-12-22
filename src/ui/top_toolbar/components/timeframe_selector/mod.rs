@@ -336,18 +336,23 @@ impl TimeframeSelector {
         self
     }
 
+    // Hosts can write the custom list directly. Each interval must own just one widget ID.
+    fn custom_choices(&self) -> impl Iterator<Item = Timeframe> {
+        let mut seen = HashSet::new();
+        self.custom_timeframes
+            .iter()
+            .copied()
+            .filter(move |tf| !PRESETS.contains(tf) && seen.insert(*tf))
+    }
+
     /// Show favorite interval buttons and the interval menu trigger.
     pub fn show(&mut self, ui: &mut Ui) -> TimeframeAction {
         let extra = retain_non_favorite(&mut self.last_non_favorite, self.current, &self.favorites)
             .filter(|tf| self.supports(*tf));
         let favorites: Vec<_> = PRESETS
             .iter()
-            .chain(
-                self.custom_timeframes
-                    .iter()
-                    .filter(|tf| !PRESETS.contains(tf)),
-            )
             .copied()
+            .chain(self.custom_choices())
             .filter(|tf| {
                 self.favorites.contains(tf)
                     && self.supports(*tf)
@@ -464,10 +469,12 @@ impl TimeframeSelector {
                 toggle_favorite: &mut toggle_favorite,
                 hide: &mut hide,
             };
-            let response = ListItem::new()
-                .selected(current == tf)
-                .height(ROW_H)
-                .show(ui, content);
+            let response = choice_button(ui, tf, |ui| {
+                ListItem::new()
+                    .selected(current == tf)
+                    .height(ROW_H)
+                    .show(ui, content)
+            });
             if hide {
                 TimeframeAction::Hide(tf)
             } else if toggle_favorite {
@@ -550,14 +557,8 @@ impl TimeframeSelector {
                     }
                 }
                 let custom: Vec<_> = self
-                    .custom_timeframes
-                    .iter()
-                    .copied()
-                    .filter(|tf| {
-                        !PRESETS.contains(tf)
-                            && self.supports(*tf)
-                            && !self.hidden_timeframes.contains(tf)
-                    })
+                    .custom_choices()
+                    .filter(|tf| self.supports(*tf) && !self.hidden_timeframes.contains(tf))
                     .collect();
                 if !custom.is_empty() && section_header(ui, theme, "Custom", !first) {
                     for tf in &custom {
@@ -651,12 +652,23 @@ pub(super) fn retain_non_favorite<T: Copy + Eq + Hash>(
     last.filter(|choice| !favorites.contains(choice))
 }
 
+// With push_id alone, egui still mixes the position into the button's automatic ID.
+fn choice_button(
+    ui: &mut Ui,
+    choice: impl egui::AsIdSalt,
+    show: impl FnOnce(&mut Ui) -> egui::Response,
+) -> egui::Response {
+    let id = ui.unique_id().with(choice);
+    ui.scope_builder(egui::UiBuilder::new().scope_id(id), show)
+        .inner
+}
+
 /// The toolbar buttons of a control with a menu of choices and starred favourites. Without
 /// `favorites` (the starred choices in menu order) it is one button for `current` that opens the
 /// menu. Otherwise there is a button for each favourite, then one for `extra`, then a chevron
 /// named `menu_name` that opens the menu, and `current`'s button is pressed. Returns the menu's
 /// anchor and the choice whose button was clicked.
-pub(super) fn favorite_strip<T: Copy + PartialEq>(
+pub(super) fn favorite_strip<T: Copy + PartialEq + egui::AsIdSalt>(
     ui: &mut Ui,
     current: T,
     favorites: Vec<T>,
@@ -668,21 +680,27 @@ pub(super) fn favorite_strip<T: Copy + PartialEq>(
     if favorites.is_empty() {
         return (button(ui, current).show(ui, open), None);
     }
-    let mut clicked = None;
-    for choice in favorites.into_iter().chain(extra) {
-        if button(ui, choice).show(ui, choice == current).clicked() {
-            clicked = Some(choice);
+    // Like a lone trigger, a strip consumes one parent ID regardless of its length.
+    ui.push_id(menu_name, |ui| {
+        let mut clicked = None;
+        for choice in favorites.into_iter().chain(extra) {
+            let response = choice_button(ui, choice, |ui| {
+                button(ui, choice).show(ui, choice == current)
+            });
+            if response.clicked() {
+                clicked = Some(choice);
+            }
         }
-    }
-    let menu = Trigger {
-        icon: Some(&embedded_icons::CHEVRON_DOWN),
-        name: menu_name.to_owned(),
-        label: String::new(),
-        min_width: 0.0,
-        filled: false,
-    }
-    .show(ui, open);
-    (menu, clicked)
+        let menu = Trigger {
+            icon: Some(&embedded_icons::CHEVRON_DOWN),
+            name: menu_name.to_owned(),
+            label: String::new(),
+            min_width: 0.0,
+            filled: false,
+        };
+        (choice_button(ui, "menu", |ui| menu.show(ui, open)), clicked)
+    })
+    .inner
 }
 
 /// Width of the star's slot at the end of a menu row.
@@ -892,6 +910,88 @@ impl ListItemContent for TimeframeRow<'_> {
 mod tests {
     use super::*;
     use crate::model::Timeframe as Model;
+
+    #[test]
+    fn pending_clicks_follow_the_interval_or_expire_when_it_disappears() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let seven = Model::Custom(NonZeroU64::new(7).unwrap());
+        let seventeen = Model::Custom(NonZeroU64::new(17).unwrap());
+        let all = [
+            Model::Sec1,
+            Model::Sec2,
+            Model::Sec5,
+            Model::Sec10,
+            Model::Sec30,
+            seven,
+            seventeen,
+        ];
+        for favorites in [false, true] {
+            for (label, expected) in [
+                ("1 second", None),
+                ("5 seconds", Some(Model::Sec5)),
+                ("30 seconds", Some(Model::Sec30)),
+                ("7 seconds", Some(seven)),
+                ("17 seconds", Some(seventeen)),
+                ("Guide", None),
+            ] {
+                let mut selector = TimeframeSelector::new(Model::Sec10);
+                selector.set_supported_timeframes(Some(all.to_vec()));
+                selector.custom_timeframes = vec![seven, seventeen];
+                if favorites {
+                    selector.favorites.extend(all);
+                }
+                let mut harness = Harness::builder()
+                    .with_size(vec2(900.0, 900.0))
+                    .with_context_setup(egui_extras::install_image_loaders)
+                    .build_ui_state(
+                        |ui,
+                         (selector, actions, guide): &mut (
+                            TimeframeSelector,
+                            Vec<TimeframeAction>,
+                            usize,
+                        )| {
+                            ui.horizontal(|ui| {
+                                let action = selector.show(ui);
+                                if action != TimeframeAction::None {
+                                    actions.push(action);
+                                }
+                                if ui.button("Guide").clicked() {
+                                    *guide += 1;
+                                }
+                            });
+                        },
+                        (selector, Vec::new(), 0),
+                    );
+                harness.run();
+                if !favorites {
+                    harness.get_by_label("10 seconds").click_accesskit();
+                    harness.run();
+                }
+                // Queue a click from the old tree, then change the choices before delivery.
+                harness.get_by_label(label).click_accesskit();
+                let selector = &mut harness.state_mut().0;
+                selector.set_supported_timeframes(Some(all[2..].to_vec()));
+                selector.custom_timeframes.reverse();
+                if label == "Guide" {
+                    selector.favorites.clear();
+                }
+                harness.step();
+                let (selector, actions, guide) = harness.state();
+                assert_eq!(*guide, usize::from(label == "Guide"), "{label}");
+                assert_eq!(
+                    selector.current,
+                    expected.unwrap_or(Model::Sec10),
+                    "{label}"
+                );
+                assert_eq!(
+                    actions.as_slice(),
+                    expected.map(TimeframeAction::Select).as_slice(),
+                    "{label}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn interval_buttons_retain_last_non_favorite_without_duplicates() {
@@ -1334,7 +1434,7 @@ mod tests {
                     }
                 );
             } else {
-                selector.custom_timeframes = vec![Model::Min5, range(100), range(25)];
+                selector.custom_timeframes = vec![Model::Min5, range(100), range(25), range(25)];
                 selector.favorites = HashSet::from([Model::Min5, range(100)]);
             }
             selector.set_supported_timeframes(Some(vec![
