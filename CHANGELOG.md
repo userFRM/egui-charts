@@ -28,6 +28,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Opening a saved layout keeps each chart's own currency or unit conversion instead of replacing it with the active chart's. ([#4035](https://github.com/userFRM/egui-charts/issues/4035))
 - Missing values in the Data Window, legend and floating values card use the same en dash as the data table, which the bundled fonts can display. ([#4749](https://github.com/userFRM/egui-charts/issues/4749))
 - In short windows, the Go to date calendar scrolls without moving the title, Go or Cancel. This also applies to custom ranges. ([#4967](https://github.com/userFRM/egui-charts/issues/4967))
 
