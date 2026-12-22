@@ -488,6 +488,10 @@ pub struct DemoApp {
     quotes: Arc<feeds::DemoQuotes>,
     // The watchlist file the user is choosing, until it is read.
     watchlist_import: Option<std::sync::mpsc::Receiver<WatchlistFile>>,
+    // What saving an exported watchlist reports once its file is written, `None` when the user
+    // cancels the choice of destination.
+    #[cfg(not(target_arch = "wasm32"))]
+    watchlist_export: Option<std::sync::mpsc::Receiver<Option<String>>>,
     /// Reports a browser fullscreen request that the browser turned down after it was made.
     #[cfg(target_arch = "wasm32")]
     fullscreen_refusal: Option<std::sync::mpsc::Receiver<()>>,
@@ -944,6 +948,8 @@ impl DemoApp {
             ),
             quotes,
             watchlist_import: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            watchlist_export: None,
             #[cfg(target_arch = "wasm32")]
             fullscreen_refusal: None,
             watchlist_wide: false,
@@ -2264,6 +2270,8 @@ impl eframe::App for DemoApp {
         // Drive replay before laying out the chart so its window is current.
         self.poll_recording(&ctx);
         self.poll_watchlist_file();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_watchlist_export();
         #[cfg(target_arch = "wasm32")]
         self.poll_fullscreen_refusal();
         self.advance_replay();
@@ -3850,7 +3858,14 @@ impl DemoApp {
             WatchlistAction::AdvancedView => self.watchlist_wide = true,
             WatchlistAction::CompactView => self.watchlist_wide = false,
             WatchlistAction::Import => self.pick_watchlist_file(ctx),
-            WatchlistAction::Export { text, .. } => self.save_text("watchlist.txt", &text),
+            WatchlistAction::Export { name, text } => {
+                let file = watchlist_file_name(&name);
+                // The web downloads the file; native hosts ask where to save it.
+                #[cfg(target_arch = "wasm32")]
+                self.save_text(&file, &text);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.save_watchlist(ctx, file, text);
+            }
             WatchlistAction::None => {}
             _ => {}
         }
@@ -3957,6 +3972,52 @@ impl DemoApp {
             let _ = tx.send(result);
             ctx.request_repaint();
         });
+    }
+
+    /// Asks where to save an exported watchlist, suggesting `file`, and writes `text` there;
+    /// [`Self::poll_watchlist_export`] reports the result. Tests save in
+    /// [`watchlist_test_export_dir`] instead, as they cannot answer a dialog. An export waiting
+    /// for its destination keeps its dialog the only one.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_watchlist(&mut self, ctx: &egui::Context, file: String, text: String) {
+        if self.watchlist_export.is_some() {
+            self.notify("An export is already waiting for a destination");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.watchlist_export = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            let path = Some(watchlist_test_export_dir().join(&file));
+            #[cfg(not(test))]
+            let path = rfd::FileDialog::new()
+                .set_file_name(&file)
+                .add_filter("Text", &["txt"])
+                .save_file();
+            let saved = path.map(|path| match std::fs::write(&path, text) {
+                Ok(()) => format!("Export successful: {}", path.display()),
+                Err(error) => format!("Export failed: {error}"),
+            });
+            let _ = tx.send(saved);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Reports a saved watchlist export once its file is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_watchlist_export(&mut self) {
+        let Some(rx) = self.watchlist_export.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(message)) => self.notify(message),
+            Ok(None) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.watchlist_export = Some(rx),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.notify("Watchlist export failed")
+            }
+        }
     }
 
     /// Imports the chosen watchlist file as a list named after the file without its extension.
@@ -5551,6 +5612,32 @@ fn configure_paper(paper: &egui_charts::services::PaperAccount) {
         settings.commission_per_unit_classes = Some(vec![SymbolType::Futures, SymbolType::Option]);
         paper.set_settings(settings);
     }
+}
+
+/// The file a watchlist exports to: the list's name in its own case, so that importing the file
+/// gives the name back, with characters a file name cannot hold replaced and no dot or space at
+/// either end.
+fn watchlist_file_name(name: &str) -> String {
+    let stem: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"/\:*?"<>|"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    format!("{}.txt", if stem.is_empty() { "watchlist" } else { stem })
+}
+
+/// Where tests save exported watchlists: a directory of this test process's own.
+#[cfg(test)]
+fn watchlist_test_export_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("egui-charts-watchlist-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 /// Default export destination, named from a path-safe symbol and the local time to the second,
@@ -16238,6 +16325,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A watchlist's file keeps the list's case and cannot name another directory or be left
+    /// without a name.
+    #[test]
+    fn watchlist_file_names_keep_case_and_stay_in_their_directory() {
+        for (name, file) in [
+            ("Tech", "Tech.txt"),
+            ("Tech v2.1", "Tech v2.1.txt"),
+            ("../a/b\\c:d", "_a_b_c_d.txt"),
+            ("a*b?|", "a_b__.txt"),
+            (" .Hidden. ", "Hidden.txt"),
+            (" .. ", "watchlist.txt"),
+            ("Tech\nNew", "Tech_New.txt"),
+        ] {
+            assert_eq!(watchlist_file_name(name), file, "{name}");
+        }
+    }
+
+    /// Export list… saves a list in a file named after it, which imports as a list of the same
+    /// name and text, and exporting another list leaves that file as it was.
+    #[test]
+    fn an_exported_watchlist_saves_under_its_name_and_imports_back() {
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        struct RemoveDir(std::path::PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = RemoveDir(watchlist_test_export_dir());
+        let export = |app: &mut DemoApp, name: &str, text: &str| {
+            app.handle_watchlist_action(
+                &ctx,
+                WatchlistAction::Export {
+                    name: name.to_owned(),
+                    text: text.to_owned(),
+                },
+            );
+            // The save runs on its own thread; frames report it once the file is written.
+            for _ in 0..500 {
+                if app.watchlist_export.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                settle(app, &ctx);
+            }
+            let message = &app.toasts.toasts().last().unwrap().message;
+            std::path::PathBuf::from(
+                message
+                    .strip_prefix("Export successful: ")
+                    .unwrap_or_else(|| panic!("{message}")),
+            )
+        };
+        let tech_text = "NASDAQ:AAPL,###Chips,NASDAQ:NVDA";
+        let tech = export(&mut app, "Tech", tech_text);
+        assert_eq!(tech, dir.0.join("Tech.txt"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.watchlist_import = Some(rx);
+        let file = tech.file_name().unwrap().to_string_lossy().into_owned();
+        tx.send(Ok(Some((file, std::fs::read(&tech).unwrap()))))
+            .unwrap();
+        settle(&mut app, &ctx);
+        let list = app.watchlist.lists().last().unwrap();
+        assert_eq!(list.name, "Tech");
+        assert_eq!(list.to_text(), tech_text);
+
+        let crypto = export(&mut app, "Crypto", "BINANCE:BTCUSDT");
+        assert_eq!(crypto, dir.0.join("Crypto.txt"));
+        assert_eq!(std::fs::read_to_string(&tech).unwrap(), tech_text);
+        assert_eq!(std::fs::read_to_string(&crypto).unwrap(), "BINANCE:BTCUSDT");
+    }
+
+    /// A watchlist export reports its result once: nothing while its dialog is open or after a
+    /// cancel, the saved file's message, and a failure when its thread ends without a word. A
+    /// second export while one waits for its destination says so and keeps the waiting one.
+    #[test]
+    fn a_watchlist_export_reports_its_result_once() {
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        let count = |app: &DemoApp, message: &str| {
+            app.toasts
+                .toasts()
+                .iter()
+                .filter(|toast| toast.message == message)
+                .count()
+        };
+        let saved = "Export successful: /exports/Tech.txt";
+        let failed = "Watchlist export failed";
+        let waiting = "An export is already waiting for a destination";
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.watchlist_export = Some(rx);
+        let before = app.toasts.toasts().len();
+        settle(&mut app, &ctx);
+        assert_eq!(app.toasts.toasts().len(), before);
+        assert!(app.watchlist_export.is_some());
+
+        app.handle_watchlist_action(
+            &ctx,
+            WatchlistAction::Export {
+                name: "Crypto".to_owned(),
+                text: "BINANCE:BTCUSDT".to_owned(),
+            },
+        );
+        assert_eq!(count(&app, waiting), 1);
+        tx.send(Some(saved.to_owned())).unwrap();
+        settle(&mut app, &ctx);
+        assert_eq!(count(&app, saved), 1);
+        assert!(app.watchlist_export.is_none());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.watchlist_export = Some(rx);
+        let before = app.toasts.toasts().len();
+        tx.send(None).unwrap();
+        settle(&mut app, &ctx);
+        assert_eq!(app.toasts.toasts().len(), before);
+        assert!(app.watchlist_export.is_none());
+
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        app.watchlist_export = Some(rx);
+        drop(tx);
+        settle(&mut app, &ctx);
+        assert_eq!(count(&app, failed), 1);
+        assert!(app.watchlist_export.is_none());
     }
 
     #[test]
