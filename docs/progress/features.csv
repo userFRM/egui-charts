@@ -931,7 +931,7 @@ Terminal,Strategy tester,Export trades and report,incomplete,host,terminal/src/t
 Terminal,Templates and layouts,"Create new, rename and make a copy of a layout",incomplete,host,terminal/src/layouts.rs,4055
 Terminal,Templates and layouts,Indicator templates,incomplete,host,terminal/src/compare.rs,
 Terminal,Templates and layouts,Open a saved layout; layout list with favourites and delete,incomplete,host,terminal/src/layouts.rs,2934
-Terminal,Templates and layouts,Persist preferences,incomplete,host,terminal/src/time.rs,3765;3743
+Terminal,Templates and layouts,Persist preferences,incomplete,host,terminal/src/drawings.rs;terminal/src/time.rs,3765;3743
 Terminal,Templates and layouts,Save chart layout,incomplete,host,terminal/src/layouts.rs,2934
 Terminal,Toolbars and panels,Bottom time bar,incomplete,host,terminal/src/time.rs;terminal/src/compare.rs,3797;3807;3151
 Terminal,Toolbars and panels,Compare / add symbol dialog,incomplete,host,terminal/src/compare.rs,3822
