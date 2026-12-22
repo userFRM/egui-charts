@@ -32,6 +32,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- The terminal's Copy price copies the text its menu row shows, on the clicked pane's or series' scale, where it wrote the price at the instrument's precision, and the series menu of a compared series opens its alert on that series' symbol, where it named the chart's. ([#4898](https://github.com/userFRM/egui-charts/issues/4898))
 - The terminal's Icons/Emojis picker offers the full Unicode emoji set in colour, and placed emoji, signposts and the Magic cursor's confetti draw in colour. ([#4386](https://github.com/userFRM/egui-charts/issues/4386))
 - The terminal keeps the flags of watchlist symbols that no list holds across restarts. ([#4045](https://github.com/userFRM/egui-charts/issues/4045))
 - Opening a saved layout keeps each chart's own currency or unit conversion instead of replacing it with the active chart's. ([#4035](https://github.com/userFRM/egui-charts/issues/4035))
