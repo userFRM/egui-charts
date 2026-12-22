@@ -452,7 +452,11 @@ mod tests {
             let mut terminal = terminal();
             settle(&mut terminal);
             let destination = terminal.chart_mut().add_pane();
-            assert!(terminal.chart_mut().move_series_to_pane(SeriesId::MAIN, destination));
+            assert!(
+                terminal
+                    .chart_mut()
+                    .move_series_to_pane(SeriesId::MAIN, destination)
+            );
             let main_scale = terminal.chart().series_scale(SeriesId::MAIN);
 
             assert!(
@@ -497,7 +501,9 @@ mod tests {
             } else {
                 // The moved series still gets a price axis in the pane that owns it.
                 assert!(
-                    labels.iter().filter_map(|text| text.replace(',', "").parse::<f64>().ok())
+                    labels
+                        .iter()
+                        .filter_map(|text| text.replace(',', "").parse::<f64>().ok())
                         .any(|price| (price - close).abs() < 0.000_05),
                     "no painted comparison price near {close:.5}: {labels:?}"
                 );
