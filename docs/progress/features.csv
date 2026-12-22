@@ -904,8 +904,8 @@ Terminal,Alerts,Inline alert creation forms in the alerts panel,unverified,host,
 Terminal,Alerts,Notification: in-app popup when an alert fires,incomplete,host,terminal/src/alerts.rs,3767
 Terminal,Chart settings and themes,Alerts tab,incomplete,host,terminal/src/alerts.rs;terminal/src/studies.rs,3767
 Terminal,Chart settings and themes,Futures data choices,unverified,host,terminal/src/lib.rs;terminal/src/services.rs;terminal/src/studies.rs,4852
-Terminal,Compare and overlay,Compare on a new price scale,unverified,host,terminal/src/compare.rs,
-Terminal,Compare and overlay,Compare symbol,unverified,host,terminal/src/compare.rs,
+Terminal,Compare and overlay,Compare on a new price scale,unverified,host,terminal/src/compare.rs,4750
+Terminal,Compare and overlay,Compare symbol,unverified,host,terminal/src/compare.rs,4750
 Terminal,Crosshair and interaction,"Chart, series and drawing context menus",incomplete,host,terminal/src/drawings.rs;terminal/src/studies.rs;terminal/src/panels.rs;terminal/src/trading.rs;terminal/src/commands.rs,3479
 Terminal,Crosshair and interaction,Hover tooltip and floating data window,incomplete,host,terminal/src/drawings.rs,4034
 Terminal,Datafeed API,Quotes for watchlist and details,incomplete,host,terminal/src/panels.rs,3285
@@ -931,7 +931,7 @@ Terminal,Strategy tester,Export trades and report,incomplete,host,terminal/src/t
 Terminal,Templates and layouts,"Create new, rename and make a copy of a layout",incomplete,host,terminal/src/layouts.rs,4055
 Terminal,Templates and layouts,Indicator templates,incomplete,host,terminal/src/compare.rs,
 Terminal,Templates and layouts,Open a saved layout; layout list with favourites and delete,incomplete,host,terminal/src/layouts.rs,2934
-Terminal,Templates and layouts,Persist preferences,incomplete,host,terminal/src/time.rs,3765;3743
+Terminal,Templates and layouts,Persist preferences,incomplete,host,terminal/src/drawings.rs;terminal/src/time.rs,3765;3743
 Terminal,Templates and layouts,Save chart layout,incomplete,host,terminal/src/layouts.rs,2934
 Terminal,Toolbars and panels,Bottom time bar,incomplete,host,terminal/src/time.rs;terminal/src/compare.rs,3797;3807;3151
 Terminal,Toolbars and panels,Compare / add symbol dialog,incomplete,host,terminal/src/compare.rs,3822

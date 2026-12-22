@@ -32,6 +32,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- The terminal keeps starred drawing tools, cursor modes and registered tool favourites, and the favourites strip's visibility and position, across restarts. ([#3765](https://github.com/userFRM/egui-charts/issues/3765))
 - The terminal's Copy price copies the text its menu row shows, on the clicked pane's or series' scale, where it wrote the price at the instrument's precision, and the series menu of a compared series opens its alert on that series' symbol, where it named the chart's. ([#4898](https://github.com/userFRM/egui-charts/issues/4898))
 - The terminal's Icons/Emojis picker offers the full Unicode emoji set in colour, and placed emoji, signposts and the Magic cursor's confetti draw in colour. ([#4386](https://github.com/userFRM/egui-charts/issues/4386))
 - The terminal keeps the flags of watchlist symbols that no list holds across restarts. ([#4045](https://github.com/userFRM/egui-charts/issues/4045))
@@ -48,6 +49,8 @@ All notable changes to this project are documented in this file. The format is b
 - With autosave on, edits made while a layout rename is being saved are kept under the new name.
 
 - Study settings keep rejected text in the dialog and show why the field cannot be applied. Other edits stay staged, the chart keeps the last valid preview, and Cancel restores the opening settings.
+
+- The terminal's date range buttons, 1D through All, keep the chart's configured right margin after the newest bar instead of leaving half an empty slot. ([#4803](https://github.com/userFRM/egui-charts/issues/4803))
 
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
