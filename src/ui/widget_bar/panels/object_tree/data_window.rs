@@ -229,8 +229,13 @@ pub fn show_data_window(ui: &mut Ui, data: &DataWindowInfo, expanded: bool) -> b
                         for series in &data.series {
                             ui.hint_label(&series.name);
                             ui.label(
-                                RichText::new(series.value.as_deref().unwrap_or("∅"))
-                                    .color(series.color),
+                                RichText::new(
+                                    series
+                                        .value
+                                        .as_deref()
+                                        .unwrap_or(crate::chart::rendering::MISSING_VALUE),
+                                )
+                                .color(series.color),
                             );
                             ui.end_row();
                         }
@@ -363,6 +368,25 @@ fn has_values(data: &DataWindowInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_comparison_value_uses_a_bundled_glyph() {
+        let mut data = DataWindowInfo::new("ABC");
+        data.series
+            .push(DataWindowSeries::new("CMP", egui::Color32::WHITE, None));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                egui_extras::install_image_loaders(ctx);
+                crate::theme::apply_to_egui(ctx, &crate::theme::Theme::default());
+            })
+            .build_ui(|ui| {
+                show_data_window(ui, &data, true);
+            });
+        harness.run();
+        assert!(harness.output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "\u{2013}")
+        }));
+    }
 
     #[test]
     fn instrument_precision_formats_prices_change_and_volume() {
