@@ -800,6 +800,9 @@ impl Terminal {
                 entry.typed = Some(zone);
             }
         }
+        state
+            .settings_dialog
+            .set_feed_capabilities(chart.feed_capabilities(), chart.instrument());
         match state.settings_dialog.show(ctx, theme) {
             SettingsAction::None => {}
             action => emitted.push(Action::Settings(action)),
@@ -2242,6 +2245,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chart_settings_shows_electronic_trading_hours_for_futures() {
+        use chrono::{NaiveTime, Weekday::*};
+        use egui_charts::data::{Datafeed, HistoryPage, HistoryRequest, Reply};
+        use egui_charts::model::{Instrument, Session, SessionWindow, SymbolType};
+
+        struct FuturesFeed(Instrument);
+        impl Datafeed for FuturesFeed {
+            fn resolve(&self, _symbol: &str, reply: Reply<Instrument>) {
+                reply.send(Ok(self.0.clone()));
+            }
+            fn history(&self, request: HistoryRequest, reply: Reply<HistoryPage>) {
+                TestFeed.history(request, reply);
+            }
+        }
+
+        let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+        let weekdays = [Mon, Tue, Wed, Thu, Fri];
+        let futures = Instrument::new("ESZ2026")
+            .with_symbol_type(SymbolType::Futures)
+            .with_session(
+                Session::new([SessionWindow::new(weekdays, at(9, 30), at(16, 0))])
+                    .with_extended_windows([SessionWindow::new(weekdays, at(16, 0), at(9, 30))]),
+            );
+
+        let mut terminal = Terminal::new(Arc::new(FuturesFeed(futures))).with_symbol("ESZ2026");
+        for _ in 0..4 {
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        terminal.run(Action::TopToolbar(TopToolbarAction::OpenSettings));
+        let mut shown = frame(&mut terminal, SIZE, vec![]);
+        for _ in 0..4 {
+            shown = frame(&mut terminal, SIZE, vec![]);
+        }
+        let anchor = shown
+            .text_at("Precision")
+            .or_else(|| shown.text_at("Candles"))
+            .or_else(|| shown.text_at("Symbol"))
+            .expect("chart settings Symbol tab is visible");
+        frame(&mut terminal, SIZE, vec![Event::PointerMoved(anchor)]);
+        let mut shown = frame(
+            &mut terminal,
+            SIZE,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                phase: egui::TouchPhase::Move,
+                delta: egui::vec2(0.0, -400.0),
+                modifiers: Default::default(),
+            }],
+        );
+        for _ in 0..2 {
+            shown = frame(&mut terminal, SIZE, vec![]);
+        }
+        assert!(
+            shown.text_at("Electronic trading hours").is_some(),
+            "futures chart settings must offer the Electronic trading hours row"
+        );
+    }
+
     /// Guards that a Copy price action without a picked row follows the instrument's precision,
     /// from the chart menu and from the series menu, which the demo showed but never performed.
     #[test]
@@ -2704,7 +2767,9 @@ mod tests {
                 }
                 let screen = frame(terminal, SIZE, vec![]);
                 if let (Some(pos), Some(ok)) = (screen.text_at(label), screen.text_at("Ok"))
-                    && (label == "Ok" || pos.y < ok.y - 40.0)
+                    // The tab's viewport ends about 48 points above Ok's centre; a row below it is
+                    // still labelled but cannot be clicked.
+                    && (label == "Ok" || pos.y < ok.y - 60.0)
                 {
                     return Some(pos);
                 }
