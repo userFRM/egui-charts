@@ -200,10 +200,8 @@ impl Terminal {
         }
     }
 
-    fn open_alert_at_price(&mut self, price: f64) {
+    fn open_alert_at_price(&mut self, symbol: String, price: f64) {
         self.prepare_alert_dialog();
-        let chart = self.chart();
-        let symbol = chart.symbol().to_owned();
         self.alerts.dialog.open(symbol, price);
         self.charts[self.active].prepare_alert(&mut self.alerts.dialog.alert);
     }
@@ -216,7 +214,9 @@ impl Terminal {
             Action::TopToolbar(TopToolbarAction::CreateAlert)
             | Action::Alerts(AlertPanelAction::CreateAlert) => self.open_alert(None),
             Action::ChartMenu(ChartContextAction::Series(SeriesContextMenuAction::AddAlert)) => {
-                self.open_alert_at_price(self.menus.series_click_price());
+                // The clicked added series' name, else the chart's symbol.
+                let symbol = self.menus.series_symbol().to_owned();
+                self.open_alert_at_price(symbol, self.menus.series_click_price());
             }
             Action::WidgetBar(WidgetBarAction::Clicked(RightBarIcon::Alerts)) => {
                 self.open_panel(SidePanel::Alerts)
@@ -1282,6 +1282,67 @@ mod tests {
             "the new alert starts with the last saved schedule"
         );
         assert_eq!(engine.alerts().len(), 1, "the alert is still being edited");
+    }
+
+    /// Guards that the series menu of a compared series opens its alert on that series' symbol,
+    /// and the main series' on the chart's, where the terminal opened both on the chart's:
+    /// #4898.
+    #[test]
+    fn series_menu_alert_names_the_clicked_series() {
+        use egui::{Event, Modifiers, PointerButton};
+        use egui_charts::ui::top_toolbar::{CompareAction, ComparePlacement};
+
+        let mut terminal = Terminal::new(Arc::new(crate::test_support::TestFeed))
+            .with_symbol("AAPL")
+            .with_alerts(Arc::new(AlertEngine::new()));
+        frames(&mut terminal);
+        // EURUSD in a pane of its own, where a click cannot land on AAPL's bars.
+        terminal.run(Action::Compare(CompareAction::AddSymbol(
+            "EURUSD".into(),
+            ComparePlacement::NewPane,
+        )));
+        frames(&mut terminal);
+
+        for symbol in ["AAPL", "EURUSD"] {
+            let chart = terminal.chart();
+            let id = chart
+                .series()
+                .find_map(|(id, series)| (series.name == symbol).then_some(id))
+                .unwrap_or(SeriesId::MAIN);
+            let index = chart.state().shown().len() - 5;
+            let time = chart.state().shown()[index].time;
+            let bar = chart.bars(id).iter().find(|bar| bar.time == time).unwrap();
+            let point = egui::pos2(
+                chart.get_chart_mapping().idx_to_x(index),
+                chart.series_price_map(id).unwrap().price_to_y(bar.close),
+            );
+            frame(&mut terminal, SIZE, vec![Event::PointerMoved(point)]);
+            for pressed in [true, false] {
+                frame(
+                    &mut terminal,
+                    SIZE,
+                    vec![Event::PointerButton {
+                        pos: point,
+                        button: PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            let alert_item = frame(&mut terminal, SIZE, vec![])
+                .text_starting_with(&format!("Add alert on {symbol} at "))
+                .unwrap_or_else(|| panic!("no alert row for {symbol}"));
+            click(&mut terminal, SIZE, alert_item);
+            frames(&mut terminal);
+
+            assert!(terminal.alerts.dialog.is_open, "{symbol}");
+            assert_eq!(terminal.alerts.dialog.alert.symbol, symbol);
+            terminal.alerts.dialog.is_open = false;
+            // Clicks this soon after the menu's would be a double click on the chart.
+            for _ in 0..20 {
+                frame(&mut terminal, SIZE, vec![]);
+            }
+        }
     }
 
     #[test]
