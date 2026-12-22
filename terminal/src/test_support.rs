@@ -346,6 +346,11 @@ impl Frame {
             .find_map(|(text, pos, colour)| (text == label && *colour).then_some(*pos))
     }
 
+    /// Every text label painted in the chart, including canvas price and time axes.
+    pub(super) fn painted_texts(&self) -> impl Iterator<Item = &str> {
+        self.painted_labels.iter().map(|(text, ..)| text.as_str())
+    }
+
     /// The centre of the first control or text whose label starts with `prefix`.
     pub(super) fn text_starting_with(&self, prefix: &str) -> Option<Pos2> {
         self.labels
