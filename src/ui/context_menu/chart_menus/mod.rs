@@ -8,7 +8,7 @@ use super::{
 use crate::chart::selection::{ChartElementId, SeriesId};
 use crate::config::KeyboardAction;
 use crate::icons::Icon;
-use crate::model::{Capabilities, OrderRequest, OrderSide, OrderType};
+use crate::model::{Capabilities, OrderRequest, OrderSide, OrderType, SeriesFormat};
 use crate::theme::ThemeExt;
 use crate::ui::Control;
 use crate::ui::app_state::set_control_visible;
@@ -55,10 +55,11 @@ pub struct HostMenuContext {
     /// UTC time of the nearest displayed bar or element; `None` outside loaded data and on a
     /// price axis.
     pub time: Option<chrono::DateTime<chrono::Utc>>,
-    /// Value at the click, using the clicked pane's scale for drawings. On a price axis, the value
-    /// at the click height on the price scale of the pane's first series or study, which in the
-    /// main series' pane is the main series' scale; `NaN` on the time axis and where the pane
-    /// reads no value.
+    /// Value at the click, on the scale [`RightClickTarget::Element`] names for a series or
+    /// study, and using the clicked pane's scale for drawings. On a price axis, the value at the
+    /// click height on the price scale of the pane's first series or study, which in the main
+    /// series' pane is the main series' scale; `NaN` on the time axis and where the pane reads no
+    /// value.
     pub price: f64,
     /// The menu the click opened.
     pub menu: ChartMenuKind,
@@ -217,6 +218,7 @@ pub struct ChartMenus {
     chart: ChartContextMenu,
     series: SeriesContextMenu,
     series_alert_price: f64,
+    copy_price_text: Option<String>,
     study: StudyContextMenu,
     drawing: DrawingContextMenu,
     axes: crate::ui::context_menu::axis::AxisMenus,
@@ -235,15 +237,29 @@ pub struct ChartMenus {
 }
 
 impl ChartMenus {
-    /// The raw price of the series menu's last right-click, which stays after a pick.
+    /// The raw price of the series menu's last right-click, on the clicked series' scale, which
+    /// stays after a pick.
     pub fn series_click_price(&self) -> f64 {
         self.series.click_price
     }
 
     /// The price named by the series menu's alert row, rounded to the instrument's tick or
-    /// the menu's decimals, which stays after a pick.
+    /// the menu's decimals, which stays after a pick. An added series rounds to its display
+    /// format's smallest move, or a fraction format's step, in place of the instrument's tick.
     pub fn series_alert_price(&self) -> f64 {
         self.series_alert_price
+    }
+
+    /// The symbol named by the series menu's alert and note rows: the clicked added series'
+    /// name, else the chart's symbol. It stays after a pick.
+    pub fn series_symbol(&self) -> &str {
+        &self.series.symbol
+    }
+
+    /// The text of the last picked Copy price row, as the row wrote the price, for the host to
+    /// put on the clipboard. `None` until a Copy price row is picked; it stays after a pick.
+    pub fn copy_price_text(&self) -> Option<&str> {
+        self.copy_price_text.as_deref()
     }
 
     /// Shows or hides named menu entries: Alerts, Trading, Settings, ObjectTree, Indicators,
@@ -556,12 +572,32 @@ impl ChartMenus {
                     price,
                     ..
                 } => {
-                    self.series.set_context(chart.symbol.clone(), price);
-                    let tick = chart
-                        .instrument()
-                        .and_then(|instrument| instrument.tick_size);
+                    // An added series is named after its symbol, as a fed series is, and its
+                    // display format's smallest move, or fraction step, is its tick.
+                    let added = chart.series().find(|(series, _)| *series == id);
+                    let (symbol, tick, scale) = match added {
+                        Some((_, options)) => (
+                            options.name.clone(),
+                            options
+                                .style
+                                .display_format
+                                .map(|format| match format.kind {
+                                    SeriesFormat::Fraction(fraction) => fraction.step(),
+                                    _ => format.min_move,
+                                }),
+                            id,
+                        ),
+                        None => (
+                            chart.symbol.clone(),
+                            chart
+                                .instrument()
+                                .and_then(|instrument| instrument.tick_size),
+                            SeriesId::MAIN,
+                        ),
+                    };
+                    self.series.set_context(symbol, price);
                     let decimals = chart
-                        .menu_price_decimals(SeriesId::MAIN, price)
+                        .menu_price_decimals(scale, price)
                         .unwrap_or_else(|| super::standalone_decimals(price));
                     self.series_alert_price = crate::scales::snap_price(price, tick, decimals);
                     self.series.open(pos, id);
@@ -647,6 +683,18 @@ impl ChartMenus {
                         }
                     });
                 }
+                let copied = match &picked {
+                    Some(ChartContextAction::Chart(ContextMenuAction::CopyPrice(price))) => {
+                        Some(*price)
+                    }
+                    Some(ChartContextAction::Series(SeriesContextMenuAction::CopyPrice)) => {
+                        Some(self.series.click_price)
+                    }
+                    _ => None,
+                };
+                if let Some(price) = copied {
+                    self.copy_price_text = Some(menu_price_text(chart, context.target, price));
+                }
                 menu_action = picked;
                 self.context = None;
                 self.context_pane = None;
@@ -683,17 +731,7 @@ impl ChartMenus {
         context: HostMenuContext,
     ) -> Vec<MenuEntry<ChartContextAction>> {
         let shortcuts = chart.shortcuts();
-        let pos = match context.target {
-            RightClickTarget::Element { pos, .. }
-            | RightClickTarget::Drawing { pos, .. }
-            | RightClickTarget::Background { pos, .. } => pos,
-        };
-        // The price as the chart's scale writes it at the click, as the host copies it.
-        let price_text = |price| {
-            chart
-                .format_menu_price(pos, price)
-                .unwrap_or_else(|| super::format_price(price))
-        };
+        let price_text = |price| menu_price_text(chart, context.target, price);
         let mut store = Vec::new();
         let mut rows = match context.target {
             RightClickTarget::Background { .. } => rows::split(
@@ -711,13 +749,34 @@ impl ChartMenus {
                 &|action| ChartContextAction::Study { id, action },
                 &mut store,
             ),
-            RightClickTarget::Element { .. } => rows::split(
-                self.series
-                    .build_menu_items(ctx, shortcuts, self.series_alert_price, &price_text),
-                &SeriesContextMenuAction::row_id,
-                &ChartContextAction::Series,
-                &mut store,
-            ),
+            RightClickTarget::Element { id, .. } => {
+                let mut items = self.series.build_menu_items(
+                    ctx,
+                    shortcuts,
+                    self.series_alert_price,
+                    &price_text,
+                );
+                // A study added from this row computes on the main series' bars, so the row of an
+                // added series names no symbol.
+                if chart
+                    .series()
+                    .any(|(series, _)| id == ChartElementId::Series(series))
+                {
+                    for entry in &mut items {
+                        if let MenuEntry::Item(item) = entry
+                            && item.action == SeriesContextMenuAction::AddIndicator
+                        {
+                            item.label = crate::localization::text(ctx, "Add indicator…");
+                        }
+                    }
+                }
+                rows::split(
+                    items,
+                    &SeriesContextMenuAction::row_id,
+                    &ChartContextAction::Series,
+                    &mut store,
+                )
+            }
             RightClickTarget::Drawing { .. } => rows::split(
                 self.drawing.build_menu_items(ctx, shortcuts),
                 &DrawingContextMenuAction::row_id,
@@ -811,6 +870,21 @@ impl ChartMenus {
         };
         rows::join(rows, &mut store, &host)
     }
+}
+
+/// `price` as the menu opened on `target` writes it, and as Copy price copies it: on the
+/// clicked added series' scale, else as the chart's scale writes it at the click.
+fn menu_price_text(chart: &Chart, target: RightClickTarget, price: f64) -> String {
+    let text = match target {
+        RightClickTarget::Element {
+            id: ChartElementId::Series(id),
+            ..
+        } if chart.series().any(|(series, _)| series == id) => chart.format_menu_value(id, price),
+        RightClickTarget::Element { pos, .. }
+        | RightClickTarget::Drawing { pos, .. }
+        | RightClickTarget::Background { pos, .. } => chart.format_menu_price(pos, price),
+    };
+    text.unwrap_or_else(|| super::format_price(price))
 }
 
 /// UTC time of the displayed bar nearest to screen `x`; `None` outside the loaded bars.

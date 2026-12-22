@@ -20,6 +20,8 @@ pub(super) struct ScrollAnimation {
 pub(super) enum PendingRange {
     Logical(LogicalRange),
     Time(super::VisibleTimeRange),
+    /// A range from a start to the newest bar, followed by a margin.
+    Newest(DateTime<Utc>, super::VisibleRangeMargin),
     /// A range from another chart, with the interval and slots of its source.
     Synced(
         super::VisibleTimeRange,
@@ -223,6 +225,7 @@ impl Chart {
         let fitted = match range {
             PendingRange::Logical(range) => self.fit_visible_logical_range(range),
             PendingRange::Time(range) => self.fit_time_range(range, f64::INFINITY),
+            PendingRange::Newest(from, margin) => self.fit_newest_range(from, margin),
             PendingRange::Synced(range, source) => self.apply_synced_time_range_from(range, source),
             PendingRange::Content => self.fit_loaded_content(),
         };
@@ -440,7 +443,8 @@ impl Chart {
     }
 
     /// Moves the right offset this frame of a scroll animation; any other change of the
-    /// offset since the previous frame, by the user, the host or new data, ends it.
+    /// offset since the previous frame, by the user or the host, ends it. Data changes carry it
+    /// along (see [`carry_scroll_animation`](Self::carry_scroll_animation)).
     pub(super) fn advance_scroll_animation(&mut self, ui: &Ui) {
         let Some(mut animation) = self.scroll_animation.take() else {
             return;
@@ -465,6 +469,24 @@ impl Chart {
         animation.progress = Some((start, from, scale.right_offset_precise()));
         self.scroll_animation = Some(animation);
         ui.ctx().request_repaint();
+    }
+
+    /// Moves a running scroll animation with the view by the right offset a change of the data
+    /// made since `before`, so the bars it passes keep their place and it still ends at its
+    /// target. A scroll not yet started takes its start from the moved view anyway, and one whose
+    /// view the user or the host moved since its last frame is left to end on its next frame.
+    pub(super) fn carry_scroll_animation(&mut self, before: f64) {
+        let now = self.state.time_scale().right_offset_precise();
+        if let Some(ScrollAnimation {
+            progress: Some((_, from, last)),
+            ..
+        }) = &mut self.scroll_animation
+            && *last == before
+        {
+            *from += now - before;
+            // The offset itself, not `last` plus the move, which can differ in the last bit.
+            *last = now;
+        }
     }
 
     /// Scrolls to `offset`, or to the live edge for `None`.
@@ -904,10 +926,38 @@ mod tests {
         chart.apply_synced_time_scale(6.0, 0.0);
         frame(&ctx, &mut chart, 4.5, vec![]);
         assert_eq!(chart.get_time_scale_state().1, 0.0);
-        // A right margin set before a queued scroll's first frame replaces the scroll, in bars
-        // or in pixels (60 points at 6 per bar are 10 bars), and a scroll queued after it runs.
-        type Margin = (&'static str, fn(&mut Chart), f64);
-        let margins: [Margin; 2] = [
+        // A right margin set before the next frame replaces a scroll queued before it, animated,
+        // by start index or by time, in bars or in pixels (60 points at 6 per bar are 10 bars),
+        // and a scroll queued after it runs. The rows take the requests and the margins in turn,
+        // so the six pairs each change the margin. Bar 20 ends at the left edge for the start
+        // index and in the middle for its time.
+        type Move = (&'static str, fn(&mut Chart), f64);
+        let slots = f64::from(width - 1.0) / 6.0;
+        let requests: [Move; 3] = [
+            (
+                "position",
+                |chart| chart.scroll_to_position(-20.0, true),
+                -20.0,
+            ),
+            (
+                "start index",
+                |chart| {
+                    // The setter skips the index the view already starts at.
+                    assert_ne!(chart.get_start_idx(), 20);
+                    chart.set_start_idx(20);
+                },
+                20.0 + slots - 1.0 - 99.0,
+            ),
+            (
+                "time",
+                |chart| {
+                    let time = chart.bars(SeriesId::MAIN)[20].time;
+                    chart.scroll_to_time(time);
+                },
+                20.0 + (slots - 1.0) / 2.0 - 99.0,
+            ),
+        ];
+        let margins: [Move; 2] = [
             ("bars", |chart| chart.set_right_margin(7.5), 7.5),
             (
                 "pixels",
@@ -919,23 +969,28 @@ mod tests {
                 10.0,
             ),
         ];
-        for ((what, set_margin, margin), t) in margins.into_iter().zip([5.0, 8.0]) {
-            chart.scroll_to_position(-20.0, true);
+        for row in 0..6 {
+            let (request, scroll, scrolled) = requests[row % 3];
+            let (margin, set_margin, margin_offset) = margins[row % 2];
+            let what = format!("{request} and {margin}");
+            let t = 5.0 + 3.0 * row as f64;
+            assert_eq!(chart.get_time_scale_state().0, 6.0, "{what}");
+            scroll(&mut chart);
             set_margin(&mut chart);
             frame(&ctx, &mut chart, t, vec![]);
             frame(&ctx, &mut chart, t + 1.1, vec![]);
-            assert_close(chart.get_time_scale_state().1.into(), margin, what);
-            chart.scroll_to_position(-20.0, true);
+            assert_close(chart.get_time_scale_state().1.into(), margin_offset, &what);
+            scroll(&mut chart);
             frame(&ctx, &mut chart, t + 1.2, vec![]);
             frame(&ctx, &mut chart, t + 2.3, vec![]);
-            assert_close(chart.get_time_scale_state().1.into(), -20.0, what);
+            assert_close(chart.get_time_scale_state().1.into(), scrolled, &what);
         }
 
         let mut options = chart.chart_options().clone();
         options.time_scale.minimum_height = 40.0;
         options.time_scale.right_offset_pixels = Some(60.0);
         let mut chart = chart.with_chart_options(options);
-        frame(&ctx, &mut chart, 11.0, vec![]);
+        frame(&ctx, &mut chart, 23.0, vec![]);
         assert_eq!(chart.time_scale_size(), egui::vec2(width, 40.0));
         assert!(
             chart
@@ -968,7 +1023,9 @@ mod tests {
     /// reruns at a narrower plot. A bar merged in between keeps the range on its bars: a newer
     /// bar leaves bars 40 to 59 and days 40 to 60 in view, an older one moves the bars to 41 to
     /// 60, and a bar limit of 100, keeping 88 of 101 bars, to 27 to 46. A range at the live edge
-    /// stays as set when a bar is appended, although a shown view would follow it.
+    /// stays as set when a bar is appended, although a shown view would follow it. A range to the
+    /// newest bar with the margin ends at the newer bar 100: from bar 40 to the end of its slot
+    /// and 2.5 bars after it, 63 slots, so the logical range is 40.5 to 102.5.
     #[test]
     fn ranges_set_before_the_first_frame_are_shown() {
         use crate::widget::VisibleTimeRange;
@@ -992,7 +1049,7 @@ mod tests {
             bar.time += Duration::days(days);
             chart.update(SeriesId::MAIN, bar)
         }
-        let rows: [Row; 12] = [
+        let rows: [Row; 13] = [
             (
                 "logical",
                 |chart| chart.set_visible_logical_range(LogicalRange::new(40.0, 59.0)),
@@ -1054,6 +1111,20 @@ mod tests {
                 "time, newer bar merged",
                 |chart| chart.set_visible_time_range(days(chart)) && merge(chart, 100),
                 shows_days,
+            ),
+            (
+                "time to the newest bar with the margin, newer bar merged",
+                |chart| {
+                    let first = chart.bars(SeriesId::MAIN)[0].time;
+                    chart.set_visible_time_range_with(
+                        VisibleTimeRange::new(
+                            first + Duration::days(40),
+                            first + Duration::days(99),
+                        ),
+                        crate::widget::VisibleRangeMargin::Configured,
+                    ) && merge(chart, 100)
+                },
+                |chart, what| assert_range(chart, 40.5, 102.5, what),
             ),
             (
                 "synced, newer bar merged",

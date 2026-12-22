@@ -51,7 +51,9 @@
 //! # Default colour
 //!
 //! Purple (#7E57C2), with a one-pixel line, the average yellow (#FDD835) and its bands green
-//! (#4CAF50). Bullish divergences are green (#4CAF50) and bearish ones red (#F23645).
+//! (#4CAF50). Bullish divergences are green (#4CAF50) and bearish ones red (#F23645). It shades
+//! between its line and 50 from transparent at 70 to green at 100 and from transparent at 30 to
+//! red (#F23645) at 0, and draws its middle guide at half opacity.
 //!
 //! # Example
 //!
@@ -247,11 +249,11 @@ impl Indicator for RSI {
     }
 
     crate::studies::inputs::study_inputs!(self;
-        period: length("Period", 1, usize::MAX),
+        period: length("RSI Length", 1, usize::MAX),
         smoothing: choice("Smoothing", SmoothingType::ALL),
         smoothing_length: length("Smoothing length", 1, usize::MAX)
             if smoothing in SmoothingType::WITH_LENGTH,
-        smoothing_deviation: number("Band deviation", 0.0, f64::MAX)
+        smoothing_deviation: number("BB StdDev", 0.001, 50.0, 0.5)
             if smoothing in SmoothingType::WITH_BANDS,
         divergence: toggle("Calculate divergence")
     ; {});
@@ -375,6 +377,32 @@ impl Indicator for RSI {
         self.smoothing.fills()
     }
 
+    /// Between the RSI and 50: green from transparent at 70 to opaque at 100, red from
+    /// transparent at 30 to opaque at 0.
+    fn gradients(&self) -> Vec<crate::studies::StudyGradient> {
+        [
+            (
+                "Overbought gradient fill",
+                [100.0, 70.0],
+                [palette::GREEN, Color32::TRANSPARENT],
+            ),
+            (
+                "Oversold gradient fill",
+                [30.0, 0.0],
+                [Color32::TRANSPARENT, palette::RED],
+            ),
+        ]
+        .into_iter()
+        .map(|(name, range, colors)| crate::studies::StudyGradient {
+            name,
+            plot: 0,
+            baseline: 50.0,
+            range,
+            colors,
+        })
+        .collect()
+    }
+
     /// The two colours after the band between the levels colour each kind's segment and mark,
     /// the two after them the marks alone, and the four divergence plots, where the list names
     /// them, then take their own.
@@ -461,7 +489,7 @@ impl Indicator for RSI {
             levels: vec![
                 (70.0, palette::MUTED, "Overbought"),
                 (30.0, palette::MUTED, "Oversold"),
-                (50.0, palette::MUTED, "Middle"),
+                (50.0, palette::MUTED.gamma_multiply_u8(128), "Middle"),
             ],
             fill_between_levels: true,
         }
@@ -754,6 +782,39 @@ mod tests {
         assert_eq!(settings.plots[0].color, palette::PURPLE);
     }
 
+    /// A new RSI shades between its line and 50 from transparent at 70 to green at 100 and from
+    /// transparent at 30 to red at 0, and draws its middle guide at half opacity.
+    #[test]
+    fn shades_beyond_its_outer_guides_and_softens_its_middle() {
+        let study = RSI::default();
+        let ramps: Vec<_> = (study.gradients().iter())
+            .map(|fill| (fill.name, fill.plot, fill.baseline, fill.range, fill.colors))
+            .collect();
+        let (green, red) = (
+            Color32::from_rgb(76, 175, 80),
+            Color32::from_rgb(242, 54, 69),
+        );
+        let clear = Color32::TRANSPARENT;
+        assert_eq!(
+            ramps,
+            [
+                (
+                    "Overbought gradient fill",
+                    0,
+                    50.0,
+                    [100.0, 70.0],
+                    [green, clear]
+                ),
+                ("Oversold gradient fill", 0, 50.0, [30.0, 0.0], [clear, red]),
+            ]
+        );
+        // #787B86 at 50%, premultiplied: 120, 123 and 134 times 128 / 255, rounded.
+        assert_eq!(
+            study.pane().levels[2].1,
+            Color32::from_rgba_premultiplied(60, 62, 67, 128)
+        );
+    }
+
     /// A colour list names each plot in turn, so on a chart a new RSI colour leaves each
     /// divergence plot the colour last set for it, a segment styled apart from its mark
     /// included, and a colour for each of the eight plots reaches every one.
@@ -769,6 +830,14 @@ mod tests {
             .unwrap()
             .create()
             .unwrap();
+        // Saved before the overbought and oversold shading, it keeps both hidden, in the colours
+        // they take once shown, and its middle guide in the grey it was saved with.
+        let clear = Color32::TRANSPARENT;
+        let shading: Vec<_> = (study.settings().gradients.iter())
+            .map(|fill| (fill.colors, fill.visible))
+            .collect();
+        assert_eq!(shading, [([green, clear], false), ([clear, red], false)]);
+        assert_eq!(study.pane().levels[2].1, palette::MUTED);
         let (average, segment, mark) = (palette::YELLOW, Color32::LIGHT_BLUE, Color32::BROWN);
         assert_eq!(
             study.colors(),

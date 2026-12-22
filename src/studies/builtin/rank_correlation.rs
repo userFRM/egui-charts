@@ -47,7 +47,7 @@ impl RankCorrelationIndex {
             late_start: true,
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
-            colors: [palette::BLUE]
+            colors: [palette::LIGHT_BLUE]
                 .into_iter()
                 .chain(SMOOTHING_COLORS)
                 .collect(),
@@ -229,6 +229,59 @@ impl Indicator for RankCorrelationIndex {
 mod tests {
     use super::*;
     use crate::studies::InputValue;
+
+    #[test]
+    fn rci_opens_light_blue_and_keeps_saved_line_and_band_colours() {
+        use crate::studies::{IndicatorFactory, StudyTemplate};
+        for study in [
+            Box::new(RankCorrelationIndex::new(10)) as Box<dyn Indicator>,
+            Box::new(RankCorrelationIndex::default()),
+            IndicatorFactory::new().create("RCI").unwrap(),
+        ] {
+            assert_eq!(study.colors()[0], Color32::from_rgb(33, 150, 243));
+            assert_eq!(
+                study.level_fill_color(),
+                Color32::from_rgba_premultiplied(3, 15, 25, 26)
+            );
+            assert_eq!(study.colors()[1], Color32::from_rgb(253, 216, 53));
+        }
+        // Captured on origin/main db55164ca, with all three guides and the old blue band.
+        let text = r#"{"name":"RCI","inputs":[["period",{"Length":10}],["smoothing",{"Choice":0}],["smoothing_length",{"Length":14}],["smoothing_deviation",{"Number":2.0}],["source",{"Source":{"Price":"Close"}}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.RankCorrelationIndex.html","plots":[{"color":[41,98,255,255],"width":1.0,"pattern":"Solid","plot_type":"JoinedLine","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false},{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":true,"price_line":false}],"fill_between_levels":true,"level_fill_color":[4,10,26,26],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":true,"scale":"Independent"}"#;
+        let old: serde_json::Value = serde_json::from_str(text).unwrap();
+        for (line, fill) in [
+            (
+                Color32::from_rgb(41, 98, 255),
+                Some(Color32::from_rgba_premultiplied(4, 10, 26, 26)),
+            ),
+            (
+                Color32::from_rgb(200, 10, 30),
+                Some(Color32::from_rgba_premultiplied(5, 20, 10, 40)),
+            ),
+            (Color32::from_rgb(41, 98, 255), None),
+        ] {
+            let mut json = old.clone();
+            json["settings"]["plots"][0]["color"] = serde_json::to_value(line).unwrap();
+            if let Some(fill) = fill {
+                json["settings"]["level_fill_color"] = serde_json::to_value(fill).unwrap();
+            } else {
+                json["settings"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("level_fill_color");
+            }
+            let mut saved: StudyTemplate = serde_json::from_value(json).unwrap();
+            for _ in 0..2 {
+                let study = saved.create().unwrap();
+                assert_eq!(study.plot_style(0).color, line);
+                assert_eq!(
+                    study.level_fill_color(),
+                    fill.unwrap_or(Color32::TRANSPARENT)
+                );
+                assert!(study.settings().fill_between_levels);
+                saved = StudyTemplate::from_study(study.as_ref());
+            }
+        }
+    }
 
     /// Bars whose open, high and low lie away from the close the index reads.
     fn bars(closes: &[f64]) -> Vec<Bar> {

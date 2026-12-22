@@ -1263,7 +1263,9 @@ pub struct ChartTypeParams {
     pub kagi_source: super::PriceBasedSource,
     /// Line Break: close or high/low input.
     pub line_break_source: super::PriceBasedSource,
-    /// Point and Figure: high/low, the traditional method, or close input.
+    /// Point and Figure: the close, the default, or highs and lows, the traditional method.
+    /// Parameters saved without a source build from highs and lows, as they were drawn.
+    #[serde(default = "pnf_saved_high_low")]
     pub pnf_source: super::PriceBasedSource,
     /// Draw Renko wicks from the brick's actual high and low.
     pub renko_wicks: bool,
@@ -1352,8 +1354,15 @@ pub struct ChartTypeParams {
     /// grid, as [`to_tpo_profiles`](super::to_tpo_profiles) describes. Profiles longer than one
     /// day keep the chart's hours.
     pub tpo_session: ProfileSession,
-    /// TPO: highlight the rows touched by a single period.
+    /// TPO: highlight interior rows touched by one period; older saves can include extremes.
     pub tpo_single_prints: bool,
+    /// TPO: retain extreme single prints from older saved charts. False for new charts.
+    #[serde(default = "tpo_midpoint_drawn")]
+    pub tpo_include_extreme_single_prints: bool,
+    /// TPO: combine disjoint custom-session parts for profile edits and grouping.
+    /// True for new charts; omitted fields retain the older separate layers.
+    #[serde(default)]
+    pub tpo_join_disjoint_custom_sessions: bool,
     /// TPO: caption and mark the middle of each profile's range. Off for a new chart; settings
     /// saved without the field show it, as every profile did before the setting.
     #[serde(default = "tpo_midpoint_drawn")]
@@ -1368,12 +1377,22 @@ pub struct ChartTypeParams {
     /// painted while the levels and overlays still are. With letters on and blocks off, letters
     /// are painted alone in their period colours, and as blocks where they do not fit.
     pub tpo_blocks: bool,
-    /// TPO: draw the session statistics table below each profile.
+    /// TPO: draw the session statistics table below each profile, or in the strip of
+    /// `tpo_statistics_pane`.
     pub tpo_statistics: bool,
     /// TPO: rows of the statistics table, as in
     /// [`TPOConfig::statistics_rows`](super::TPOConfig::statistics_rows). Settings saved without
     /// this field keep the six rows the table always had.
     pub tpo_statistics_rows: super::TPOStatisticsRows,
+    /// TPO: show the statistics table in a strip at the foot of the price pane instead of below
+    /// each profile, while `tpo_statistics` is on. The strip spans the plot and shows the
+    /// profile under the crosshair, else the newest profile in view, with the rows of
+    /// `tpo_statistics_rows`. Off by default and in settings saved without it.
+    pub tpo_statistics_pane: bool,
+    /// TPO: height of the statistics strip in points, 64 by default and in settings saved
+    /// without it. Dragging the strip's top edge sets it. The chart draws the strip between 24
+    /// points and half the price pane, and draws 64 for a value that is not finite.
+    pub tpo_statistics_pane_height: f32,
     /// TPO: colour blocks along `tpo_block_colors`; off uses `tpo_block_color`. On by default.
     pub tpo_colored_blocks: bool,
     /// TPO: the four colours of [`TPOConfig::period_colors`](super::TPOConfig::period_colors).
@@ -1435,9 +1454,14 @@ pub struct ChartTypeParams {
     pub tpo_splits: Vec<chrono::DateTime<chrono::Utc>>,
 }
 
-/// What a missing `tpo_midpoint` reads: every profile drew its midpoint before it had a setting.
+/// Historical enabled flags retain their earlier behavior when omitted from saved settings.
 fn tpo_midpoint_drawn() -> bool {
     true
+}
+
+/// Point and Figure parameters saved without a source were built from highs and lows.
+fn pnf_saved_high_low() -> super::PriceBasedSource {
+    super::PriceBasedSource::HighLow
 }
 
 impl Default for ChartTypeParams {
@@ -1496,7 +1520,7 @@ impl Default for ChartTypeParams {
             renko_source: super::PriceBasedSource::Close,
             kagi_source: super::PriceBasedSource::Close,
             line_break_source: super::PriceBasedSource::Close,
-            pnf_source: super::PriceBasedSource::HighLow,
+            pnf_source: super::PriceBasedSource::Close,
             renko_wicks: false,
             renko_brick_size: 1.0,
             kagi_reversal: 1.0,
@@ -1529,11 +1553,15 @@ impl Default for ChartTypeParams {
             tpo_split_sessions: false,
             tpo_session: ProfileSession::Chart,
             tpo_single_prints: false,
+            tpo_include_extreme_single_prints: false,
+            tpo_join_disjoint_custom_sessions: true,
             tpo_midpoint: false,
             tpo_letters: true,
             tpo_blocks: true,
             tpo_statistics: false,
             tpo_statistics_rows: super::TPOStatisticsRows::default(),
+            tpo_statistics_pane: false,
+            tpo_statistics_pane_height: 64.0,
             tpo_colored_blocks: true,
             tpo_block_colors: [
                 egui::Color32::from_rgb(214, 56, 100),
@@ -1614,8 +1642,11 @@ impl ChartTypeParams {
             profile_periods: self.tpo_profile_periods,
             split_periods: self.tpo_split_periods,
             show_single_prints: self.tpo_single_prints,
+            include_extreme_single_prints: self.tpo_include_extreme_single_prints,
+            join_disjoint_custom_sessions: self.tpo_join_disjoint_custom_sessions,
             show_midpoint: self.tpo_midpoint,
-            show_statistics: self.tpo_statistics,
+            // The strip below the plot shows the table instead.
+            show_statistics: self.tpo_statistics && !self.tpo_statistics_pane,
             statistics_rows: self.tpo_statistics_rows,
             color_mode: if self.tpo_colored_blocks {
                 super::TPOColorMode::ByPeriod
@@ -1725,13 +1756,29 @@ impl ChartTypeParams {
 
     /// Resolves the pending sizes from `bars`. A size stays pending while the bars give it no
     /// positive value, too few bars for its method included, and once they give one it is kept
-    /// until armed again, through prepends and live corrections.
+    /// until armed again, through prepends and live corrections. A percentage size rounds to the
+    /// nearest multiple of `tick`, at least one tick, when `tick` is positive and finite.
     #[cfg(feature = "widget")]
-    pub(crate) fn resolve_sizes(&mut self, bars: &[super::Bar], pending: &mut [bool; 4]) {
+    pub(crate) fn resolve_sizes(
+        &mut self,
+        bars: &[super::Bar],
+        pending: &mut [bool; 4],
+        tick: Option<f64>,
+    ) {
+        let tick = tick.filter(|tick| tick.is_finite() && *tick > 0.0);
         let methods = self.size_methods();
         for ((method, size), pending) in methods.into_iter().zip(self.sizes_mut()).zip(pending) {
             if *pending {
-                let resolved = method.resolve(*size, bars);
+                let resolved = method
+                    .resolve(*size, bars)
+                    .map(|size| match (method, tick) {
+                        (super::BoxSizeMethod::Percentage(_), Some(tick)) => {
+                            let rounded = (size / tick).round().max(1.0) * tick;
+                            // A tick too small to count the size in leaves it as resolved.
+                            if rounded.is_finite() { rounded } else { size }
+                        }
+                        _ => size,
+                    });
                 *size = resolved.unwrap_or(0.0);
                 *pending = resolved.is_none();
             }
@@ -1993,6 +2040,8 @@ mod tests {
             let mut older_expected = ChartTypeParams {
                 footprint_naked_poc: true,
                 tpo_midpoint: true,
+                tpo_include_extreme_single_prints: true,
+                tpo_join_disjoint_custom_sessions: false,
                 tpo_letters: false,
                 // Volume rows keep the TPO value area shading they were saved with.
                 tpo_volume: crate::model::TPOVolumeProfile::saved_without_settings(),
@@ -2002,6 +2051,34 @@ mod tests {
             older_expected.styles.heikin.real_price_only = true;
             older_expected.styles.high_low.labels_visible = false;
             let placeholder = [egui::Color32::PLACEHOLDER; 2];
+            [
+                older_expected.styles.bars.up_color,
+                older_expected.styles.bars.down_color,
+            ] = placeholder;
+            [
+                older_expected.styles.renko.up_color,
+                older_expected.styles.renko.down_color,
+            ] = placeholder;
+            [
+                older_expected.styles.line_break.up_color,
+                older_expected.styles.line_break.down_color,
+            ] = placeholder;
+            [
+                older_expected.styles.line_break.forming_up,
+                older_expected.styles.line_break.forming_down,
+            ] = placeholder;
+            [
+                older_expected.styles.line_break.forming_border_up,
+                older_expected.styles.line_break.forming_border_down,
+            ] = placeholder;
+            [
+                older_expected.styles.candles.forming_up,
+                older_expected.styles.candles.forming_down,
+            ] = placeholder;
+            [
+                older_expected.styles.candles.forming_border_up,
+                older_expected.styles.candles.forming_border_down,
+            ] = placeholder;
             [
                 older_expected.styles.kagi.up_color,
                 older_expected.styles.kagi.down_color,
@@ -2014,6 +2091,18 @@ mod tests {
                 older_expected.styles.columns.up_color,
                 older_expected.styles.columns.down_color,
             ] = placeholder;
+            [
+                older_expected.styles.kagi.forming_up,
+                older_expected.styles.kagi.forming_down,
+            ] = placeholder;
+            [
+                older_expected.styles.point_figure.forming_up,
+                older_expected.styles.point_figure.forming_down,
+            ] = placeholder;
+            older_expected.pnf_source = crate::model::PriceBasedSource::HighLow;
+            // The 45% Area fill: rgb(41, 98, 255) at alpha 115.
+            older_expected.styles.area.top_fill =
+                egui::Color32::from_rgba_unmultiplied(41, 98, 255, 115);
             older_expected.styles.range.thin_bars = false;
             older_expected.styles.range.blocks = true;
             older_expected.styles.range.legacy_gap_bars = true;
@@ -2354,6 +2443,37 @@ mod tests {
         assert_eq!(rows, [2, 2, 1, 4], "recent, paged, flat, newest only");
     }
 
+    /// New Point and Figure charts build from closes; parameters saved without a source keep
+    /// building from highs and lows. Four bars closing at 100 with wicks at 90 and 110: on
+    /// closes one X box at 100; on highs and lows X to 110, then three reversals (20 >= 3 boxes
+    /// of 1) to O, X and O columns.
+    #[cfg(feature = "widget")]
+    #[test]
+    fn new_point_and_figure_charts_start_on_close_and_saves_keep_their_source() {
+        use crate::model::Bar;
+        use chrono::{Duration, TimeZone, Utc};
+        let start = Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap();
+        let bars: Vec<_> = (0..4)
+            .map(|day| Bar::new(start + Duration::days(day), 100.0, 110.0, 90.0, 100.0, 1.0))
+            .collect();
+        let saved = |json: &str| serde_json::from_str::<ChartTypeParams>(json).unwrap();
+        for (name, params, columns) in [
+            ("default", ChartTypeParams::default(), 1),
+            ("saved without a source", saved("{}"), 4),
+            ("saved on close", saved(r#"{"pnf_source":"Close"}"#), 1),
+            ("saved on high/low", saved(r#"{"pnf_source":"HighLow"}"#), 4),
+        ] {
+            let built = crate::chart::rendering::candles::price_based::elements(
+                ChartType::PointAndFigure,
+                &params,
+                &bars,
+                crate::model::next_revision(),
+            )
+            .unwrap();
+            assert_eq!(built.0.len(), columns, "{name}");
+        }
+    }
+
     /// A zone chosen from the session zone list is listed once when the list is opened again,
     /// whether it is one of the listed zones or a saved zone outside them.
     #[cfg(all(feature = "ui", feature = "timezones"))]
@@ -2535,6 +2655,111 @@ mod tests {
                 serde_json::from_value::<ChartTypeParams>(saved).unwrap(),
                 params
             );
+        }
+        // Old sparse parameters preserve the extreme highlights through repeated reopenings.
+        let bars = [(98.0, 102.0), (99.0, 101.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (low, high))| {
+                Bar::new(
+                    start + Duration::minutes(i as i64 * 30),
+                    low,
+                    high,
+                    low,
+                    high,
+                    1.0,
+                )
+            })
+            .collect::<Vec<_>>();
+        for (saved, extremes, joining) in [
+            (None, false, true),
+            (
+                Some(
+                    r#"{"tpo_row_ticks":1,"tpo_single_prints":true,"tpo_extend_single_prints":true,"tpo_labels":{"single_prints":true,"prices":true}}"#,
+                ),
+                true,
+                false,
+            ),
+            (
+                Some(
+                    r#"{"tpo_include_extreme_single_prints":false,"tpo_join_disjoint_custom_sessions":true}"#,
+                ),
+                false,
+                true,
+            ),
+            (
+                Some(
+                    r#"{"tpo_include_extreme_single_prints":true,"tpo_join_disjoint_custom_sessions":true}"#,
+                ),
+                true,
+                true,
+            ),
+            (
+                Some(
+                    r#"{"tpo_include_extreme_single_prints":false,"tpo_join_disjoint_custom_sessions":false}"#,
+                ),
+                false,
+                false,
+            ),
+        ] {
+            let mut params = saved.map_or_else(ChartTypeParams::default, |saved| {
+                serde_json::from_str(saved).unwrap()
+            });
+            params.tpo_row_ticks = 1;
+            params.tpo_single_prints = true;
+            for _ in 0..2 {
+                let config = params.tpo_config(Some(1.0));
+                assert_eq!(config.join_disjoint_custom_sessions, joining);
+                let profiles = to_tpo_profiles(&bars, &config, &Timeframe::Min30.into());
+                assert_eq!(
+                    profiles[0].single_prints,
+                    if extremes { vec![98.0, 102.0] } else { vec![] }
+                );
+                let reopened =
+                    serde_json::from_str(&serde_json::to_string(&params).unwrap()).unwrap();
+                assert_eq!(params, reopened);
+                params = reopened;
+            }
+            let mut hours = CustomProfileSessions::new([
+                CustomProfileSession::new(
+                    chrono::NaiveTime::from_hms_opt(8, 0, 0).unwrap(),
+                    chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                ),
+                CustomProfileSession::new(
+                    chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+                    chrono::NaiveTime::from_hms_opt(11, 0, 0).unwrap(),
+                ),
+            ]);
+            hours.overlap = SessionOverlap::InBoth;
+            params.tpo_session = ProfileSession::Custom(hours);
+            // Chart settings keep chart hours for multi-day profiles, as earlier saves did.
+            params.tpo_profile_period = Week;
+            assert_eq!(params.tpo_config(None).session, ProfileSession::Chart);
+            let bars: Vec<_> = [480, 510, 600, 630]
+                .into_iter()
+                .map(|m| {
+                    Bar::new(
+                        start + Duration::minutes(m),
+                        100.0,
+                        102.0,
+                        100.0,
+                        102.0,
+                        1.0,
+                    )
+                })
+                .collect();
+            for _ in 0..2 {
+                let profiles = to_tpo_profiles(
+                    &bars,
+                    &params.tpo_config(Some(1.0)),
+                    &Timeframe::Min30.into(),
+                );
+                assert_eq!(
+                    profiles.iter().map(|p| p.total_volume).collect::<Vec<_>>(),
+                    vec![4.0]
+                );
+                params = serde_json::from_str(&serde_json::to_string(&params).unwrap()).unwrap();
+            }
         }
     }
 

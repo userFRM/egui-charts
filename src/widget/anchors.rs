@@ -847,8 +847,8 @@ mod tests {
     fn stored_pane_survives_a_new_study_input() {
         use crate::studies::{
             ADX, ConfiguredStudy, CustomIndicator, Indicator, IndicatorFactory, IndicatorValue,
-            InputValue, KnoxvilleDivergence, RSI, StochasticMomentumIndex, StudyTemplate,
-            TradingSessions,
+            InputValue, KlingerMethod, KlingerOscillator, KnoxvilleDivergence, RSI,
+            StochasticMomentumIndex, StudyTemplate, TradingSessions,
         };
         let bars = [0, 60, 180]
             .map(|s| Bar::new(Utc.timestamp_opt(s, 0).unwrap(), 10.0, 11.0, 9.0, 10.0, 1.0))
@@ -879,6 +879,8 @@ mod tests {
             study.set_overlay(false);
             Box::new(study)
         };
+        let klinger: Study =
+            || Box::new(KlingerOscillator::new().with_method(KlingerMethod::VolumeForce));
         let smi: Study = || Box::new(StochasticMomentumIndex::new(10, 3, 3, 10));
         let adx: Study = || Box::new(ADX::new(20));
         let knoxville: Study = || {
@@ -1032,6 +1034,7 @@ mod tests {
         let no_smoothing = without("adx_smoothing");
         let no_count = without("average_count");
         let no_method = without("method");
+        let no_volume_method = without("volume_method");
         let (no_average, sma, ema) = (without("smoothing"), earlier(1), earlier(2));
         let (equal, unequal) = (split(3), split(4));
         let wait = |on| Some(("wait_for_close", InputValue::Toggle(on)));
@@ -1044,7 +1047,7 @@ mod tests {
             Option<(&'a str, InputValue)>,
             bool,
         );
-        let cases: [Case<'_>; 20] = [
+        let cases: [Case<'_>; 21] = [
             // From before an input existed: the last one, which the chart adds after the study's
             // own, or one of the study's own, which comes before the chart's.
             (rsi, &last, None, true),
@@ -1074,6 +1077,7 @@ mod tests {
             (sessions, &minute_counts, None, true),
             (four, &no_count, None, true),
             (double, &no_method, None, true),
+            (klinger, &no_volume_method, None, true),
             (
                 || {
                     Box::new(

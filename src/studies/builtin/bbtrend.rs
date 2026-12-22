@@ -116,6 +116,10 @@ impl Default for BBTrend {
 }
 
 impl Indicator for BBTrend {
+    fn value_format(&self) -> crate::scales::StudyFormat {
+        crate::scales::StudyFormat::Price
+    }
+
     fn source(&self) -> Option<crate::studies::StudySource> {
         Some(crate::studies::StudySource::Price(
             crate::model::PriceSource::Close,
@@ -240,6 +244,134 @@ impl Indicator for BBTrend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bbtrend_automatic_precision_follows_symbol_and_restores_saved_choices() {
+        use crate::model::Instrument;
+        use crate::studies::{
+            ConfiguredStudy, CustomIndicator, IndicatorFactory, StudySettings, StudyTemplate,
+        };
+        let instrument = Instrument::new("FX").with_tick_size(0.00001);
+        let mut fresh = ConfiguredStudy::new(IndicatorFactory::new().create("BBTrend").unwrap());
+        fresh.set_instrument(Some(&instrument));
+        assert_eq!(fresh.precision(), Some(5));
+        assert_eq!(fresh.settings().precision, None);
+        assert_eq!(fresh.format_value(0.123456), "0.12346");
+        for (tick, want) in [(1.0, "0"), (10.0, "0"), (0.00001, "0.12346")] {
+            fresh.set_instrument(Some(&Instrument::new("X").with_tick_size(tick)));
+            assert_eq!(fresh.format_value(0.123456), want);
+        }
+        fresh.set_instrument(None);
+        assert_eq!(fresh.format_value(0.123456), "0.12");
+        for precision in [Some(2), Some(0), None] {
+            let mut settings = fresh.settings();
+            settings.precision = precision;
+            fresh.apply_settings(&[], settings).unwrap();
+            fresh.set_instrument(Some(&instrument));
+            assert_eq!(
+                fresh.format_value(0.123456),
+                match precision {
+                    Some(2) => "0.12",
+                    Some(0) => "0",
+                    _ => "0.12346",
+                }
+            );
+        }
+        assert_eq!(fresh.format_value(f64::NAN), "-");
+        assert_eq!(fresh.format_value(f64::INFINITY), "-");
+        let round_trip = |study: &dyn Indicator, want: &str| {
+            let mut saved = StudyTemplate::from_study(study);
+            for _ in 0..2 {
+                let text = serde_json::to_string(&saved).unwrap();
+                saved = serde_json::from_str(&text).unwrap();
+                let mut restored = saved.create().unwrap();
+                restored.set_instrument(Some(&instrument));
+                assert_eq!(restored.format_value(0.123456), want);
+                assert_eq!(restored.settings().plots, study.settings().plots);
+                assert_eq!(
+                    restored.settings().plot_variants,
+                    study.settings().plot_variants
+                );
+                assert_eq!(restored.settings().levels, study.settings().levels);
+                assert_eq!(restored.is_visible(), study.is_visible());
+                saved = StudyTemplate::from_study(restored.as_ref());
+            }
+        };
+        round_trip(&fresh, "0.12346");
+        round_trip(&BBTrend::default(), "0.12346");
+        let mut settings = StudySettings::default();
+        settings.plots.extend(fresh.settings().plots);
+        fresh.apply_settings(&[], settings).unwrap();
+        round_trip(&fresh, "0.12346");
+        // Captured on origin/main db55164ca. Null and absent precision both meant two decimals.
+        let text = r#"{"name":"BBTrend","inputs":[["short_length",{"Length":20}],["long_length",{"Length":50}],["multiplier",{"Number":2.0}],["source",{"Source":{"Price":"Close"}}]],"settings":{"show_legend_values":true,"show_legend_inputs":true,"user_edit_enabled":true,"help_url":"https://userfrm.github.io/egui-charts/docs/api/egui_charts/studies/struct.BBTrend.html","plots":[{"color":[6,115,97,191],"width":1.0,"pattern":"Solid","plot_type":"Columns","visible":true}],"precision":2,"hidden_intervals":[],"timeframe_visibility":{"show_on_all":true,"visible_timeframes":[]},"levels":[{"value":null,"color":[120,123,134,255],"pattern":"Dashed","width":1.0,"visible":false,"price_line":false}],"fill_between_levels":false,"level_fill_color":[0,7,6,16],"untagged_plots":[],"price_line_plots":[],"plot_variants":[[{"name":"Easing above zero","color":[4,77,65,128],"width":1.0},{"name":"Falling below zero","color":[181,40,52,191],"width":1.0},{"name":"Easing below zero","color":[121,27,35,128],"width":1.0}]],"background":null,"background_visible":true,"fills":[],"gradients":[]},"visible":false,"scale":"Independent"}"#;
+        let old: serde_json::Value = serde_json::from_str(text).unwrap();
+        for (precision, want) in [
+            (Some(serde_json::json!(2)), "0.12"),
+            (Some(serde_json::json!(3)), "0.123"),
+            (Some(serde_json::json!(0)), "0"),
+            (Some(serde_json::Value::Null), "0.12"),
+            (None, "0.12"),
+        ] {
+            let mut json = old.clone();
+            if let Some(value) = precision {
+                json["settings"]["precision"] = value;
+            } else {
+                json["settings"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("precision");
+            }
+            let saved: StudyTemplate = serde_json::from_value(json).unwrap();
+            let mut study = saved.create().unwrap();
+            study.set_instrument(Some(&instrument));
+            assert_eq!(study.format_value(0.123456), want);
+            assert!(!study.is_visible());
+            assert!(!study.settings().levels[0].visible);
+            assert_eq!(study.settings().plots, saved.settings.plots);
+            assert_eq!(study.settings().plot_variants, saved.settings.plot_variants);
+            round_trip(study.as_ref(), want);
+        }
+        let mut null = old;
+        null["settings"]["precision"] = serde_json::Value::Null;
+        let saved: StudyTemplate = serde_json::from_value(null.clone()).unwrap();
+        let mut study = saved.create().unwrap();
+        let mut automatic = study.settings();
+        automatic.precision = None;
+        study.apply_settings(&[], automatic).unwrap();
+        round_trip(study.as_ref(), "0.12346");
+        let mut host = IndicatorFactory::new();
+        host.register("BBTrend", || {
+            Box::new(
+                CustomIndicator::new("BBTrend", |_| Vec::new())
+                    .with_value_format(crate::scales::StudyFormat::Fixed(4)),
+            )
+        });
+        let mut host_saved = saved.clone();
+        host_saved.inputs.clear();
+        let mut replacement = host_saved.create_with(&host).unwrap();
+        replacement.set_instrument(Some(&instrument));
+        assert_eq!(replacement.format_value(0.123456), "0.1235");
+        fresh.set_value_formatter(Some(std::sync::Arc::new(
+            crate::scales::CustomPriceFormatter::new(|_| "host".into()),
+        )));
+        assert_eq!(fresh.format_value(0.123456), "host");
+        #[cfg(feature = "ui")]
+        {
+            let mut chart = crate::widget::Chart::new(crate::model::BarData::new());
+            chart.add_indicator(Box::new(BBTrend::default()));
+            let mut layout = serde_json::to_value(chart.snapshot().unwrap()).unwrap();
+            layout["studies"][0]["study"] = null;
+            chart
+                .restore(&serde_json::from_value(layout).unwrap())
+                .unwrap();
+            chart.set_instrument(Some(instrument));
+            assert_eq!(
+                chart.indicators().next().unwrap().1.format_value(0.123456),
+                "0.12"
+            );
+        }
+    }
 
     /// Above zero the column is strong while BBTrend rises and light otherwise; at or below zero
     /// it is strong while BBTrend falls and light otherwise, and a first value, above or below

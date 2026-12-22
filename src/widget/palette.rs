@@ -83,8 +83,15 @@ pub(crate) fn follow_candle_colors(
             *color = new.bearish_color;
         }
     }
-    // So do the Kagi lines, the Point and Figure columns and the completed Range bars.
+    // So do the Kagi lines, the Point and Figure columns, the completed Range bars, the OHLC bars,
+    // the Renko bricks and the Line Break lines.
     for (up, down) in [
+        (&mut styles.bars.up_color, &mut styles.bars.down_color),
+        (&mut styles.renko.up_color, &mut styles.renko.down_color),
+        (
+            &mut styles.line_break.up_color,
+            &mut styles.line_break.down_color,
+        ),
         (&mut styles.kagi.up_color, &mut styles.kagi.down_color),
         (&mut styles.range.up_color, &mut styles.range.down_color),
         (
@@ -394,6 +401,9 @@ mod tests {
                     styles.volume_candles.wick_up = EDITED;
                     styles.kagi.down_color = EDITED;
                     styles.range.down_color = EDITED;
+                    styles.bars.down_color = EDITED;
+                    styles.renko.down_color = EDITED;
+                    styles.line_break.down_color = EDITED;
                 }
                 if via_override {
                     chart.set_theme_override(Some(to.clone()));
@@ -425,6 +435,15 @@ mod tests {
                 assert_eq!(range.down_color, if edited { EDITED } else { down });
                 let point_figure = &chart.chart_type_params.styles.point_figure;
                 assert_eq!((point_figure.up_color, point_figure.down_color), (up, down));
+                let bars = &chart.chart_type_params.styles.bars;
+                assert_eq!(bars.up_color, up);
+                assert_eq!(bars.down_color, if edited { EDITED } else { down });
+                let renko = &chart.chart_type_params.styles.renko;
+                assert_eq!(renko.up_color, up);
+                assert_eq!(renko.down_color, if edited { EDITED } else { down });
+                let line_break = &chart.chart_type_params.styles.line_break;
+                assert_eq!(line_break.up_color, up);
+                assert_eq!(line_break.down_color, if edited { EDITED } else { down });
             }
         }
     }

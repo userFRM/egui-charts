@@ -1446,17 +1446,18 @@ impl ChartLayout {
     }
 
     /// The chart slot shown alone in place of the preset, by Alt+Enter, an Alt (Option) plot
-    /// click in a grid with drawing support, or [`Self::set_maximized`]; `None` while the preset shows.
+    /// click in a grid, or [`Self::set_maximized`]; `None` while the preset shows.
     pub fn maximized(&self) -> Option<usize> {
         self.maximized
     }
 
     /// Shows chart slot `index` alone in place of the preset and makes it the active chart, or
-    /// restores the preset with `None`. Out-of-range indices are ignored. A slot the preset does
-    /// not show, and the tab preset, restore the preset at the next [`Self::show`].
+    /// restores the preset with `None`. Out-of-range indices and detached slots are ignored. A
+    /// slot the preset does not show, and the tab preset, restore the preset at the next
+    /// [`Self::show`].
     pub fn set_maximized(&mut self, index: Option<usize>) {
         match index {
-            Some(index) if index < MAX_CHARTS => {
+            Some(index) if index < MAX_CHARTS && !self.detached[index] => {
                 self.set_active(index);
                 self.maximized = Some(index);
             }
@@ -1945,10 +1946,14 @@ impl ChartLayout {
     }
 
     /// Detaches a chart into an immediate viewport. Backends without native multi-window
-    /// support embed the viewport. Closing it returns the chart to its grid or tab.
+    /// support embed the viewport. Closing it returns the chart to its grid or tab. Detaching
+    /// the maximized chart restores the preset.
     pub fn set_detached(&mut self, index: usize, detached: bool) {
         if let Some(slot) = self.detached.get_mut(index) {
             *slot = detached;
+            if detached && self.maximized == Some(index) {
+                self.maximized = None;
+            }
         }
     }
 
@@ -2112,8 +2117,10 @@ impl ChartLayout {
     /// With more than one chart, Tab and Shift+Tab activate and focus the next and previous chart
     /// in slot order, skipping detached ones and wrapping at the ends; while a chart is maximized,
     /// that chart is shown maximized instead. Alt+Enter in a grid shows the active chart alone and
-    /// restores the preset. With drawing support, an Alt (Option) click without movement on a
-    /// grid chart's plot does the same for that chart, while an Alt drag still marks it.
+    /// restores the preset. An Alt (Option) click without movement on a grid chart's plot does
+    /// the same for that chart; with drawing support an Alt drag still marks it. Only attached
+    /// charts are maximized: Alt+Enter in a detached chart changes nothing, and detaching the
+    /// maximized chart restores the preset.
     /// These keys stay with the layout even when the host drains
     /// [`Chart::take_shortcut_requests`] first; with one chart they reach the host.
     /// Its header and corner menu offer independent symbol and interval groups; the corner menu
@@ -2180,6 +2187,10 @@ impl ChartLayout {
         // Host activation replaces the maximized chart; a detached chart keeps its window.
         if self.maximized.is_some() && !self.detached[self.active] {
             self.maximized = Some(self.active);
+        }
+        // A host's slot swap, move or removal can leave the maximized place on a detached chart.
+        if self.maximized.is_some_and(|slot| self.detached[slot]) {
+            self.maximized = None;
         }
         if self.mode == ChartLayoutMode::Tabs {
             self.tab_split = self.shown_split(count);
@@ -2347,6 +2358,7 @@ impl ChartLayout {
             .collect();
         let mut rendered = [false; MAX_CHARTS];
         let mut alt_click = None;
+        let mut detach = None;
         for index in 0..count {
             if self.mode == ChartLayoutMode::Tabs
                 && !self.tab_shown(index, count)
@@ -2501,7 +2513,7 @@ impl ChartLayout {
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             .show(|ui| {
                                 if ui.button(l10n::text(ui.ctx(), "Detach chart")).clicked() {
-                                    self.detached[index] = true;
+                                    detach = Some(index);
                                     ui.close();
                                 }
                                 self.show_link_groups(ui, index);
@@ -2532,6 +2544,11 @@ impl ChartLayout {
                     StrokeKind::Inside,
                 );
             }
+        }
+        // After the loop: clearing the maximized place inside it would draw the later slots
+        // into the maximized geometry's empty rects.
+        if let Some(index) = detach {
+            self.set_detached(index, true);
         }
         if self.mode == ChartLayoutMode::Tabs && self.tab_controls {
             self.tab_drop(ui, rect, count);
@@ -2583,7 +2600,8 @@ impl ChartLayout {
                 requests.retain(|request| {
                     *request != ShortcutRequest::Action(KeyboardAction::MaximizeChart)
                 });
-                if requests.len() != before {
+                // A detached chart's Alt+Enter is taken and leaves the maximized chart unchanged.
+                if requests.len() != before && !self.detached[index] {
                     self.toggle_maximized(ui.ctx(), index);
                 }
             }
@@ -5756,29 +5774,178 @@ mod tests {
         }
     }
 
-    /// An Alt click toggles a grid tile without leaving a dot; a drag, a single chart,
-    /// tabs and a plain Demonstration click keep their marks.
+    /// An Alt click on the main or another expanded pane's plot toggles a grid tile while keeping
+    /// selection and leaving no dot; a drag, a single chart, tabs, a plain Demonstration click,
+    /// collapsed headers, box-zoom mode, and legend or pane action controls do not toggle. Without
+    /// drawing support no row leaves a mark.
     #[test]
-    #[cfg(feature = "drawings")]
     fn alt_click_toggles_a_tile_and_alt_drag_marks() {
+        use crate::chart::selection::ChartElementId;
         use crate::config::CrosshairStyle;
+        use crate::widget::{SeriesId, SeriesOptions};
         use egui::Modifiers;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Target {
+            Main,
+            LowerSplit,
+            LowerMaximized,
+            LowerCollapsed,
+            LowerLegendHideButton,
+            LowerPaneMaximizeButton,
+            LowerZoomMode,
+        }
         let mut failures = Vec::new();
-        for (mode, maximized, slot, drag, demonstration, expected, dot) in [
+        for (mode, maximized, slot, drag, demonstration, target, expected, dot) in [
             (
                 ChartLayoutMode::Four,
                 false,
                 1,
                 false,
                 false,
+                Target::Main,
                 Some(1),
-                false,
+                Some(false),
             ),
-            (ChartLayoutMode::Four, true, 1, false, false, None, false),
-            (ChartLayoutMode::Four, false, 2, true, false, None, true),
-            (ChartLayoutMode::Single, false, 0, false, false, None, true),
-            (ChartLayoutMode::Tabs, false, 0, false, false, None, true),
-            (ChartLayoutMode::Four, false, 3, false, true, None, true),
+            (
+                ChartLayoutMode::Four,
+                true,
+                1,
+                false,
+                false,
+                Target::Main,
+                None,
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                2,
+                true,
+                false,
+                Target::Main,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Single,
+                false,
+                0,
+                false,
+                false,
+                Target::Main,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Tabs,
+                false,
+                0,
+                false,
+                false,
+                Target::Main,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                3,
+                false,
+                true,
+                Target::Main,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerSplit,
+                Some(1),
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                true,
+                1,
+                false,
+                false,
+                Target::LowerSplit,
+                None,
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerMaximized,
+                Some(1),
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                true,
+                1,
+                false,
+                false,
+                Target::LowerMaximized,
+                None,
+                Some(false),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                true,
+                false,
+                Target::LowerSplit,
+                None,
+                Some(true),
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerCollapsed,
+                None,
+                None,
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerLegendHideButton,
+                None,
+                None,
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerPaneMaximizeButton,
+                None,
+                None,
+            ),
+            (
+                ChartLayoutMode::Four,
+                false,
+                1,
+                false,
+                false,
+                Target::LowerZoomMode,
+                None,
+                Some(false),
+            ),
         ] {
             let ctx = egui::Context::default();
             let mut layout = ChartLayout {
@@ -5789,6 +5956,37 @@ mod tests {
             if demonstration {
                 charts[slot].chart_options.crosshair.style = CrosshairStyle::Demonstration;
             }
+            let lower = if target != Target::Main {
+                let pane = charts[slot].add_pane();
+                let bars = charts[slot].bars(SeriesId::MAIN).to_vec();
+                let series = charts[slot].add_series(SeriesOptions {
+                    name: if target == Target::LowerLegendHideButton {
+                        "S".repeat(200)
+                    } else {
+                        String::new()
+                    },
+                    ..Default::default()
+                });
+                charts[slot].set_data(series, bars);
+                assert!(charts[slot].move_series_to_pane(series, pane));
+                match target {
+                    Target::LowerMaximized => charts[slot].pane_layout.maximized = Some(pane),
+                    Target::LowerCollapsed => {
+                        let entry = charts[slot]
+                            .pane_layout
+                            .panes
+                            .iter_mut()
+                            .find(|entry| entry.id == pane)
+                            .unwrap();
+                        entry.collapsed = Some(true);
+                    }
+                    Target::LowerZoomMode => charts[slot].zoom_mode_active = true,
+                    _ => {}
+                }
+                Some((pane, series))
+            } else {
+                None
+            };
             let modifiers = if demonstration {
                 Modifiers::NONE
             } else {
@@ -5824,7 +6022,59 @@ mod tests {
                     frame(&mut layout, &mut charts, vec![]);
                 }
             }
-            let p = charts[slot].get_rendered_price_rect().center();
+            let kept_selection = matches!(target, Target::LowerSplit | Target::LowerMaximized)
+                && !drag
+                && !demonstration;
+            if kept_selection {
+                charts[slot]
+                    .selection
+                    .select(ChartElementId::Series(SeriesId::MAIN), None);
+            }
+            let price_rect = charts[slot].get_rendered_price_rect();
+            let p = match (target, lower) {
+                (Target::Main, _) => price_rect.center(),
+                (Target::LowerLegendHideButton, Some((pane, _))) => {
+                    let rect = charts[slot]
+                        .pane_layout
+                        .panes
+                        .iter()
+                        .find(|entry| entry.id == pane)
+                        .unwrap()
+                        .rect;
+                    pos2(price_rect.right() - 110.0, rect.top() + 12.0)
+                }
+                (Target::LowerPaneMaximizeButton, Some((pane, _))) => {
+                    let rect = charts[slot]
+                        .pane_layout
+                        .panes
+                        .iter()
+                        .find(|entry| entry.id == pane)
+                        .unwrap()
+                        .rect;
+                    pos2(price_rect.right() - 12.0, rect.top() + 12.0)
+                }
+                (Target::LowerCollapsed, Some((pane, _))) => {
+                    let rect = charts[slot]
+                        .pane_layout
+                        .panes
+                        .iter()
+                        .find(|entry| entry.id == pane)
+                        .unwrap()
+                        .rect;
+                    pos2(price_rect.left() + 12.0, rect.center().y)
+                }
+                (_, Some((pane, _))) => {
+                    let rect = charts[slot]
+                        .pane_layout
+                        .panes
+                        .iter()
+                        .find(|entry| entry.id == pane)
+                        .unwrap()
+                        .rect;
+                    Rect::from_x_y_ranges(price_rect.x_range(), rect.y_range()).center()
+                }
+                (_, None) => unreachable!(),
+            };
             let end = if drag { p + vec2(40.0, 0.0) } else { p };
             let button = |pos, pressed| Event::PointerButton {
                 pos,
@@ -5841,7 +6091,7 @@ mod tests {
             let shapes = frame(&mut layout, &mut charts, vec![]);
             frame(&mut layout, &mut charts, vec![]);
             let row = format!(
-                "{mode:?}, maximized={maximized}, drag={drag}, demonstration={demonstration}"
+                "{mode:?}, maximized={maximized}, drag={drag}, demonstration={demonstration}, target={target:?}"
             );
             if (layout.maximized(), layout.active()) != (expected, slot) {
                 failures.push(format!(
@@ -5851,12 +6101,53 @@ mod tests {
                 ));
                 continue;
             }
-            assert_eq!(
-                shapes.iter().any(|shape| matches!(&shape.shape,
-                egui::Shape::Circle(c) if c.radius == 5.0 && c.center == p)),
-                dot,
-                "{row}: mark"
-            );
+            if kept_selection {
+                assert_eq!(
+                    charts[slot].selected_element(),
+                    Some(ChartElementId::Series(SeriesId::MAIN)),
+                    "{row}: selection"
+                );
+                assert_eq!(
+                    charts[slot].pane_layout.maximized,
+                    (target == Target::LowerMaximized).then_some(lower.unwrap().0),
+                    "{row}: pane maximized state"
+                );
+            } else if target == Target::Main
+                && mode == ChartLayoutMode::Four
+                && !drag
+                && !demonstration
+            {
+                assert_eq!(charts[slot].selected_element(), None, "{row}: selection");
+            }
+            if target == Target::LowerLegendHideButton {
+                assert!(
+                    !charts[slot].is_series_visible(lower.unwrap().1),
+                    "{row}: hide legend control"
+                );
+            } else if target == Target::LowerPaneMaximizeButton {
+                assert_eq!(
+                    charts[slot].pane_layout.maximized,
+                    lower.map(|(pane, _)| pane),
+                    "{row}: pane maximize"
+                );
+            } else if target == Target::LowerCollapsed {
+                let collapsed = charts[slot]
+                    .pane_layout
+                    .panes
+                    .iter()
+                    .find(|entry| entry.id == lower.unwrap().0)
+                    .unwrap()
+                    .collapsed;
+                assert_eq!(collapsed, Some(false), "{row}: expand collapsed pane");
+            }
+            if let Some(dot) = dot {
+                assert_eq!(
+                    shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Circle(c) if c.radius == 5.0 && c.center == p)),
+                    dot && cfg!(feature = "drawings"),
+                    "{row}: mark"
+                );
+            }
             if expected.is_some() {
                 assert!(
                     charts[slot].get_rendered_price_rect().width() > tile.width() * 1.8,
@@ -6004,6 +6295,149 @@ mod tests {
         assert_eq!(layout.visible_chart_rects(screen, 4), grid);
         frame(&mut layout, &mut charts, false, false);
         assert_eq!((layout.maximized(), layout.active()), (None, 3));
+    }
+
+    /// Only attached charts are maximized, so every path that meets a detached chart leaves the
+    /// attached charts drawn and listed by `visible_chart_rects`.
+    #[test]
+    fn maximization_leaves_attached_charts_shown_when_a_chart_is_detached() {
+        enum Path {
+            AltEnter(Option<usize>),
+            MenuDetach,
+            SetDetached,
+            SetMaximized,
+            Swap,
+        }
+        /// One pass of `show_with` and the slots it rendered.
+        fn drawn(
+            ctx: &egui::Context,
+            layout: &mut ChartLayout,
+            charts: &mut [Chart; 4],
+            time: &mut f64,
+        ) -> Vec<usize> {
+            *time += 0.1;
+            let mut drawn = Vec::new();
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                    time: Some(*time),
+                    ..Default::default()
+                },
+                |ui| {
+                    drawn.clear();
+                    layout.show_with(
+                        ui,
+                        &mut charts.iter_mut().collect::<Vec<_>>(),
+                        |ui, index, chart| {
+                            drawn.push(index);
+                            chart.show(ui)
+                        },
+                    );
+                },
+            )
+            .drop_without_applying_deltas();
+            drawn
+        }
+        let size = vec2(800.0, 600.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        for path in [
+            Path::AltEnter(None),
+            Path::AltEnter(Some(0)),
+            Path::MenuDetach,
+            Path::SetDetached,
+            Path::SetMaximized,
+            Path::Swap,
+        ] {
+            let ctx = egui::Context::default();
+            let mut layout = ChartLayout {
+                mode: ChartLayoutMode::Four,
+                ..Default::default()
+            };
+            let mut charts = [chart(60), chart(60), chart(60), chart(60)];
+            let mut time = 0.0;
+            let settle = |layout: &mut ChartLayout, charts: &mut [Chart; 4], time: &mut f64| {
+                for _ in 0..3 {
+                    drawn(&ctx, layout, charts, time);
+                }
+            };
+            let (state, shown) = match path {
+                Path::AltEnter(maximized) => {
+                    layout.set_maximized(maximized);
+                    layout.set_detached(2, true);
+                    settle(&mut layout, &mut charts, &mut time);
+                    charts[2]
+                        .keyboard
+                        .requests
+                        .push(ShortcutRequest::Action(KeyboardAction::MaximizeChart));
+                    settle(&mut layout, &mut charts, &mut time);
+                    assert!(charts[2].keyboard.requests.is_empty());
+                    let shown = if maximized.is_some() {
+                        vec![0]
+                    } else {
+                        vec![0, 1, 3]
+                    };
+                    ((maximized, 0), shown)
+                }
+                Path::MenuDetach => {
+                    layout.set_maximized(Some(1));
+                    settle(&mut layout, &mut charts, &mut time);
+                    time += 0.1;
+                    let hover = vec![Event::PointerMoved(pos2(400.0, 300.0))];
+                    let mut texts = frame_texts(&ctx, &mut layout, &mut charts, size, time, hover);
+                    for label in ["…", "Detach chart"] {
+                        let at = text_center(&texts, label);
+                        for event in [
+                            Event::PointerMoved(at),
+                            pointer_button(at, true),
+                            pointer_button(at, false),
+                        ] {
+                            time += 0.1;
+                            frame_texts(&ctx, &mut layout, &mut charts, size, time, vec![event]);
+                        }
+                        if label == "…" {
+                            time += 0.1;
+                            texts = frame_texts(&ctx, &mut layout, &mut charts, size, time, vec![]);
+                        }
+                    }
+                    assert!(layout.is_detached(1));
+                    ((None, 1), vec![0, 2, 3])
+                }
+                Path::SetDetached => {
+                    layout.set_maximized(Some(1));
+                    settle(&mut layout, &mut charts, &mut time);
+                    layout.set_detached(1, true);
+                    ((None, 1), vec![0, 2, 3])
+                }
+                Path::SetMaximized => {
+                    layout.set_detached(2, true);
+                    settle(&mut layout, &mut charts, &mut time);
+                    layout.set_maximized(Some(2));
+                    ((None, 0), vec![0, 1, 3])
+                }
+                Path::Swap => {
+                    layout.set_detached(1, true);
+                    layout.set_maximized(Some(0));
+                    layout.swap_slots(0, 1);
+                    settle(&mut layout, &mut charts, &mut time);
+                    assert!(layout.is_detached(0));
+                    ((None, 0), vec![1, 2, 3])
+                }
+            };
+            let visible = layout.visible_chart_rects(screen, 4);
+            assert_eq!((layout.maximized(), layout.active()), state);
+            assert_eq!(
+                visible.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+                shown
+            );
+            settle(&mut layout, &mut charts, &mut time);
+            // The detached chart renders in its own viewport.
+            let after = if state.0.is_some() {
+                vec![0, 2]
+            } else {
+                vec![0, 1, 2, 3]
+            };
+            assert_eq!(drawn(&ctx, &mut layout, &mut charts, &mut time), after);
+        }
     }
 
     /// Tab and Shift+Right follow slot order, wrap, skip detached slots and transfer both

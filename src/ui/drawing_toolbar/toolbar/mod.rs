@@ -1529,7 +1529,12 @@ mod tests {
                     ("leaf", "icon:solid-leaf", 48.0),
                     ("bell", "icon:solid-bell", 48.0),
                     ("flag", "icon:solid-flag", 48.0),
-                    ("grinning", "😀", 48.0),
+                    // Without the colour set the test's fonts draw no emoji; the smiley is artwork.
+                    if cfg!(feature = "color-emoji") {
+                        ("grinning", "😀", 48.0)
+                    } else {
+                        ("slightly smiling", "🙂", 48.0)
+                    },
                     ("idea", "sticker:idea", 110.0),
                     ("", "sticker:idea", 110.0),
                 ];
@@ -1597,12 +1602,8 @@ mod tests {
                     if query == "star" {
                         assert!(label(&shapes, "Icons: Symbols and flags").is_some());
                         // The full set has more stars; its first star category is the one on screen.
-                        let emoji = if cfg!(feature = "color-emoji") {
-                            "Emoji: smileys and emotion"
-                        } else {
-                            "Emoji: symbols"
-                        };
-                        assert!(label(&shapes, emoji).is_some(), "{emoji}");
+                        #[cfg(feature = "color-emoji")]
+                        assert!(label(&shapes, "Emoji: smileys and emotion").is_some());
                         assert!(label(&shapes, "Emoji: faces").is_none());
                     }
                     #[cfg(feature = "color-emoji")]

@@ -7,7 +7,7 @@
 //! price-based chart types on 1,000,000 one-minute bars; `-- price-based` runs it alone.
 //! A third prints the frame of volume bubbles from 100,000 trades; `-- bubbles` runs it alone.
 //! A fourth prints the frame of a zoomed-out daily TPO chart at 400 and at 1,600 sessions;
-//! `-- tpo` runs it alone.
+//! `-- tpo` also measures custom-session live ticks on long histories with 200 bars in view.
 //! A fifth draws a host-supplied footprint with studies and executions on all 100,000 visible bars;
 //! `-- footprint-host` runs it alone.
 //! A sixth streams a new bar every frame into 100,000 bars held at their bar limit, with three
@@ -233,6 +233,8 @@ fn main() {
             ));
         } else if matches!(name.as_str(), "tpo-400" | "tpo-1600") {
             tpo(std::slice::from_ref(name), frames);
+        } else if name.starts_with("tpo-custom-tick-") {
+            tpo_custom_ticks(std::slice::from_ref(name), frames);
         } else {
             regression::run(name, frames);
         }
@@ -292,6 +294,8 @@ fn main() {
     bubbles(&filters, frames);
     println!();
     tpo(&filters, frames);
+    println!();
+    tpo_custom_ticks(&filters, frames);
     println!();
     footprint(&filters, frames);
     println!();
@@ -482,6 +486,74 @@ fn tpo(filters: &[String], frames: usize) {
             samples.last().map_or(0, |s| s.shapes),
             ms * 1e3 / sessions as f64,
         );
+    }
+}
+
+/// Custom-session ownership must stay warm on value-only ticks regardless of history length.
+fn tpo_custom_ticks(filters: &[String], frames: usize) {
+    use egui_charts::model::{
+        Bar, CustomProfileSession, CustomProfileSessions, ProfileSession, SessionOverlap, Timeframe,
+    };
+
+    println!("| custom-session TPO live ticks | frame ms (median) |");
+    println!("|---|---:|");
+    for (name, count) in [
+        ("tpo-custom-tick-10k", 10_000),
+        ("tpo-custom-tick-100k", 100_000),
+    ] {
+        if !filters.is_empty() && !filters.iter().any(|f| name.contains(f)) {
+            continue;
+        }
+        // The same last session and viewport at both history lengths, with a forming bar
+        // inside the second window so every tick refreshes a displayed volume profile.
+        let end = chrono::DateTime::UNIX_EPOCH
+            + chrono::Duration::days(70)
+            + chrono::Duration::minutes(630);
+        let bars = (0..count)
+            .map(|i| {
+                Bar::new(
+                    end - chrono::Duration::minutes((count - 1 - i) as i64),
+                    100.0,
+                    102.0,
+                    99.0,
+                    101.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let at = |hour| chrono::NaiveTime::from_hms_opt(hour, 0, 0).unwrap();
+        let mut custom = CustomProfileSessions::new([
+            CustomProfileSession::new(at(8), at(9)),
+            CustomProfileSession::new(at(10), at(11)),
+        ]);
+        custom.overlap = SessionOverlap::InBoth;
+        let mut chart = Chart::new(BarData::from_bars(bars));
+        chart.set_timeframe(Timeframe::Min1);
+        chart.set_chart_type(ChartType::TimePriceOpportunity);
+        let mut params = chart.chart_type_params().clone();
+        params.tpo_session = ProfileSession::Custom(custom);
+        params.tpo_period_minutes = 30;
+        params.tpo_volume_profile = true;
+        chart.set_chart_type_params(params);
+        chart.set_visible_bars(200);
+        let mut last = chart.bars(SeriesId::MAIN).last().unwrap().clone();
+        let samples = frame::run(vec2(800.0, 600.0), pos2(400.0, 300.0), frames, |ui| {
+            if ui.ctx().current_pass_index() == 0 {
+                last.volume += 1.0;
+                chart.update(SeriesId::MAIN, last.clone());
+            }
+            egui::CentralPanel::default().show(ui, |ui| {
+                chart.show(ui);
+            });
+        });
+        assert_eq!(chart.bars(SeriesId::MAIN).len(), count);
+        assert_eq!(chart.bars(SeriesId::MAIN).last().unwrap().time, end);
+        let mut times: Vec<_> = samples.iter().map(|s| s.frame).collect();
+        times.sort();
+        let ms = times
+            .get(times.len() / 2)
+            .map_or(0.0, |d| d.as_secs_f64() * 1e3);
+        println!("| {name} | {ms:.3} |");
     }
 }
 

@@ -83,7 +83,12 @@ struct Held {
 }
 
 impl Evaluation {
-    fn new(alert: &Alert, timeframe: Timeframe, factory: &IndicatorFactory) -> Self {
+    fn new(
+        alert: &Alert,
+        timeframe: Timeframe,
+        factory: &IndicatorFactory,
+        defined: &mut HashMap<(String, String), Option<Box<dyn Indicator>>>,
+    ) -> Self {
         let mut inputs = alert.inputs.as_deref().cloned().unwrap_or_default();
         // A captured span counts bars of the source chart's interval, as in `prepare_alert`.
         if timeframe != alert.timeframe.unwrap_or_default() {
@@ -148,6 +153,24 @@ impl Evaluation {
                     .iter()
                     .find(|study| study.id == id)
                     .ok_or_else(|| format!("Alert has no saved inputs for study {id}"))?;
+                // A study saved with a definition keeps the version the alert was created with.
+                let single;
+                let factory = match saved.definition.as_deref() {
+                    Some(definition) if factory.has_definitions() => {
+                        let made = defined
+                            .entry((saved.name.clone(), definition.to_owned()))
+                            .or_insert_with(|| factory.create_defined(&saved.name, definition));
+                        let study = made.as_ref().ok_or_else(|| {
+                            format!(
+                                "Alert study {} cannot be rebuilt from its saved definition",
+                                saved.name
+                            )
+                        })?;
+                        single = IndicatorFactory::only(&saved.name, study.clone_box());
+                        &single
+                    }
+                    _ => factory,
+                };
                 let study = factory
                     .create_registered(&saved.name)
                     .ok_or_else(|| format!("Unknown alert study: {}", saved.name))?;
@@ -387,7 +410,9 @@ impl AlertEvaluator {
     /// drawings. Headless hosts pass an empty `live` slice. Detector alerts follow the signals of
     /// `live`, as `AlertEngine::detector_signals` takes them.
     /// `live` lends compatible loaded chart data; event studies retain independent streams.
-    /// Errors leave affected sources unavailable and are returned for the host to report.
+    /// A study saved with a definition is rebuilt from it when the factory has a definition
+    /// constructor. Errors leave affected sources unavailable and are returned for the host to
+    /// report.
     pub fn poll(
         &mut self,
         engine: &AlertEngine,
@@ -399,6 +424,7 @@ impl AlertEvaluator {
         engine.tick(now);
         let mut armed = HashSet::new();
         let mut errors = Vec::new();
+        let mut defined = HashMap::new();
         for alert in engine.alerts() {
             let Some(id) = &alert.id else {
                 continue;
@@ -418,8 +444,10 @@ impl AlertEvaluator {
                             // Replacing an event definition must also replace its subscription.
                             self.feeds
                                 .retain(|subject, _| subject.owner.as_ref() != Some(&key));
-                            self.runs
-                                .insert(key.clone(), Evaluation::new(&alert, timeframe, factory));
+                            self.runs.insert(
+                                key.clone(),
+                                Evaluation::new(&alert, timeframe, factory, &mut defined),
+                            );
                         }
                     }
                     let run = self.runs.get_mut(&key).unwrap();
@@ -869,18 +897,23 @@ mod tests {
         }))
         .unwrap();
         alert.inputs = Some(Box::new(AlertInputs {
-            studies: vec![crate::model::AlertStudy {
-                id: 3,
-                name: "RSI".into(),
-                inputs: vec![
+            studies: vec![crate::model::AlertStudy::new(
+                3,
+                "RSI",
+                vec![
                     ("period".into(), InputValue::Length(14)),
                     ("ma_type".into(), InputValue::Choice(2)),
                     ("ma_length".into(), InputValue::Length(5)),
                 ],
-            }],
+            )],
             ..Default::default()
         }));
-        let run = Evaluation::new(&alert, Timeframe::Min5, &IndicatorFactory::new());
+        let run = Evaluation::new(
+            &alert,
+            Timeframe::Min5,
+            &IndicatorFactory::new(),
+            &mut HashMap::new(),
+        );
         assert_eq!(run.error, None);
         let inputs = run.studies[0].1.inputs();
         let value = |id: &str| {
@@ -909,11 +942,7 @@ mod tests {
         })).unwrap();
         alert.message = "{{value}} on {{timeframe}}".into();
         alert.inputs = Some(Box::new(AlertInputs {
-            studies: vec![crate::model::AlertStudy {
-                id: 7,
-                name: "Pair mean".into(),
-                inputs: Vec::new(),
-            }],
+            studies: vec![crate::model::AlertStudy::new(7, "Pair mean", Vec::new())],
             ..Default::default()
         }));
         #[cfg(feature = "ui")]
@@ -1136,6 +1165,122 @@ mod tests {
             fired_messages(Arc::new(Feed::default()), &IndicatorFactory::new(), alert),
             ["301 1"]
         );
+    }
+
+    /// A saved study with a definition rebuilds from that definition when the factory has a
+    /// definition constructor, falls back to the name only for saves without a definition or for
+    /// factories without a constructor, and reports an error rather than falling back when the
+    /// constructor returns `None`.
+    #[test]
+    fn saved_definitions_rebuild_the_study_an_alert_was_created_with() {
+        use crate::model::{AlertCondition, AlertStudy};
+        use crate::studies::{CustomIndicator, IndicatorValue};
+        let created = |name: &str| {
+            CustomIndicator::new(name, |bars: &[Bar]| {
+                bars.iter()
+                    .map(|bar| IndicatorValue::Single(bar.close))
+                    .collect()
+            })
+            .with_definition("created")
+        };
+        let current = || {
+            CustomIndicator::new("Signals", |bars: &[Bar]| {
+                bars.iter()
+                    .map(|bar| IndicatorValue::Single(-bar.close))
+                    .collect()
+            })
+        };
+        let make_alert = |study: AlertStudy| {
+            let mut alert = Alert::new("SYM", AlertCondition::Above(0.0));
+            alert.source = AlertSource::Study {
+                id: "3".into(),
+                output: 0,
+            };
+            alert.timeframe = Some(Timeframe::Min1);
+            alert.inputs = Some(Box::new(AlertInputs {
+                studies: vec![study],
+                ..Default::default()
+            }));
+            alert
+        };
+        let make_factory = |with_definitions: bool| {
+            let mut factory = IndicatorFactory::new();
+            factory.register("Signals", move || Box::new(current()));
+            if with_definitions {
+                factory.set_definitions(move |name, definition, _| {
+                    (definition == "created").then(|| Box::new(created(name)) as Box<dyn Indicator>)
+                });
+            }
+            factory
+        };
+        // A literal saved study from before `definition` existed restores with `None`.
+        let legacy: AlertStudy =
+            serde_json::from_str(r#"{"id":3,"name":"Signals","inputs":[]}"#).unwrap();
+        assert_eq!(legacy.definition, None);
+
+        for (label, with_definitions, study, expected) in [
+            (
+                "definition rebuilt",
+                true,
+                AlertStudy::new(3, "Signals", Vec::new()).with_definition("created"),
+                1,
+            ),
+            ("older save without definition", true, legacy, 0),
+            (
+                "factory without constructor",
+                false,
+                AlertStudy::new(3, "Signals", Vec::new()).with_definition("created"),
+                0,
+            ),
+        ] {
+            let factory = make_factory(with_definitions);
+            assert_eq!(
+                fired_messages(Arc::new(Feed::default()), &factory, make_alert(study)).len(),
+                expected,
+                "{label}"
+            );
+        }
+
+        // When the constructor rejects the saved definition, report an error instead of falling
+        // back to the study currently registered under that name.
+        let factory = make_factory(true);
+        let mut evaluator = AlertEvaluator::new(Arc::new(Feed::default()));
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = delivered.clone();
+        let engine = AlertEngine::new()
+            .with_alerts(vec![make_alert(
+                AlertStudy::new(3, "Signals", Vec::new()).with_definition("gone"),
+            )])
+            .on_trigger(move |_, event| {
+                if let crate::services::AlertEvent::TriggeredForSymbol { message, .. } = event {
+                    sink.lock().unwrap().push(message.clone());
+                }
+            });
+        #[cfg(feature = "ui")]
+        let ctx = egui::Context::default();
+        let mut first_errors = Vec::new();
+        for poll in 0..6 {
+            let errors = evaluator.poll(
+                &engine,
+                &factory,
+                &[],
+                #[cfg(feature = "ui")]
+                &ctx,
+                DateTime::from_timestamp(1000, 0).unwrap(),
+            );
+            if poll == 0 {
+                first_errors = errors;
+            } else {
+                assert!(errors.is_empty(), "{errors:?}");
+            }
+        }
+        assert_eq!(
+            first_errors,
+            vec![FeedError::InvalidData(
+                "Alert study Signals cannot be rebuilt from its saved definition".into()
+            )]
+        );
+        assert!(delivered.lock().unwrap().is_empty());
     }
 
     /// A study that calculates away from the thread decides its condition only once its run
@@ -1496,11 +1641,7 @@ mod tests {
         let mut factory = IndicatorFactory::new();
         factory.register("Pair mean", || Box::new(crate::studies::SMA::new(2)));
         factory.register("Unused", || panic!("a study nothing names is not built"));
-        let saved = |id, name: &str| crate::model::AlertStudy {
-            id,
-            name: name.into(),
-            inputs: Vec::new(),
-        };
+        let saved = |id, name: &str| crate::model::AlertStudy::new(id, name, Vec::new());
         let mut alert = Alert::new("SYM", crate::model::AlertCondition::Above(250.0));
         alert.timeframe = Some(Timeframe::Min1);
         let mut on_study_12 = saved(11, "Pair mean");
@@ -1574,11 +1715,7 @@ mod tests {
             };
             alert.timeframe = Some(Timeframe::Min1);
             alert.inputs = Some(Box::new(AlertInputs {
-                studies: vec![crate::model::AlertStudy {
-                    id: 1,
-                    name: "Underlying".into(),
-                    inputs: Vec::new(),
-                }],
+                studies: vec![crate::model::AlertStudy::new(1, "Underlying", Vec::new())],
                 ..Default::default()
             }));
             assert_eq!(
@@ -1639,11 +1776,7 @@ mod tests {
             alert.watchlist = Some("list".into());
             alert.message = "{{ticker}} {{close}} {{plot_7_0}}".into();
             alert.inputs = Some(Box::new(AlertInputs {
-                studies: vec![crate::model::AlertStudy {
-                    id: 7,
-                    name: study.into(),
-                    inputs: Vec::new(),
-                }],
+                studies: vec![crate::model::AlertStudy::new(7, study, Vec::new())],
                 ..Default::default()
             }));
             let delivered = Arc::new(Mutex::new(Vec::new()));
@@ -1770,14 +1903,14 @@ mod tests {
                 timezone: Some(TimezoneId::utc()),
                 start,
                 // As saved now: a save without the switch restores the original calculation.
-                studies: vec![AlertStudy {
-                    id: 1,
-                    name: "Performance".into(),
-                    inputs: vec![
+                studies: vec![AlertStudy::new(
+                    1,
+                    "Performance",
+                    vec![
                         ("symbols".into(), InputValue::Text(String::new())),
                         ("original_calculation".into(), InputValue::Toggle(false)),
                     ],
-                }],
+                )],
                 ..Default::default()
             }));
             let messages = fired_messages(Arc::new(Listing), &IndicatorFactory::new(), alert);
@@ -1959,11 +2092,7 @@ mod tests {
         }))
         .unwrap();
         alert.inputs = Some(Box::new(AlertInputs {
-            studies: vec![crate::model::AlertStudy {
-                id: 7,
-                name: name.into(),
-                inputs: Vec::new(),
-            }],
+            studies: vec![crate::model::AlertStudy::new(7, name, Vec::new())],
             ..Default::default()
         }));
         alert

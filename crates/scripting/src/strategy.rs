@@ -216,6 +216,13 @@ impl Strategy for ScriptStrategy {
                     profit,
                     loss,
                 } => context.exit_relative(id, side, profit, loss),
+                OrderCall::Trailing {
+                    id,
+                    side,
+                    loss,
+                    activation,
+                    offset,
+                } => context.exit_trailing(id, side, loss, activation, offset),
                 OrderCall::Cancel { id } => context.cancel(&id),
             }
         }

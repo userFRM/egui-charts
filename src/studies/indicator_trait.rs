@@ -818,6 +818,14 @@ pub trait Indicator: Send + ConcreteStudy {
         i32::MIN..=i32::MAX
     }
 
+    /// Whether the chart's Offset input moves plot `line`. True by default. Return false for a
+    /// plot that stays on the bars it is calculated on while the study's other plots move, such
+    /// as the smoothing average and bands a moving average draws over its own line.
+    fn moves_with_offset(&self, line: usize) -> bool {
+        let _ = line;
+        true
+    }
+
     /// Update using an aligned source column. Missing source values remain gaps.
     /// The default substitutes the source for OHLC and retains the bar's other fields.
     fn update_source(&mut self, data: &[Bar], from: usize, source: &[f64]) {
@@ -873,6 +881,16 @@ pub trait Indicator: Send + ConcreteStudy {
     /// presentation wrapper does.
     fn set_registered_name(&mut self, _name: &str) -> bool {
         false
+    }
+
+    /// The text a host rebuilds this study from, such as the source of a script, or `None`, the
+    /// default, for a study the factory recreates from its
+    /// [`registered_name`](Self::registered_name) alone. An alert saves it with the study, and
+    /// `services::AlertEvaluator` rebuilds the study from it through
+    /// `IndicatorFactory::set_definitions`, so that the alert keeps calculating the version it was
+    /// created with after the host registers another study under the same name.
+    fn definition(&self) -> Option<&str> {
+        None
     }
 
     /// Report `defaults`, values keyed by input id, as the [`default`](super::StudyInput::default)
@@ -1104,8 +1122,9 @@ pub trait Indicator: Send + ConcreteStudy {
         None
     }
 
-    /// Price bands painted beneath this study's plots, stored per zone rather than per bar.
-    /// Empty by default.
+    /// Price bands painted beneath this study's plots, stored per zone rather than per bar,
+    /// edged in their plot's style and filled as [`zone_fill_variant`](Self::zone_fill_variant)
+    /// says. Empty by default.
     fn zones(&self) -> &[super::StudyZone] {
         &[]
     }
@@ -1115,6 +1134,21 @@ pub trait Indicator: Send + ConcreteStudy {
     /// to the centre of the last. Off by default.
     fn zones_cover_whole_bars(&self) -> bool {
         false
+    }
+
+    /// Whether each of [`zones`](Self::zones) is outlined on all four sides in its plot's style,
+    /// as a box, rather than edged along its top and bottom only. A zone of no height is then
+    /// one line along its top, and one of no width one line along its left side. Off by default.
+    fn zones_outlined(&self) -> bool {
+        false
+    }
+
+    /// The [`plot_variants`](Self::plot_variants) state of `plot` whose colour fills the inside
+    /// of its [`zones`](Self::zones); the plot's own style still draws their edges and decides
+    /// whether they show. `None`, the default, fills them with the plot colour at 15% opacity.
+    fn zone_fill_variant(&self, plot: usize) -> Option<usize> {
+        let _ = plot;
+        None
     }
 
     /// Text beside study values, in order of `bar`. The chart draws the labels near the visible

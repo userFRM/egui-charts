@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     model::{ChartType, Direction, OrderSide, SignalShape},
-    strategies::{Commission, OrderSize, StrategyContext},
+    strategies::{Commission, OrderSize, Slippage, StrategyContext, StrategyProperties},
 };
 use egui::{Role, Vec2};
 use egui_kittest::{
@@ -792,6 +792,127 @@ fn undo_and_redo_restore_finer_fill_edits_and_supersede_their_requests() {
 }
 
 #[test]
+fn price_fraction_slippage_refuses_typed_values_of_one_or_more() {
+    let mut tester = StrategyTester::default();
+    tester.select_strategy("Consecutive Up/Down").unwrap();
+    tester.tab = Tab::Properties;
+    let settings = BacktestSettings {
+        slippage: Slippage::Fraction(0.25),
+        ..tester.settings().clone()
+    };
+    tester.set_settings(settings).unwrap();
+    let source = bars();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1440.0, 900.0))
+        .build_ui_state(
+            |ui, tester: &mut StrategyTester| {
+                tester.show(ui, "TEST", Timeframe::Min1, &source);
+            },
+            tester,
+        );
+    let type_fraction = |h: &mut Harness<'_, StrategyTester>, text: &str| {
+        h.get_by_role_and_label(Role::SpinButton, "Slippage fraction")
+            .click();
+        h.run();
+        h.event(egui::Event::Text(text.into()));
+        h.key_press(egui::Key::Enter);
+        h.run();
+    };
+    for (good, bad) in [("0.125", "1"), ("0.25", "2")] {
+        type_fraction(&mut h, good);
+        assert!(
+            h.query_by_label("Slippage fraction must be at least 0 and less than 1")
+                .is_none()
+        );
+        let accepted = h.state().settings().clone();
+        let rate = good.parse().unwrap();
+        assert_eq!(accepted.slippage, Slippage::Fraction(rate));
+        type_fraction(&mut h, bad);
+        h.get_by_label("Slippage fraction must be at least 0 and less than 1");
+        assert_eq!(h.state().settings(), &accepted);
+        assert_eq!(
+            h.get_by_role_and_label(Role::SpinButton, "Slippage fraction")
+                .accesskit_node()
+                .numeric_value(),
+            Some(rate)
+        );
+    }
+
+    let almost_one = 1.0f64.next_down();
+    type_fraction(&mut h, &almost_one.to_string());
+    assert_eq!(
+        h.state().settings().slippage,
+        Slippage::Fraction(almost_one)
+    );
+    h.get_by_role_and_label(Role::Button, "Run").click();
+    h.run();
+    let trade = &h.state().report().unwrap().trades[0];
+    assert_eq!(trade.entry_price, 200.0);
+    let exit = trade.exit.as_ref().unwrap();
+    assert!(exit.price > 0.0 && exit.price < 1e-12, "{}", exit.price);
+}
+
+#[test]
+fn price_fraction_slippage_refuses_invalid_api_and_saved_settings() {
+    let mut tester = StrategyTester::default();
+    let settings = BacktestSettings {
+        slippage: Slippage::Fraction(0.0),
+        ..tester.settings().clone()
+    };
+    tester.set_settings(settings.clone()).unwrap();
+    let reason = "Slippage fraction must be at least 0 and less than 1";
+    for rate in [-0.01, 1.0, 2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            tester.set_settings(BacktestSettings {
+                slippage: Slippage::Fraction(rate),
+                ..settings.clone()
+            }),
+            Err(reason)
+        );
+        assert_eq!(tester.settings(), &settings);
+    }
+    for literal in [
+        r#"{"slippage":{"Fraction":1}}"#,
+        r#"{"slippage":{"Fraction":2}}"#,
+    ] {
+        let saved: BacktestSettings = serde_json::from_str(literal).unwrap();
+        assert_eq!(tester.set_settings(saved.clone()), Err(reason));
+        assert_eq!(tester.settings(), &settings);
+        // A host can also restore straight into the headless engine.
+        let mut engine = tester.engine("TEST", Timeframe::Min1);
+        engine.settings = saved;
+        let mut strategy = tester.configured_strategy().unwrap();
+        let source = bars();
+        let report = engine.run(strategy.as_mut(), &source, &[]);
+        assert_eq!(report.unavailable.as_deref(), Some(reason));
+        assert!(report.trades.is_empty());
+        assert!(engine.update(strategy.as_mut(), &source, &[]).is_empty());
+        assert_eq!(
+            engine.report().unwrap().unavailable.as_deref(),
+            Some(reason)
+        );
+        let mut trials = crate::strategies::optimise(
+            || tester.configured_strategy().unwrap(),
+            &engine,
+            &source,
+            &[],
+            &[],
+        );
+        assert_eq!(trials.next(), Some(Err(reason)));
+        assert!(trials.next().is_none());
+    }
+    tester
+        .set_settings(BacktestSettings {
+            slippage: Slippage::Ticks {
+                ticks: 2,
+                tick_size: 2.0,
+            },
+            ..settings
+        })
+        .unwrap();
+}
+
+#[test]
 fn tick_slippage_follows_the_price_increment_until_a_size_is_typed() {
     // Three rising closes buy at market at bar 4's open of 100, two ticks higher.
     for (order, entry) in [
@@ -820,14 +941,30 @@ fn tick_slippage_follows_the_price_increment_until_a_size_is_typed() {
         if order == "increment first" {
             increment(&mut h);
         }
-        h.get_by_role_and_label(Role::ComboBox, "Slippage model")
-            .click();
-        h.run();
-        h.get_by_label("Ticks").click();
-        h.run();
+        // New settings open on the Ticks model at zero ticks.
+        assert_eq!(
+            h.get_by_role_and_label(Role::ComboBox, "Slippage model")
+                .accesskit_node()
+                .value()
+                .as_deref(),
+            Some("Ticks"),
+            "{order}"
+        );
+        assert_eq!(
+            h.get_by_role_and_label(Role::SpinButton, "Slippage ticks")
+                .accesskit_node()
+                .numeric_value(),
+            Some(0.0),
+            "{order}"
+        );
         h.get_by_role_and_label(Role::SpinButton, "Slippage ticks")
             .set_value_accesskit(2.0);
         h.run();
+        assert_eq!(
+            h.state().settings().slippage,
+            Slippage::Increments(2),
+            "{order}"
+        );
         if order == "typed size" {
             h.get_by_role_and_label(Role::SpinButton, "Tick size")
                 .set_value_accesskit(0.5);
@@ -919,6 +1056,90 @@ fn selecting_a_strategy_applies_its_declared_order_size() {
         assert_eq!(tester.strategy(), "A host strategy");
         assert_eq!(tester.settings().order_size, size);
     }
+}
+
+#[test]
+fn selecting_a_strategy_applies_its_declared_properties() {
+    struct Declares(StrategyProperties);
+    impl Strategy for Declares {
+        fn default_properties(&self) -> StrategyProperties {
+            self.0.clone()
+        }
+        fn on_bar(&mut self, _: &mut StrategyContext<'_>) {}
+    }
+
+    let properties = StrategyProperties {
+        initial_capital: Some(50_000.0),
+        currency: Some("EUR".into()),
+        order_size: Some(OrderSize::EquityFraction(0.1)),
+        pyramiding: Some(2),
+        commission: Some(Commission::Fraction(0.0005)),
+        slippage: Some(Slippage::Increments(3)),
+        long_funding: Some(0.25),
+        short_funding: Some(f64::NAN),
+    };
+    let declared_settings = BacktestSettings {
+        initial_capital: 50_000.0,
+        currency: Some("EUR".into()),
+        order_size: OrderSize::EquityFraction(0.1),
+        pyramiding: 2,
+        commission: Commission::Fraction(0.0005),
+        slippage: Slippage::Increments(3),
+        long_funding: Some(0.25),
+        short_funding: None,
+        ..Default::default()
+    };
+
+    let mut factory = StrategyFactory::new();
+    factory.register("A declaring strategy", move || {
+        Box::new(Declares(properties.clone()))
+    });
+
+    // Declarations apply on the first selection, and a refused field does not drop the valid ones.
+    let mut tester = StrategyTester::new(factory);
+    assert_eq!(tester.strategy(), "A declaring strategy");
+    assert_eq!(tester.settings(), &declared_settings);
+
+    // Manual edits: change one declared property and one undeclared setting.
+    let mut edited = tester.settings().clone();
+    edited.commission = Commission::PerOrder(2.0);
+    edited.risk_free_rate = 0.03;
+    tester.set_settings(edited.clone()).unwrap();
+
+    // Selecting a strategy declaring nothing reverts untouched declared values and keeps edits.
+    let kept_edits = BacktestSettings {
+        initial_capital: 1_000_000.0,
+        currency: None,
+        order_size: OrderSize::Fixed(1.0),
+        pyramiding: 1,
+        commission: Commission::PerOrder(2.0),
+        slippage: BacktestSettings::default().slippage,
+        long_funding: None,
+        short_funding: None,
+        risk_free_rate: 0.03,
+        ..Default::default()
+    };
+    tester.select_strategy("Consecutive Up/Down").unwrap();
+    assert_eq!(tester.settings(), &kept_edits);
+
+    // Undo restores the declared record with the settings, so selecting again still reverts them.
+    assert!(tester.undo_settings());
+    assert_eq!(tester.settings(), &edited);
+    tester.select_strategy("Consecutive Up/Down").unwrap();
+    assert_eq!(tester.settings(), &kept_edits);
+
+    // Re-selecting applies the whole declaration over manual edits as one undo step.
+    let undo_steps = tester.undo_settings.len();
+    tester.select_strategy("A declaring strategy").unwrap();
+    assert_eq!(tester.undo_settings.len(), undo_steps + 1);
+    assert!(tester.redo_settings.is_empty());
+    let reapplied = BacktestSettings {
+        risk_free_rate: 0.03,
+        ..declared_settings
+    };
+    assert_eq!(tester.settings(), &reapplied);
+    assert!(tester.undo_settings());
+    assert_eq!(tester.settings(), &kept_edits);
 }
 
 #[test]
@@ -1043,6 +1264,105 @@ fn equity_order_sizes_are_shown_and_typed_in_percent() {
             h.get_by_label("Cash").click();
             h.run();
             assert_eq!(h.state().settings().order_size, OrderSize::Cash(10.0));
+        }
+    }
+}
+
+#[test]
+fn fraction_commissions_are_shown_and_typed_in_percent() {
+    for dark in [false, true] {
+        let tester = StrategyTester {
+            tab: Tab::Properties,
+            ..StrategyTester::default()
+        };
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(1440.0, 900.0))
+            .with_context_setup(move |ctx| {
+                ctx.set_visuals(if dark {
+                    egui::Visuals::dark()
+                } else {
+                    egui::Visuals::light()
+                });
+            })
+            .build_ui_state(
+                |ui, tester: &mut StrategyTester| {
+                    tester.show(ui, "TEST", Timeframe::Min1, &bars());
+                },
+                tester,
+            );
+        h.state_mut()
+            .select_strategy("Consecutive Up/Down")
+            .unwrap();
+        h.run();
+        let model = |h: &Harness<'_, StrategyTester>, label: &str| {
+            h.get_by_role_and_label(Role::ComboBox, label)
+                .accesskit_node()
+                .value()
+        };
+        assert_eq!(
+            model(&h, "Commission model").as_deref(),
+            Some("Percent of value")
+        );
+        h.get_by_role_and_label(Role::SpinButton, "Commission")
+            .set_value_accesskit(0.1);
+        h.run();
+        assert_eq!(h.state().settings().commission, Commission::Fraction(0.001));
+        assert_eq!(
+            h.get_by_role_and_label(Role::SpinButton, "Commission")
+                .accesskit_node()
+                .value()
+                .as_deref(),
+            Some("0.10")
+        );
+        h.get_by_role_and_label(Role::Button, "Run").click();
+        h.run();
+        // Buy 1 at 100 pays 0.1; the reversal at 101 fills 2 for 0.202, half for this trade.
+        let fees = h.state().report().unwrap().trades[0].fees;
+        assert!((fees - 0.201).abs() < 1e-12, "{fees}");
+        h.get_by_role_and_label(Role::Tab, "Backtest settings")
+            .click();
+        h.run();
+        for (literal, commission_shown, slippage_shown) in [
+            (
+                r#"{"commission":{"Fraction":0.0005},"slippage":{"Fraction":0.001}}"#,
+                Some("0.05"),
+                Some(0.001),
+            ),
+            (r#"{"commission":{"Fraction":0.0007}}"#, Some("0.07"), None),
+            (r#"{"commission":{"Fraction":1e307}}"#, None, None),
+        ] {
+            let saved: BacktestSettings = serde_json::from_str(literal).unwrap();
+            h.state_mut().set_settings(saved.clone()).unwrap();
+            let undo_steps = h.state().undo_settings.len();
+            h.run();
+            h.run();
+            assert_eq!(h.state().settings(), &saved, "saved {literal}, dark={dark}");
+            assert_eq!(h.state().undo_settings.len(), undo_steps, "{literal}");
+            assert_eq!(
+                model(&h, "Commission model").as_deref(),
+                Some("Percent of value")
+            );
+            if let Some(shown) = commission_shown {
+                assert_eq!(
+                    h.get_by_role_and_label(Role::SpinButton, "Commission")
+                        .accesskit_node()
+                        .value()
+                        .as_deref(),
+                    Some(shown)
+                );
+            }
+            if let Some(shown) = slippage_shown {
+                assert_eq!(
+                    model(&h, "Slippage model").as_deref(),
+                    Some("Price fraction")
+                );
+                assert_eq!(
+                    h.get_by_role_and_label(Role::SpinButton, "Slippage fraction")
+                        .accesskit_node()
+                        .numeric_value(),
+                    Some(shown)
+                );
+            }
         }
     }
 }
@@ -1973,4 +2293,199 @@ fn sar_strategy_inputs_keep_each_edit_in_either_order() {
             }
         }
     }
+}
+
+#[test]
+fn strategy_plots_follow_runs_and_continuations_and_leave_with_the_strategy() {
+    let time = |minute: usize| DateTime::UNIX_EPOCH + chrono::TimeDelta::minutes(minute as i64);
+    let source: Vec<_> = (0..7)
+        .map(|i| {
+            let p = i as f64;
+            Bar::new(time(i), 11. + p, 12. + p, 10. + p, 11. + p, 1.0)
+        })
+        .collect();
+    let assert_close = |found: &[(DateTime<Utc>, f64)], expected: &[(usize, f64)], label: &str| {
+        assert_eq!(found.len(), expected.len(), "{label}: {found:?}");
+        for (&(t, v), &(minute, ev)) in found.iter().zip(expected) {
+            assert_eq!(t, time(minute), "{label}");
+            assert!((v - ev).abs() < 1e-9, "{label} at {minute}: {v} vs {ev}");
+        }
+    };
+
+    let mut tester = StrategyTester::default();
+    tester.select_strategy("Parabolic SAR").unwrap();
+    let mut settings = tester.settings().clone();
+    settings.start_time = Some(time(2));
+    tester.set_settings(settings).unwrap();
+    let mut h =
+        Harness::builder()
+            .with_size(Vec2::new(1440.0, 900.0))
+            .build_ui_state(
+                |ui,
+                 (tester, bars, actions): &mut (
+                    StrategyTester,
+                    Vec<Bar>,
+                    Vec<StrategyTesterAction>,
+                )| {
+                    actions.extend(tester.show(ui, "TEST", Timeframe::Min1, bars));
+                },
+                (tester, source[..6].to_vec(), Vec::new()),
+            );
+    let run_with_history =
+        |h: &mut Harness<'_, (StrategyTester, Vec<Bar>, Vec<StrategyTesterAction>)>,
+         history: &[Bar]| {
+            h.state_mut().2.clear();
+            h.get_by_role_and_label(Role::Button, "Run").click();
+            h.run();
+            let request = h
+                .state()
+                .2
+                .iter()
+                .find_map(|action| match action {
+                    StrategyTesterAction::RequestHistory(request) => Some(request.clone()),
+                    _ => None,
+                })
+                .expect("start_time requests history");
+            h.state_mut().2.clear();
+            h.state_mut()
+                .0
+                .set_history(&request, history.to_vec(), Vec::new())
+                .unwrap();
+            h.run();
+        };
+
+    run_with_history(&mut h, &source[..6]);
+    assert!(!h.state().0.is_stale());
+    let [
+        StrategyTesterAction::Signals {
+            symbol: sig_symbol,
+            timeframe: sig_tf,
+            signals,
+        },
+        StrategyTesterAction::Plots {
+            symbol,
+            timeframe,
+            plots,
+        },
+    ] = h.state().2.as_slice()
+    else {
+        panic!("expected Signals then Plots, got {:?}", h.state().2);
+    };
+    assert_eq!((sig_symbol.as_str(), *sig_tf), ("TEST", Timeframe::Min1));
+    assert!(signals.is_empty());
+    assert_eq!((symbol.as_str(), *timeframe), ("TEST", Timeframe::Min1));
+    assert_eq!(plots.len(), 2);
+    assert_eq!(
+        (plots[0].id.as_str(), plots[0].name.as_str()),
+        ("sar", "Current SAR")
+    );
+    assert_eq!(
+        (plots[1].id.as_str(), plots[1].name.as_str()),
+        ("forecast_sar", "Forecast SAR")
+    );
+    assert_close(
+        &plots[0].points,
+        &[(2, 10.), (3, 10.16), (4, 10.4504), (5, 10.894368)],
+        "initial current",
+    );
+    assert_close(
+        &plots[1].points,
+        &[(2, 10.16), (3, 10.4504), (4, 10.894368), (5, 11.5049312)],
+        "initial forecast",
+    );
+
+    // Appending bar 6 continues the run and refreshes both series.
+    h.state_mut().2.clear();
+    h.state_mut().1 = source.clone();
+    h.run();
+    assert!(!h.state().0.is_stale());
+    match h.state().2.last() {
+        Some(StrategyTesterAction::Plots {
+            symbol,
+            timeframe,
+            plots,
+        }) => {
+            assert_eq!((symbol.as_str(), *timeframe), ("TEST", Timeframe::Min1));
+            assert_close(
+                &plots[0].points,
+                &[
+                    (2, 10.),
+                    (3, 10.16),
+                    (4, 10.4504),
+                    (5, 10.894368),
+                    (6, 11.5049312),
+                ],
+                "continued current",
+            );
+            assert_close(
+                &plots[1].points,
+                &[
+                    (2, 10.16),
+                    (3, 10.4504),
+                    (4, 10.894368),
+                    (5, 11.5049312),
+                    (6, 12.284339456),
+                ],
+                "continued forecast",
+            );
+        }
+        other => panic!("expected continuation Plots, got {other:?}"),
+    }
+
+    // Idle frames and input edits keep the stale plots without emitting removals.
+    h.state_mut().2.clear();
+    h.run();
+    assert!(h.state().2.is_empty(), "idle frame emits nothing");
+    h.state_mut()
+        .0
+        .set_input("initial_af", InputValue::Number(0.04))
+        .unwrap();
+    h.run();
+    assert!(h.state().2.is_empty(), "input edit keeps stale plots");
+
+    // Replacing the strategy clears its plots once; a strategy without plots emits none.
+    h.state_mut()
+        .0
+        .select_strategy("Consecutive Up/Down")
+        .unwrap();
+    h.run();
+    assert_eq!(
+        h.state().2,
+        [StrategyTesterAction::Plots {
+            symbol: "TEST".into(),
+            timeframe: Timeframe::Min1,
+            plots: Vec::new(),
+        }]
+    );
+    h.state_mut().2.clear();
+    h.run();
+    assert!(h.state().2.is_empty(), "removal emits once");
+    run_with_history(&mut h, &source);
+    assert!(matches!(
+        h.state().2.as_slice(),
+        [StrategyTesterAction::Signals { .. }]
+    ));
+
+    // A host report (including clearing) removes the previous run's plots once.
+    h.state_mut().0.select_strategy("Parabolic SAR").unwrap();
+    h.run();
+    run_with_history(&mut h, &source);
+    assert!(matches!(
+        h.state().2.last(),
+        Some(StrategyTesterAction::Plots { plots, .. }) if plots.len() == 2
+    ));
+    h.state_mut().2.clear();
+    h.state_mut().0.set_report(None, &[]);
+    h.run();
+    assert_eq!(
+        h.state().2,
+        [StrategyTesterAction::Plots {
+            symbol: "TEST".into(),
+            timeframe: Timeframe::Min1,
+            plots: Vec::new(),
+        }]
+    );
+    h.state_mut().2.clear();
+    h.run();
+    assert!(h.state().2.is_empty(), "set_report removal emits once");
 }

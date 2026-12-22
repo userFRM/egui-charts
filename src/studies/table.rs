@@ -52,9 +52,8 @@ pub struct StudyTable {
     /// fits; the table never leaves the pane's margins.
     pub width: Option<f32>,
     /// Height of the table as a share of its pane's height, less any tables stacked below it, or
-    /// `None` to fit its rows in at most half that height. Rows stretch to fill a taller table and
-    /// scroll in a shorter one. A share of 0 or less, or NaN, fits; the table never leaves the
-    /// pane's margins.
+    /// `None` to fit its rows. Rows stretch to fill a taller table and scroll in a shorter one. A
+    /// share of 0 or less, or NaN, fits; the table never leaves the pane's margins.
     pub height: Option<f32>,
 }
 
@@ -254,9 +253,7 @@ pub(crate) fn paint(
             .min(available.width()),
         shares
             .1
-            .map_or(height.min(rect.height() * 0.5), |share| {
-                rect.height() * share
-            })
+            .map_or(height, |share| rect.height() * share)
             .min(available.height()),
     );
     // Cells stretch to fill a table sized larger than they are.
@@ -452,8 +449,8 @@ pub(crate) fn paint(
 mod tests {
     use super::*;
 
-    /// A narrow or short pane keeps overflowing columns and years within a scrollable table, at
-    /// the table's position and text size. Only a table at the bottom takes the space below the
+    /// A narrow or short pane keeps overflowing columns and years within a scrollable table that
+    /// fills it, at the table's text size. Only a table at the bottom takes the space below the
     /// next table.
     #[test]
     fn overflowing_tables_fit_the_pane() {
@@ -554,8 +551,10 @@ mod tests {
                         title.galley.job.sections[0].format.font_id.size,
                         table.text_size.points()
                     );
-                    // Below the pane's 8-point margin and its 24-point legend row at the top.
-                    assert_eq!(title.galley.rect.top() + title.pos.y < 50.0, top);
+                    // Too tall for the pane, either table starts below the pane's 8-point margin
+                    // and its 24-point legend row at the top.
+                    let title_top = title.galley.rect.top() + title.pos.y;
+                    assert!((32.0..50.0).contains(&title_top), "title at {title_top}");
                     if frame == 19 {
                         assert!(output.shapes.iter().any(|clipped| matches!(&clipped.shape,
                             Shape::Text(text) if text.galley.text() == "Last 39"
@@ -569,9 +568,10 @@ mod tests {
     }
 
     /// A width or height share sizes the table to that share of its pane, within the pane's
-    /// margins, its cells stretched to fill it, while a NaN share fits the cells. Text over a
-    /// translucent cell background reads against the colour shown, in the cell's own text colour
-    /// when it has one, and a table without a header colour draws no white grid round its cells.
+    /// margins, its cells stretched to fill it, while a NaN share or none fits the cells, beyond
+    /// half the pane where it has room. Text over a translucent cell background reads against the
+    /// colour shown, in the cell's own text colour when it has one, and a table without a header
+    /// colour draws no white grid round its cells.
     #[test]
     fn sized_tables_take_their_share_of_the_pane() {
         use egui::{Color32, Pos2, RawInput, Rect, Shape, Stroke, pos2, vec2};
@@ -592,13 +592,13 @@ mod tests {
         };
         // An 800 by 300 pane leaves (8, 32) to (792, 292) inside its 8-point margin and below its
         // 24-point legend row; three 22-point rows (title, headings, one row) fit in 66 points.
-        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0));
         for (_, theme) in crate::theme::presets() {
-            for (position, width, height, [left, top, right, bottom], caption) in [
+            for (position, width, height, pane, [left, top, right, bottom], caption) in [
                 (
                     TablePosition::BottomRight,
                     Some(0.5),
                     Some(0.5),
+                    300.0,
                     [392.0, 142.0, 792.0, 292.0],
                     true,
                 ),
@@ -606,6 +606,7 @@ mod tests {
                     TablePosition::BottomLeft,
                     Some(0.25),
                     Some(0.25),
+                    300.0,
                     [8.0, 217.0, 208.0, 292.0],
                     true,
                 ),
@@ -614,6 +615,7 @@ mod tests {
                     TablePosition::BottomCenter,
                     Some(2.0),
                     Some(f32::NAN),
+                    300.0,
                     [8.0, 226.0, 792.0, 292.0],
                     true,
                 ),
@@ -621,10 +623,22 @@ mod tests {
                     TablePosition::BottomRight,
                     Some(0.5),
                     Some(0.5),
+                    300.0,
                     [392.0, 142.0, 792.0, 292.0],
                     false,
                 ),
+                // A fitted height takes all three rows even beyond half the pane: a 120-point
+                // pane leaves 32 to 112 inside its margins, and 66 points end at 112.
+                (
+                    TablePosition::BottomCenter,
+                    Some(1.0),
+                    None,
+                    120.0,
+                    [8.0, 46.0, 792.0, 112.0],
+                    true,
+                ),
             ] {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, pane));
                 let mut table = StudyTable {
                     position,
                     width,

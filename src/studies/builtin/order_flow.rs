@@ -2164,12 +2164,16 @@ mod tests {
                                     _ => None,
                                 })
                                 .unwrap();
+                            let row_fill = theme
+                                .chart
+                                .bg
+                                .gamma_multiply(chart.config().indicator_backdrop());
                             let legend_row = output
                                 .shapes
                                 .iter()
                                 .filter_map(|shape| match &shape.shape {
                                     egui::Shape::Rect(rect)
-                                        if rect.fill == theme.chart.bg
+                                        if rect.fill == row_fill
                                             && rect.rect.contains_rect(title) =>
                                     {
                                         Some(rect.rect)

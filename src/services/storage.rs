@@ -106,8 +106,10 @@ pub enum ConflictChoice {
 /// answer through the [`Reply`] you were given, from any thread, runtime or browser task. A failed
 /// `save` keeps the state in memory and is reported to the user once, so answer with an error
 /// rather than dropping a document. The library waits for the answer to one call before it makes
-/// another for the same document, so different calls may be worked on concurrently. Renaming is a
-/// `save` under the new name and, once that succeeds, a `delete` of the old one.
+/// another for the same document, so different calls may be worked on concurrently. A layout
+/// rename writes the new name through [`save_renamed_layout`](Self::save_renamed_layout) or its
+/// versioned counterpart. The library deletes the old name separately, after success and only
+/// when it is no longer shared.
 ///
 /// A host shared by several clients can also keep revisions, with
 /// [`load_versioned`](Storage::load_versioned), [`save_versioned`](Storage::save_versioned) and
@@ -177,6 +179,15 @@ pub trait Storage: MaybeSend + 'static {
     /// only once it is kept.
     fn save(&self, kind: StoreKind, name: &str, document: String, reply: Reply<()>);
 
+    /// Writes `document` under the new layout `name`. A host with data keyed by layout name can
+    /// copy that data from `source` in the same transaction. The source may not have been stored
+    /// yet. Do not remove it here; on failure leave both names unchanged. The default is an
+    /// ordinary [`save`](Self::save) of the destination.
+    fn save_renamed_layout(&self, source: &str, name: &str, document: String, reply: Reply<()>) {
+        let _ = source;
+        self.save(StoreKind::Layouts, name, document, reply);
+    }
+
     /// Removes the document `name` of `kind`. Removing a document that does not exist succeeds.
     fn delete(&self, kind: StoreKind, name: &str, reply: Reply<()>);
 
@@ -202,6 +213,22 @@ pub trait Storage: MaybeSend + 'static {
     ) {
         let _ = (kind, name, document, expected);
         reply.send(Err(FeedError::NotSupported));
+    }
+
+    /// Like [`save_renamed_layout`](Self::save_renamed_layout), but `expected` is the revision
+    /// of the **destination**, not the source. Check it, write the document and copy any
+    /// associated data atomically. On conflict change nothing and return the stored destination
+    /// as in [`save_versioned`](Self::save_versioned), which is the default implementation.
+    fn save_renamed_layout_versioned(
+        &self,
+        source: &str,
+        name: &str,
+        document: String,
+        expected: Option<Revision>,
+        reply: Reply<SaveOutcome>,
+    ) {
+        let _ = source;
+        self.save_versioned(StoreKind::Layouts, name, document, expected, reply);
     }
 
     /// Pushes the new revision each time another client changes the document `name` of `kind`,

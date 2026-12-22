@@ -56,7 +56,7 @@ pub enum IndicatorCategory {
     BuiltIns,
     /// Community-contributed indicators, in [`IndicatorFactory::COMMUNITY`](crate::studies::IndicatorFactory::COMMUNITY)
     Community,
-    /// Premium/paid indicators
+    /// Studies the host offers only to some users, in [`IndicatorFactory::PREMIUM`](crate::studies::IndicatorFactory::PREMIUM)
     Premium,
 }
 

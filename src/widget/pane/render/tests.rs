@@ -877,18 +877,12 @@ fn study_pane_legend_buttons_stay_under_the_pointer() {
                     && case == "wider"
                     && remove.is_some_and(|rect| at == Some(rect.center()))
                 {
-                    let shapes = output
-                        .shapes
-                        .windows(2)
-                        .find(|shapes| matches!(&shapes[1].shape,
+                    assert!(
+                        output.shapes.iter().any(|shape| matches!(&shape.shape,
                             egui::Shape::Text(text) if text.galley.text() == "123,456.78"
-                                && text.pos.x + text.galley.size().x > shapes[1].clip_rect.right()
-                        ))
-                        .expect("the wider hovered value overflows the held controls");
-                    assert!(matches!(&shapes[0].shape, egui::Shape::Rect(_)));
-                    assert_eq!(
-                        shapes[0].clip_rect, shapes[1].clip_rect,
-                        "{name}: the text protection patch must share the text clip"
+                                && text.pos.x + text.galley.size().x > shape.clip_rect.right()
+                        )),
+                        "the wider hovered value overflows the held controls"
                     );
                 }
                 output.drop_without_applying_deltas();

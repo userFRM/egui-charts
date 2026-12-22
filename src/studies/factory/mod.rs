@@ -33,6 +33,10 @@ use std::collections::{HashMap, HashSet};
 /// Type alias for indicator constructor closures stored in the factory.
 type IndicatorConstructor = Box<dyn Fn() -> Box<dyn Indicator> + Send + Sync>;
 
+/// Rebuilds a study from the name and definition it was saved with, against the factory.
+type DefinitionConstructor =
+    Box<dyn Fn(&str, &str, &IndicatorFactory) -> Option<Box<dyn Indicator>> + Send + Sync>;
+
 /// Register every listed built-in indicator type with the factory, under its category.
 ///
 /// Each indicator is constructed through its [`Default`] implementation --
@@ -94,6 +98,8 @@ pub struct IndicatorFactory {
     defaults: HashMap<String, StudyTemplate>,
     /// The names the host registered, a built-in's name included once the host replaces it.
     hosts: HashSet<String>,
+    /// What rebuilds a study saved with a definition; see `set_definitions`.
+    definitions: Option<DefinitionConstructor>,
 }
 
 impl std::fmt::Debug for IndicatorFactory {
@@ -118,6 +124,10 @@ impl IndicatorFactory {
     pub const PATTERNS: &'static str = "Patterns";
     /// The category of studies computed from trades, quotes or the order book.
     pub const ORDER_FLOW: &'static str = "Order flow";
+    /// The category of studies the host offers only to some users, such as invite-only or paid
+    /// scripts. A study browser lists them in their own marked section. The factory creates
+    /// them like any other study, so register only those the user may use.
+    pub const PREMIUM: &'static str = "Premium";
 
     /// Create a factory with the built-in catalogue enabled by the current features.
     pub fn new() -> Self {
@@ -126,6 +136,7 @@ impl IndicatorFactory {
             help_urls: HashMap::new(),
             defaults: HashMap::new(),
             hosts: HashSet::new(),
+            definitions: None,
         };
 
         factory.register_builtin();
@@ -527,8 +538,9 @@ impl IndicatorFactory {
     }
 
     /// Register a named indicator constructor in `category`, such as [`PERSONAL`](Self::PERSONAL)
-    /// for a script the user imported, [`COMMUNITY`](Self::COMMUNITY) or
-    /// [`PROFILES`](Self::PROFILES) or [`ORDER_FLOW`](Self::ORDER_FLOW).
+    /// for a script the user imported, [`PREMIUM`](Self::PREMIUM) for a study the user was
+    /// granted, [`COMMUNITY`](Self::COMMUNITY) or [`PROFILES`](Self::PROFILES) or
+    /// [`ORDER_FLOW`](Self::ORDER_FLOW).
     ///
     /// A constructor already registered under `name`, a built-in included, is replaced. Returns
     /// `false`, registering nothing, when `name` is empty or only whitespace. Created studies
@@ -615,12 +627,99 @@ impl IndicatorFactory {
         if let Some(template) = self.defaults.get(name) {
             return template.create_with(self).ok();
         }
-        let mut study = self.create_registered(name)?;
+        let study = self.create_registered(name)?;
+        Some(Self::keyed(study, name))
+    }
+
+    /// `study` keyed as `name`, in a [`ConfiguredStudy`] when it cannot keep the key itself.
+    fn keyed(mut study: Box<dyn Indicator>, name: &str) -> Box<dyn Indicator> {
         if study.registered_name() != name && !study.set_registered_name(name) {
             study = Box::new(ConfiguredStudy::new(study));
             study.set_registered_name(name);
         }
-        Some(study)
+        study
+    }
+
+    /// Rebuild studies saved with a [`definition`](Indicator::definition), such as the source
+    /// of a script, with `constructor`, which takes the name the study was saved under, its
+    /// definition and this factory, and returns the study, or `None` when the definition no
+    /// longer makes one. An alert saved with a definition calculates the study this returns, so
+    /// that it keeps the version it was created with after the host registers another study
+    /// under the same name; it reports an error when `constructor` returns `None`. Without a
+    /// constructor, and for a study saved without a definition, the alert takes the study
+    /// registered under its name. Replaces an earlier constructor; [`clear`](Self::clear)
+    /// keeps it.
+    ///
+    /// ```
+    /// use egui_charts::model::Bar;
+    /// use egui_charts::studies::{CustomIndicator, Indicator, IndicatorFactory, IndicatorValue};
+    ///
+    /// // A study whose definition is the factor it scales the close by.
+    /// fn scaled(factor: f64) -> CustomIndicator {
+    ///     CustomIndicator::new("Scaled", move |bars: &[Bar]| {
+    ///         bars.iter()
+    ///             .map(|bar| IndicatorValue::Single(bar.close * factor))
+    ///             .collect()
+    ///     })
+    ///     .with_definition(factor.to_string())
+    /// }
+    /// let mut factory = IndicatorFactory::new();
+    /// factory.register("Scaled", || Box::new(scaled(2.0)));
+    /// factory.set_definitions(|_, definition, _| {
+    ///     Some(Box::new(scaled(definition.parse().ok()?)) as Box<dyn Indicator>)
+    /// });
+    /// let saved = factory
+    ///     .create("Scaled")
+    ///     .unwrap()
+    ///     .definition()
+    ///     .unwrap()
+    ///     .to_owned();
+    /// factory.register("Scaled", || Box::new(scaled(3.0)));
+    /// let rebuilt = factory.create_defined("Scaled", &saved).unwrap();
+    /// assert_eq!(rebuilt.definition(), Some("2"));
+    /// assert_eq!(rebuilt.registered_name(), "Scaled");
+    /// ```
+    pub fn set_definitions<F>(&mut self, constructor: F)
+    where
+        F: Fn(&str, &str, &IndicatorFactory) -> Option<Box<dyn Indicator>> + Send + Sync + 'static,
+    {
+        self.definitions = Some(Box::new(constructor));
+    }
+
+    /// The study `definition` makes for the name `name`, from the constructor passed to
+    /// [`set_definitions`](Self::set_definitions), without the host's defaults, as a saved
+    /// alert rebuilds it. Its [`Indicator::registered_name`] is `name`. `None` without a
+    /// constructor or when it makes no study.
+    pub fn create_defined(&self, name: &str, definition: &str) -> Option<Box<dyn Indicator>> {
+        let study = (self.definitions.as_ref()?)(name, definition, self)?;
+        Some(Self::keyed(study, name))
+    }
+
+    /// Whether [`set_definitions`](Self::set_definitions) gave this factory a constructor.
+    #[cfg(feature = "alert-engine")]
+    pub(crate) fn has_definitions(&self) -> bool {
+        self.definitions.is_some()
+    }
+
+    /// A factory that resolves only `name`, as a study the host registered, to copies of
+    /// `study`, so that a saved template rebuilds that exact study.
+    #[cfg(feature = "alert-engine")]
+    pub(crate) fn only(name: &str, study: Box<dyn Indicator>) -> Self {
+        let study = std::sync::Mutex::new(study);
+        let mut factory = Self {
+            constructors: HashMap::new(),
+            help_urls: HashMap::new(),
+            defaults: HashMap::new(),
+            hosts: HashSet::new(),
+            definitions: None,
+        };
+        factory.register(name, move || {
+            study
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone_box()
+        });
+        factory
     }
 
     /// The inputs a study created under `name` starts with, or `None` without host defaults for

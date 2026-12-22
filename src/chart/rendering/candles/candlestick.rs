@@ -36,7 +36,25 @@ pub(super) fn render_candles(
     chart_rect_min_x: f32,
     idx_to_coord: impl Fn(usize, f32) -> f32,
     style: &CandlesStyle,
+    forming: bool,
 ) {
+    // The bar in progress, the newest valued one in view, takes the forming colours.
+    let forming_at = forming
+        .then(|| visible_data.iter().rposition(|bar| !bar.is_whitespace()))
+        .flatten();
+    let forming_colors = StyleColors {
+        bullish: crate::model::or_candle(style.forming_up, colors.bullish),
+        bearish: crate::model::or_candle(style.forming_down, colors.bearish),
+        bullish_border: Some(crate::model::or_candle(
+            style.forming_border_up,
+            colors.border_color(true),
+        )),
+        bearish_border: Some(crate::model::or_candle(
+            style.forming_border_down,
+            colors.border_color(false),
+        )),
+        ..*colors
+    };
     for (i, bar) in visible_data.iter().enumerate() {
         let x = idx_to_coord(start_idx + i, chart_rect_min_x);
         let params = BarRenderParams::new(x, bar_width, wick_width);
@@ -44,6 +62,11 @@ pub(super) fn render_candles(
             !bar.is_whitespace() && bar.close >= prev_close(full_data, start_idx + i)
         } else {
             bar.close >= bar.open
+        };
+        let colors = if Some(i) == forming_at {
+            &forming_colors
+        } else {
+            colors
         };
         rendering::render_candle(price_ctx, bar, rising, price_scale, colors, &params, style);
     }
@@ -554,6 +577,7 @@ mod tests {
                     0.0,
                     |i, _| 25.0 + i as f32 * 50.0,
                     &style,
+                    false,
                 );
             });
             let (mut drawn_bodies, mut drawn_wicks) = (vec![], vec![]);

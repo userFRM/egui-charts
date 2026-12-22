@@ -790,8 +790,13 @@ impl AlertEngine {
     /// or `short` after the fill), `{{market_position_size}}`, its absolute size,
     /// `{{prev_market_position}}` and `{{prev_market_position_size}}`, the same before the fill,
     /// `{{comment}}`, the order's comment or without one its id, and `{{alert_message}}`, the
-    /// order's alert message or empty without one, read the fill; other alerts leave them as
-    /// written.
+    /// order's alert message or empty without one, read the fill, as do their strategy spellings
+    /// `{{strategy.order.id}}`, `{{strategy.order.action}}` (`buy` or `sell`),
+    /// `{{strategy.order.contracts}}` (the quantity), `{{strategy.order.price}}` (the fill price
+    /// as `{{value}}` writes it), `{{strategy.order.comment}}`, `{{strategy.order.alert_message}}`,
+    /// `{{strategy.position_size}}` (the signed position), `{{strategy.market_position}}`,
+    /// `{{strategy.market_position_size}}`, `{{strategy.prev_market_position}}` and
+    /// `{{strategy.prev_market_position_size}}`; other alerts leave them as written.
     /// Delivery callbacks run after unlocking, as they do for price alerts.
     #[cfg(feature = "strategies")]
     pub fn strategy_fills(
@@ -855,30 +860,40 @@ impl AlertEngine {
                         let position = StrategyReport::quantity_text(fill.position);
                         let price =
                             StrategyReport::price_text_with(fill.price, fill.price_decimals);
+                        let shown = StrategyReport::without_rounding_digits(fill.price);
+                        let comment = fill
+                            .comment
+                            .clone()
+                            .filter(|comment| !comment.is_empty())
+                            .unwrap_or_else(|| fill.order_id.clone());
+                        let alert_message = fill.alert_message.clone().unwrap_or_default();
                         Some(Occurrence {
                             time: fill.time,
                             price: Some(fill.price),
-                            shown_price: Some(StrategyReport::without_rounding_digits(fill.price)),
+                            shown_price: Some(shown),
                             fields: vec![
                                 ("order_id", fill.order_id.clone()),
                                 ("side", side.into()),
                                 ("quantity", quantity.clone()),
                                 ("position", position.clone()),
-                                ("market_position", after),
-                                ("market_position_size", after_size),
-                                ("prev_market_position", before),
-                                ("prev_market_position_size", before_size),
-                                (
-                                    "comment",
-                                    fill.comment
-                                        .clone()
-                                        .filter(|comment| !comment.is_empty())
-                                        .unwrap_or_else(|| fill.order_id.clone()),
-                                ),
-                                (
-                                    "alert_message",
-                                    fill.alert_message.clone().unwrap_or_default(),
-                                ),
+                                ("market_position", after.clone()),
+                                ("market_position_size", after_size.clone()),
+                                ("prev_market_position", before.clone()),
+                                ("prev_market_position_size", before_size.clone()),
+                                ("comment", comment.clone()),
+                                ("alert_message", alert_message.clone()),
+                                // Their strategy spellings, with the action in lower case.
+                                ("strategy.order.id", fill.order_id.clone()),
+                                ("strategy.order.action", side.to_lowercase()),
+                                ("strategy.order.contracts", quantity.clone()),
+                                ("strategy.order.price", shown.to_string()),
+                                ("strategy.order.comment", comment),
+                                ("strategy.order.alert_message", alert_message),
+                                ("strategy.position_size", position.clone()),
+                                ("strategy.market_position", after),
+                                ("strategy.market_position_size", after_size),
+                                ("strategy.prev_market_position", before),
+                                ("strategy.prev_market_position_size", before_size),
                             ],
                             message: fill
                                 .alert_message
@@ -900,8 +915,9 @@ impl AlertEngine {
     /// [`strategy_fills`](Self::strategy_fills) delivers its fills. Alerts numbered at or below
     /// one already received are ignored, counted apart from fills. A trigger reports the alert's
     /// bar time and finite price, and the strategy's message when the alert has none; custom
-    /// messages expand as for `strategy_fills`, with `{{alert_message}}` the strategy's message
-    /// and the other fill placeholders empty.
+    /// messages expand as for `strategy_fills`, with `{{alert_message}}` (also
+    /// `{{strategy.order.alert_message}}`) the strategy's message and the other fill
+    /// placeholders, in either spelling, empty.
     #[cfg(feature = "strategies")]
     pub fn strategy_alerts(
         &self,
@@ -949,6 +965,17 @@ impl AlertEngine {
                                 ("prev_market_position_size", String::new()),
                                 ("comment", String::new()),
                                 ("alert_message", alert.message.clone()),
+                                ("strategy.order.id", String::new()),
+                                ("strategy.order.action", String::new()),
+                                ("strategy.order.contracts", String::new()),
+                                ("strategy.order.price", String::new()),
+                                ("strategy.order.comment", String::new()),
+                                ("strategy.order.alert_message", alert.message.clone()),
+                                ("strategy.position_size", String::new()),
+                                ("strategy.market_position", String::new()),
+                                ("strategy.market_position_size", String::new()),
+                                ("strategy.prev_market_position", String::new()),
+                                ("strategy.prev_market_position_size", String::new()),
                             ],
                         })
                     })

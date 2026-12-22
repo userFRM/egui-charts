@@ -198,6 +198,16 @@ impl DemoApp {
             true
         });
         chart.set_storage(self.storage.clone());
+        if super::follow_futures_choices(&chart, &live) {
+            chart.set_data(
+                SeriesId::MAIN,
+                live.snapshot(
+                    chart.timeframe().unwrap_or(Timeframe::Min1),
+                    chart.bar_clock(),
+                    chart.extended_hours(),
+                ),
+            );
+        }
         DemoChart {
             chart,
             live,
@@ -365,22 +375,21 @@ impl DemoApp {
         self.last_chart_click = None;
         self.crosshair = None;
         self.pointer_readout = None;
-        self.time_and_sales.clear();
+        self.clear_time_and_sales();
         self.watchlist.set_selected(self.chart.symbol());
         self.state.symbol = self.chart.symbol().to_owned();
         self.state.timeframe = self.chart.timeframe().unwrap_or(Timeframe::Min1);
         self.state.chart_type = self.chart.chart_type();
         self.bars = self.chart.bars(SeriesId::MAIN).to_vec();
         self.timeframe_toolbar.state.timeframe = self.state.timeframe;
-        for control in [
+        self.timeframe_toolbar.set_control_visible(
             egui_charts::ui::Control::Session,
+            self.own_data.is_none() && DemoSymbol::session(&self.state.symbol).is_some(),
+        );
+        self.timeframe_toolbar.set_control_visible(
             egui_charts::ui::Control::DividendAdjustment,
-        ] {
-            self.timeframe_toolbar.set_control_visible(
-                control,
-                self.own_data.is_none() && DemoSymbol::has_hours(&self.state.symbol),
-            );
-        }
+            self.own_data.is_none() && DemoSymbol::has_hours(&self.state.symbol),
+        );
         let (session, adjusted) = self.live.view(self.chart.extended_hours());
         self.timeframe_toolbar.set_session(session);
         self.timeframe_toolbar.state.adjust_for_dividends = adjusted;
@@ -967,6 +976,9 @@ impl DemoApp {
                 };
                 let target = &mut self.extra_charts[index];
                 target.live.set_symbol(target.chart.symbol());
+                if super::follow_futures_choices(&target.chart, &target.live) {
+                    target.chart.reload_feed();
+                }
                 target.chart.set_data(
                     SeriesId::MAIN,
                     target.live.snapshot(
@@ -984,6 +996,9 @@ impl DemoApp {
             }
         }
         self.refresh_active_chart();
+        if super::follow_futures_choices(&self.chart, &self.live) {
+            self.apply_session();
+        }
         self.apply_formatting();
         let mut settings =
             egui_charts::widget::settings::ChartSettingsState::from_chart(&self.chart);
@@ -1288,6 +1303,77 @@ mod tests {
                 assert_eq!(saved(&app)[0], false);
             }
         }
+    }
+
+    /// The study settings Source list offers the weighted close, and choosing it recalculates the
+    /// study from (high + low + close + close) / 4 and names it in the status line.
+    #[test]
+    fn study_source_offers_the_weighted_close() {
+        use super::super::tests::control;
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T17:00:00Z".parse().unwrap(),
+            true,
+        );
+        settle(&mut app, &ctx);
+        let id = app
+            .chart
+            .add_indicator(Box::new(egui_charts::studies::SMA::new(7)));
+        // One frame of the dialogs with `events`, returning its AccessKit nodes.
+        let draw = |app: &mut DemoApp, events: Vec<egui::Event>| {
+            ctx.enable_accesskit();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_dialogs(ui.ctx()),
+            );
+            let nodes = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .clone();
+            output.drop_without_applying_deltas();
+            nodes
+        };
+        app.open_indicator_settings(id);
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        for label in ["Source", "HLCC/4", "Apply"] {
+            let nodes = draw(&mut app, vec![]);
+            let target_node = control(&nodes, label).0;
+            draw(
+                &mut app,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node,
+                    data: None,
+                })],
+            );
+        }
+        assert!(!app.indicator_settings.is_open());
+        assert_eq!(app.chart.indicator_inputs(id), Some("7 hlcc4"));
+        settle(&mut app, &ctx);
+        // The 20th bar's mean, from the chart's own bars; it differs from the close mean.
+        let bars = &app.chart.bars(egui_charts::widget::SeriesId::MAIN)[14..=20];
+        let mean =
+            |price: fn(&egui_charts::model::Bar) -> f64| bars.iter().map(price).sum::<f64>() / 7.0;
+        let expected = mean(|bar| (bar.high + bar.low + bar.close + bar.close) / 4.0);
+        let (_, study) = app.chart.indicators().find(|(at, _)| *at == id).unwrap();
+        let got = study.values().value(0, 20).unwrap();
+        assert!((got - expected).abs() < 1e-9, "{got} {expected}");
+        assert!((got - mean(|bar| bar.close)).abs() > 1e-9);
     }
 
     #[test]

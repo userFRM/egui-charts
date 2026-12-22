@@ -7,6 +7,7 @@ use crate::localization as l10n;
 use egui::{Rect, Ui, Vec2};
 
 /// Session state for the drawing glyph picker.
+/// Without the `color-emoji` feature it offers only the emoji the application's fonts can draw.
 ///
 /// ```
 /// let mut picker = egui_charts::ui::drawing_toolbar::GlyphPicker::default();
@@ -77,6 +78,7 @@ impl GlyphPicker {
                     || (!query.is_empty()
                         && (glyph.name.to_lowercase().contains(&query)
                             || l10n::text(&ctx, glyph.name).to_lowercase().contains(&query))))
+                && glyphs::offered(&ctx, glyph)
         };
         let mut picked = None;
         egui::ScrollArea::vertical()
@@ -180,5 +182,61 @@ fn tool_type(id: &str) -> DrawingToolType {
         DrawingToolType::Sticker
     } else {
         DrawingToolType::FontIcon
+    }
+}
+
+#[cfg(all(test, not(any(feature = "color-emoji", target_arch = "wasm32"))))]
+mod tests {
+    use super::*;
+
+    /// Without the colour set the picker offers the emoji the application's fonts draw: egui's default fonts have
+    /// none, so only the smiley drawn as artwork remains, and a host emoji font brings back all 35.
+    #[test]
+    fn picker_offers_only_emoji_the_fonts_can_draw() {
+        let emoji: Vec<_> = glyphs::GLYPHS
+            .iter()
+            .filter(|g| g.category.starts_with("Emoji"))
+            .collect();
+        assert_eq!(emoji.len(), 35);
+        // Stands in for an emoji font the host installs; only its character map matters here.
+        let mut host = egui::FontDefinitions::default();
+        host.font_data.insert(
+            "Host emoji".into(),
+            std::sync::Arc::new(egui::FontData::from_static(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/emoji/Noto-COLRv1.ttf"
+            )))),
+        );
+        host.families
+            .get_mut(&egui::FontFamily::Proportional)
+            .unwrap()
+            .push("Host emoji".into());
+        let registry = DrawingToolRegistry::default();
+        for (fonts, expected) in [
+            (
+                egui::FontDefinitions::default(),
+                vec!["Slightly smiling face"],
+            ),
+            (host, emoji.iter().map(|g| g.name).collect()),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts);
+            let mut picker = GlyphPicker::default();
+            let mut offered = Vec::new();
+            for glyph in &emoji {
+                picker.query = glyph.name.to_owned();
+                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    picker.show(ui, &registry);
+                });
+                // Each name is unique within its emoji category, whose heading shows only when that emoji is offered.
+                if output.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == glyph.category)
+                }) {
+                    offered.push(glyph.name);
+                }
+                output.drop_without_applying_deltas();
+            }
+            assert_eq!(offered, expected);
+        }
     }
 }

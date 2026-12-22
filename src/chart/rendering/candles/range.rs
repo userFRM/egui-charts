@@ -163,10 +163,12 @@ pub(super) fn render_range_bars(
     colors: &StyleColors,
     x_of: impl Fn(usize) -> f32,
 ) {
+    // The painter takes the colours from `colors`; only the tick layout comes from here.
     let ohlc = BarsStyle {
         open_visible: true,
         thin_bars: style.thin_bars,
         color_by_previous_close: false,
+        ..BarsStyle::default()
     };
     let forming_colors = StyleColors {
         bullish: crate::model::or_candle(style.forming_up, colors.bullish),

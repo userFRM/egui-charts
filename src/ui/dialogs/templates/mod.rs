@@ -78,18 +78,19 @@ mod tests {
         assert_eq!(drawing.chart_points[0].bar_idx, 3.0);
         assert!(drawing.completed);
         // A template styles a picture without locking or hiding it, or replacing it or its frame.
-        let image = |url: &str, size, opacity| {
+        let image = |url: &str, size, opacity, angle| {
             let mut picture = Drawing::new(1, DrawingToolType::Image);
             picture.text = Some(url.into());
             picture.image = Some(ImageConfig {
                 size: Some(size),
                 opacity,
+                angle,
             });
             picture
         };
-        let mut source = image("https://example.invalid/a.png", [10.0, 10.0], 128);
+        let mut source = image("https://example.invalid/a.png", [10.0, 10.0], 128, 30.0);
         (source.locked, source.visible, source.modified_at) = (true, false, Some(5));
-        let mut picture = image("https://example.invalid/b.png", [40.0, 30.0], 255);
+        let mut picture = image("https://example.invalid/b.png", [40.0, 30.0], 255, 0.0);
         picture.modified_at = Some(9);
         picture.user_edit_enabled = false;
         DrawingTemplate::from_drawing(&source)
@@ -112,7 +113,8 @@ mod tests {
             picture.image,
             Some(ImageConfig {
                 size: Some([40.0, 30.0]),
-                opacity: 128
+                opacity: 128,
+                angle: 30.0,
             })
         );
     }

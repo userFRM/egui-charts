@@ -66,8 +66,10 @@ pub enum DrawingToolbarAction {
     /// requested `ToolbarState::hide_drawings` with
     /// [`DrawingManager::set_hidden`](crate::drawings::DrawingManager::set_hidden).
     HideAllDrawings,
-    /// Hide or show the study group, keeping each study's own visibility. Apply the requested
-    /// `ToolbarState::hide_indicators` with
+    /// Hide or show the studies whose user edits are on as a group, keeping each study's own
+    /// visibility. Apply the requested `ToolbarState::hide_indicators` with
+    /// [`Chart::set_editable_indicators_hidden`](crate::widget::Chart::set_editable_indicators_hidden);
+    /// when showing, also lift
     /// [`Chart::set_indicators_hidden`](crate::widget::Chart::set_indicators_hidden).
     HideAllIndicators,
     /// Hide or show positions. Apply the requested `ToolbarState::hide_positions` with

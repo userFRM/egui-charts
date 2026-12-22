@@ -889,6 +889,23 @@ pub(crate) fn picker_glyphs() -> impl Iterator<Item = &'static Glyph> + Clone {
     GLYPHS.iter()
 }
 
+/// Whether the picker offers `glyph`. Artwork always draws, and with `color-emoji` every emoji draws from the
+/// bundled font. Otherwise an emoji is offered only when the application's fonts, or a font egui's font providers
+/// find, have it, so the picker shows no emoji that would paint as an empty box. On the web eframe draws characters
+/// no font has through the browser, which egui cannot be asked about, so every emoji is offered there.
+#[cfg(feature = "ui")]
+pub(crate) fn offered(ctx: &egui::Context, glyph: &Glyph) -> bool {
+    if cfg!(any(feature = "color-emoji", target_arch = "wasm32"))
+        || !glyph.category.starts_with("Emoji")
+        // `paint` draws this one as artwork without `color-emoji`.
+        || glyph.id == "🙂"
+    {
+        return true;
+    }
+    let font = font_id(ctx, glyph.id, 24.0);
+    ctx.fonts_mut(|fonts| fonts.has_glyphs(&font, glyph.id))
+}
+
 /// Whether `text` is one emoji of the colour set. Variation selectors are ignored, so the ids saved before the full
 /// set (`"✈"`, `"⚠"`, `"❤"` without U+FE0F) and minimally-qualified or unqualified forms find their emoji.
 #[cfg(feature = "color-emoji")]
