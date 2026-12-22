@@ -606,6 +606,17 @@ impl HistoryRequest {
     }
 }
 
+/// A declaration stays with its candle on resume. An inferred gap depends on the old grid.
+#[cfg(feature = "widget")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnpricedReason {
+    Declared,
+    OffGrid,
+}
+
+#[cfg(feature = "widget")]
+pub(crate) type UnpricedFootprints = std::collections::BTreeMap<DateTime<Utc>, UnpricedReason>;
+
 /// One page of history. A page without bars ends scroll-back like `end_of_history` does, unless it
 /// names where older bars continue with [`continue_before`](Self::continue_before), so a feed that
 /// pages by time window can answer an empty window such as a weekend.
@@ -633,6 +644,12 @@ pub struct HistoryPage {
     /// the chart stops paging and reports [`FeedError::InvalidData`] instead of repeating the
     /// request. Ignored on a page with bars, which continues before its oldest bar.
     pub continue_before: Option<DateTime<Utc>>,
+    /// Opens of closed time bars on this page whose trades cannot be priced on the
+    /// instrument's tick grid. Use the exact opens from [`HistoryRequest::clock`].
+    /// The chart keeps the candles and trades but leaves gaps in footprints reconstructed
+    /// from those trades, including trades already held or received later. Prepared rows
+    /// supplied by [`Datafeed::footprints`] remain authoritative. Empty by default.
+    pub unpriced_footprints: Vec<DateTime<Utc>>,
 }
 
 impl HistoryPage {
@@ -642,7 +659,15 @@ impl HistoryPage {
             bars,
             end_of_history,
             continue_before: None,
+            unpriced_footprints: Vec::new(),
         }
+    }
+
+    /// Sets [`unpriced_footprints`](Self::unpriced_footprints). An open outside the
+    /// requested range or without a matching candle on this page is ignored.
+    pub fn with_unpriced_footprints(mut self, opens: Vec<DateTime<Utc>>) -> Self {
+        self.unpriced_footprints = opens;
+        self
     }
 
     /// Sets [`continue_before`](Self::continue_before).

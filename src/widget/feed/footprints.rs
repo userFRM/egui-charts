@@ -6,6 +6,7 @@ use super::{
 };
 use crate::data::{
     FeedError, Footprint, FootprintPage, FootprintRequest, FootprintState, StudyDataRequest,
+    UnpricedReason,
 };
 use crate::model::ChartType;
 use crate::widget::Chart;
@@ -475,26 +476,39 @@ impl Chart {
 }
 
 impl FeedLink {
+    /// History can still supply candles after a seek, but its declarations and
+    /// any prepared answers belong to the previous tape.
+    pub(super) fn reset_footprint_requests(&mut self) {
+        let keep = |request: &mut Request| {
+            if let Request::History { before_reset, .. } = request {
+                *before_reset = true;
+            }
+            !matches!(request, Request::Footprints(_))
+        };
+        self.pending.retain_mut(|(_, request, _)| keep(request));
+        self.retries.retain_mut(|(_, request, _)| keep(request));
+    }
+
     /// Record the whole refused bar, not just the unplaceable trade: a partial price ladder
     /// would still certify the wrong distribution. Other consumers keep the original tape.
     pub(super) fn note_unpriced_trade(
-        slots: &mut std::collections::BTreeSet<DateTime<Utc>>,
+        slots: &mut crate::data::UnpricedFootprints,
         refused: &[(DateTime<Utc>, DateTime<Utc>)],
         clock: &crate::model::BarClock,
         tick_size: Option<f64>,
         trade: &crate::model::Tick,
     ) -> bool {
-        if refused.is_empty() {
+        if refused.is_empty() && slots.is_empty() {
             return false;
         }
         let open = clock.instant_open(trade.ts);
-        if slots.contains(&open) {
+        if slots.contains_key(&open) {
             return true;
         }
         let i = refused.partition_point(|&(_, end)| end <= open);
         refused.get(i).is_some_and(|&(start, _)| start <= open)
             && tick_size.is_some_and(|tick| !Footprint::price_on_tick(tick, trade.price))
-            && slots.insert(open)
+            && slots.insert(open, UnpricedReason::OffGrid).is_none()
     }
 
     pub(super) fn discard_unpriced_footprints(&mut self) {
@@ -538,7 +552,7 @@ impl FeedLink {
         for trade in self.priced_trades_in_time_order(trades) {
             raw.push(trade)?;
         }
-        for &open in self.footprint_unpriced.range(from..before) {
+        for (&open, _) in self.footprint_unpriced.range(from..before) {
             raw.discard_unpriced_bar(open);
         }
         if let Some(cut) = self

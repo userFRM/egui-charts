@@ -551,13 +551,13 @@ impl FootprintState {
     #[cfg(feature = "widget")]
     pub(crate) fn discard_unpriced(
         &mut self,
-        slots: &std::collections::BTreeSet<DateTime<Utc>>,
+        slots: &crate::data::UnpricedFootprints,
     ) -> Option<DateTime<Utc>> {
         let from = self.live.prepared_before().map_or(Bound::Unbounded, |cut| {
             Bound::Included(self.live.clock.instant_open(cut))
         });
         let mut first = None;
-        for &open in slots.range((from, Bound::Unbounded)) {
+        for (&open, _) in slots.range((from, Bound::Unbounded)) {
             let revision = self.live.revision;
             if let Ok(i) = self.closed.binary_search_by_key(&open, |bar| bar.time) {
                 self.closed_rows -= self.closed.remove(i).levels.len();
