@@ -29,6 +29,7 @@ All notable changes to this project are documented in this file. The format is b
 ### Fixed
 
 - The terminal's Icons/Emojis picker offers the full Unicode emoji set in colour, and placed emoji, signposts and the Magic cursor's confetti draw in colour. ([#4386](https://github.com/userFRM/egui-charts/issues/4386))
+- In short windows, the Go to date calendar scrolls without moving the title, Go or Cancel. This also applies to custom ranges. ([#4967](https://github.com/userFRM/egui-charts/issues/4967))
 
 - Automatic text in Volume Steps footprints chooses the higher-contrast black or white against the painted cell, without changing its fill. ([#4918](https://github.com/userFRM/egui-charts/issues/4918))
 

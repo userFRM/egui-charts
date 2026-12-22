@@ -789,17 +789,16 @@ mod tests {
         value: egui::accesskit::ActionData,
     ) {
         let output = export_frame(app, ctx, vec![]);
-        let target_node = output
-            .platform_output
-            .accesskit_update
-            .as_ref()
-            .unwrap()
+        let update = output.platform_output.accesskit_update.as_ref().unwrap();
+        let mut fields: Vec<_> = update
             .nodes
             .iter()
             .filter(|(_, node)| node.role() == role)
-            .nth(index)
-            .unwrap()
-            .0;
+            .map(|(id, node)| (node.bounds().unwrap().x0, *id))
+            .collect();
+        // AccessKit updates aren't in visual order: width is left of height.
+        fields.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let target_node = fields[index].1;
         output.drop_without_applying_deltas();
         export_frame(
             app,

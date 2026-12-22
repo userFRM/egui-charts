@@ -1006,7 +1006,9 @@ pub(crate) fn render_footprint_read(
         painter.rect_filled(bounds.expand(3.0), 2.0, text_background);
         painter.galley(bounds.min, galley, config.text_color);
         if let Some(pointer) = painter.ctx().pointer_hover_pos().filter(|p| {
-            painter.clip_rect().contains(*p) && (partial_hovered || bounds.contains(*p))
+            (partial_hovered || bounds.contains(*p))
+                && painter.clip_rect().contains(*p)
+                && painter.ctx().layer_id_at(*p) == Some(painter.layer_id())
         }) {
             egui::Tooltip::always_open(
                 painter.ctx().clone(),
