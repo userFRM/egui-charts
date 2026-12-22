@@ -125,8 +125,8 @@ pub(super) struct State {
     /// Last page revision and stream cursor, for distinguishing backfill from fresh executions.
     tape_page: Option<u64>,
     tape_live: usize,
-    /// The newest trade listed: its time and how many trades share that time.
-    tape_cursor: Option<(DateTime<Utc>, usize)>,
+    /// The newest listed time, for following the replay cutoff.
+    tape_cursor: Option<DateTime<Utc>>,
     /// Open financials in place of the charts: the symbol and whether its figures had arrived
     /// when the panel was made.
     financials: Option<((String, bool), FinancialsPanel)>,
@@ -448,33 +448,31 @@ impl Terminal {
             || *tape_in_replay != cutoff.is_some()
             || cutoff
                 .zip(*tape_cursor)
-                .is_some_and(|(end, (last, _))| last >= end);
+                .is_some_and(|(end, last)| last >= end);
         *tape_in_replay = cutoff.is_some();
-        if rebuild || page_changed || *tape_symbol != chart_symbol {
+        let refresh = rebuild || page_changed || *tape_symbol != chart_symbol;
+        if refresh {
             market.time_and_sales.clear();
             tape_symbol.clone_from(&chart_symbol);
             *tape_cursor = None;
         }
-        let (since, seen) = tape_cursor.unwrap_or((DateTime::<Utc>::MIN_UTC, 0));
-        let mut at_since = 0;
+        // Eviction can replace a trade with another at the same time. Follow the
+        // live index unless rebuilding or revealing older rows in replay.
+        let start = if refresh || cutoff.is_some() {
+            0
+        } else {
+            first_live
+        };
+        let since = *tape_cursor;
         let mut large = None;
-        for (index, trade) in chart.trades(SeriesId::MAIN).enumerate() {
+        for (index, trade) in chart.trades(SeriesId::MAIN).enumerate().skip(start) {
             if cutoff.is_some_and(|end| trade.ts >= end) {
                 break;
             }
-            if trade.ts < since {
+            if index < first_live && since.is_some_and(|last| trade.ts <= last) {
                 continue;
             }
-            if trade.ts == since {
-                at_since += 1;
-                if at_since <= seen {
-                    continue;
-                }
-            }
-            *tape_cursor = match *tape_cursor {
-                Some((time, count)) if time == trade.ts => Some((time, count + 1)),
-                _ => Some((trade.ts, 1)),
-            };
+            *tape_cursor = Some(trade.ts);
             let alert = !rebuild && (index >= first_live || (cutoff.is_some() && !page_changed));
             if market.time_and_sales.push(trade.clone()).is_some() && alert {
                 large = Some(trade);
@@ -1328,6 +1326,64 @@ mod tests {
             self.requested.lock().unwrap().push(request.symbol);
             *self.page.lock().unwrap() = Some(reply);
         }
+    }
+
+    #[test]
+    fn time_and_sales_keeps_new_fills_when_tied_trades_are_evicted() {
+        use egui_charts::ui::widget_bar::TradeSizeFilter;
+
+        let feed = Arc::new(DeferredTape::default());
+        let mut terminal = Terminal::new(feed.clone()).with_symbol("ABC");
+        let mut filter = TradeSizeFilter::new(10.0);
+        filter.sound = true;
+        terminal.panels_mut().time_and_sales.filters.push(filter);
+        terminal.run(Action::WidgetBar(WidgetBarAction::WidgetClicked(u64::MAX)));
+        assert!(listed_times(&mut terminal).is_empty());
+        let sink = feed.sink.lock().unwrap().take().unwrap();
+        let reply = feed.page.lock().unwrap().take().unwrap();
+        reply.send(Ok(TradePage::new(vec![], true)));
+        frame(&mut terminal, SIZE, vec![]);
+
+        let at: DateTime<Utc> = "2026-01-01T12:34:56Z".parse().unwrap();
+        let fill = |id, size| Tick::new(at, 47.25, size, None).with_id(id);
+        sink.set_server_time(at);
+        sink.push_tick(Tick::new(at - TimeDelta::seconds(1), 47.25, 1.0, None).with_id(1));
+        for id in 2..=100_000 {
+            sink.push_tick(fill(id, 1.0));
+        }
+        assert!(listed_times(&mut terminal).is_empty());
+        assert_eq!(terminal.chart().trades(SeriesId::MAIN).count(), 100_000);
+        assert!(terminal.toasts.toasts().is_empty());
+
+        // The first fill evicts the older trade. The next replaces a trade at the same time.
+        for (id, size, count) in [(100_001, 12.0, 1), (100_002, 13.0, 2)] {
+            sink.push_tick(fill(id, size));
+            assert_eq!(listed_times(&mut terminal), vec!["12:34:56"; count]);
+            let alerts = terminal.toasts.toasts_mut();
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].message, format!("Large trade: {size} at 47.25"));
+            alerts.clear();
+        }
+        sink.push_tick(fill(100_002, 13.0));
+        assert_eq!(listed_times(&mut terminal), ["12:34:56"; 2]);
+        assert!(terminal.toasts.toasts().is_empty());
+
+        terminal.panels_mut().time_and_sales.combine_fills = true;
+        sink.push_tick(fill(100_003, 4.0).with_aggressor_order_id(7));
+        sink.push_tick(fill(100_004, 7.0).with_aggressor_order_id(7));
+        assert_eq!(listed_times(&mut terminal), ["12:34:56"; 3]);
+        assert!(
+            texts(&mut terminal)
+                .windows(4)
+                .any(|row| row == ["12:34:56", "47.25", "11", "2"])
+        );
+        assert_eq!(terminal.toasts.toasts().len(), 1);
+
+        terminal.toasts.toasts_mut().clear();
+        sink.reset_replay(at);
+        sink.push_tick(fill(1, 15.0));
+        assert_eq!(listed_times(&mut terminal), ["12:34:56"]);
+        assert!(terminal.toasts.toasts().is_empty());
     }
 
     #[test]
