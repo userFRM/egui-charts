@@ -41,6 +41,8 @@ pub struct ChaikinMoneyFlow {
     notice: Option<StudyTable>,
     positive_color: Color32,
     negative_color: Color32,
+    /// Whether values below zero take the negative colour, which only `with_colors` asks for.
+    colors_by_sign: bool,
     visible: bool,
 }
 
@@ -57,14 +59,17 @@ impl ChaikinMoneyFlow {
             notice: None,
             positive_color: palette::DARK_GREEN,
             negative_color: palette::RED,
+            colors_by_sign: false,
             visible: true,
         }
     }
 
-    /// Set colors for positive and negative values
+    /// Set colors for positive and negative values. The line takes `negative` where its value is
+    /// below zero and `positive` elsewhere; without this call it has one color.
     pub fn with_colors(mut self, positive: Color32, negative: Color32) -> Self {
         self.positive_color = positive;
         self.negative_color = negative;
+        self.colors_by_sign = true;
         self
     }
 }
@@ -197,6 +202,10 @@ impl Indicator for ChaikinMoneyFlow {
 
     fn values(&self) -> &IndicatorValues {
         &self.values
+    }
+
+    fn plot_color(&self, line: usize, bar: usize) -> Option<Color32> {
+        (self.colors_by_sign && self.values.value(line, bar)? < 0.0).then_some(self.negative_color)
     }
 
     fn colors(&self) -> Vec<Color32> {

@@ -4238,6 +4238,67 @@ fn histogram_columns_lie_beneath_the_lines_of_their_study() {
     }
 }
 
+/// A Chaikin Money Flow given two colours paints its values below zero in the negative one, and a
+/// default study or one restored from a template keeps one colour. The first 50 of 100 bars close
+/// at their high (CMF 1) and the rest at their low (CMF -1), so a CMF(1) line changes sign once.
+#[cfg(feature = "studies")]
+#[test]
+fn chaikin_money_flow_paints_each_sign_in_its_colour() {
+    use crate::studies::{ChaikinMoneyFlow, Indicator, StudyTemplate};
+    use crate::widget::SeriesId;
+    use egui::Color32;
+    const UP: Color32 = Color32::from_rgb(1, 200, 3);
+    const DOWN: Color32 = Color32::from_rgb(200, 1, 3);
+    let coloured = || ChaikinMoneyFlow::new(1).with_colors(UP, DOWN);
+    let template = StudyTemplate::from_study(&coloured());
+    let restored = template.create().unwrap();
+    let default = ChaikinMoneyFlow::new(1);
+    let default_color = default.colors()[0];
+    for (study, up, down) in [
+        (Box::new(coloured()) as Box<dyn Indicator>, UP, Some(DOWN)),
+        (Box::new(default), default_color, None),
+        (restored, UP, None),
+    ] {
+        let ctx = egui::Context::default();
+        let mut chart = chart(&[100.0], &[110.0]);
+        let bars = chart
+            .bars(SeriesId::MAIN)
+            .iter()
+            .enumerate()
+            .map(|(i, bar)| {
+                let mut bar = bar.clone();
+                bar.close = if i < 50 { bar.high } else { bar.low };
+                bar.volume = 1.0;
+                bar
+            })
+            .collect();
+        chart.set_data(SeriesId::MAIN, bars);
+        chart.add_indicator(study);
+        frame(&ctx, &mut chart, 0.0, vec![]);
+        let painted = shapes(&ctx, &mut chart, 0.1, vec![]);
+        let extent = |color: Color32| {
+            painted
+                .iter()
+                .filter(|shape| match shape {
+                    Shape::LineSegment { stroke, .. } => stroke.color == color,
+                    Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(color),
+                    _ => false,
+                })
+                .map(Shape::visual_bounding_rect)
+                .reduce(Rect::union)
+        };
+        let up = extent(up).expect("the line in its first colour");
+        match down {
+            Some(down) => {
+                let down = extent(down).expect("the values below zero in the negative colour");
+                assert!(up.center().y < down.center().y, "{up:?} {down:?}");
+                assert!(up.center().x < down.center().x, "{up:?} {down:?}");
+            }
+            None => assert_eq!(extent(DOWN), None),
+        }
+    }
+}
+
 /// The volume the chart shows itself enters the price pane beneath the studies over the main
 /// series, as when it is added first, so its columns lie beneath their labels; the study list
 /// keeps its order and a drawing layered over a study stays over it (#4728).
