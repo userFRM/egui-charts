@@ -1021,8 +1021,10 @@ impl AlertsPanel {
             });
             let extra = toasts.len().saturating_sub(LOG_BOUND - 1);
             toasts.toasts_mut().drain(..extra);
+            // The library's own texts are translated above; the rest is the user's.
             let mut toast = Toast::info(body)
                 .with_title(title)
+                .verbatim()
                 .duration(self.notification_seconds);
             if self.popup_actions {
                 let open = (!symbol.is_empty()).then(|| symbol.clone());
@@ -3644,6 +3646,70 @@ mod tests {
         let refused = "Desktop notification failed: permission denied".to_owned();
         assert_eq!(errors[0], [(errors[0][0].0, refused)]);
         assert_eq!(errors[1], errors[0], "the first error toast stays, alone");
+    }
+
+    /// The popup of a fired alert shows the user's name and message as written, also when they
+    /// equal a translated UI text, and translates the library's own texts.
+    #[test]
+    fn an_alert_popup_translates_only_the_library_text() {
+        use crate::ui_kit::notifications::NotificationPanel;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let host = Arc::new(Host::default());
+        let mut panel = AlertsPanel::default();
+        panel.set_service(host.clone());
+        panel.popup_actions = true;
+        let mut alert = Alert::new("", AlertCondition::Above(100.0));
+        alert.id = Some(AlertId("saved".into()));
+        alert.name = "Active".into();
+        let events = host.events.lock().unwrap().clone().unwrap();
+        events.push(AlertEvent::Upsert(Box::new(alert)));
+        let mut toasts = Toasts::new();
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(700.0, 700.0))
+            .with_context_setup(|ctx| {
+                l10n::set_translator(ctx, |key| {
+                    let text = match key {
+                        "Cancel" => "Annuler",
+                        "Active" => "Actif",
+                        "Alert triggered" => "Alerte",
+                        "Dismiss" => "Fermer",
+                        "Edit alert" => "Modifier",
+                        _ => return None,
+                    };
+                    Some(text.to_owned())
+                });
+            })
+            .build_ui_state(
+                move |ui, panel: &mut AlertsPanel| {
+                    panel.poll(ui.ctx(), &mut toasts);
+                    NotificationPanel::new().show_with_toasts(ui.ctx(), &mut toasts);
+                },
+                panel,
+            );
+        for (message, shown, hidden) in [
+            ("Cancel", "Cancel", "Annuler"),
+            ("", "Alerte", "Alert triggered"),
+        ] {
+            events.push(AlertEvent::TriggeredForSymbol {
+                id: AlertId("saved".into()),
+                symbol: String::new(),
+                time: Utc::now(),
+                price: Some(101.0),
+                message: message.into(),
+            });
+            h.run_steps(3);
+            let count = |text: &str| h.query_all_by_label(text).count();
+            assert_eq!(
+                (count("Active"), count("Actif")),
+                (1, 0),
+                "the name as written"
+            );
+            assert_eq!((count(shown), count(hidden)), (1, 0), "{message:?}");
+            assert_eq!((count("Fermer"), count("Modifier")), (1, 1), "the controls");
+            h.get_by_label("Fermer").click();
+            h.run_steps(3);
+        }
     }
 
     #[test]

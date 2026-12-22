@@ -54,6 +54,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
+- Alert popups show the alert's name and message as the user wrote them, where text that equals a UI text was translated. `Toast::verbatim` does the same for a host's own notifications. ([#4761](https://github.com/userFRM/egui-charts/issues/4761))
 - The strategy tester rejects price-fraction slippage of 1 or more without replacing the previous settings. Backtests restored with an invalid fraction report the error instead of filling at zero or negative prices. ([#4725](https://github.com/userFRM/egui-charts/issues/4725))
 
 - Footprints show known live quantities from a mid-minute stream immediately, with a partial marker, live side totals and a dashed provisional POC. Session Volume Profile includes these known contributions with its partial note. Certified history replaces provisional rows without counting executions twice.

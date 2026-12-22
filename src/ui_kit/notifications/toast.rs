@@ -123,6 +123,9 @@ pub struct Toast {
     pub created_at: f64,
     /// Whether the toast can be dismissed by clicking
     pub dismissible: bool,
+    /// Whether the title and the message are shown as they are, because they hold text a user
+    /// wrote or text translated before. Otherwise they are translated when shown. Default: false.
+    pub verbatim: bool,
 }
 
 impl Toast {
@@ -138,6 +141,7 @@ impl Toast {
             duration: 5.0, // Default 5 seconds
             created_at: 0.0,
             dismissible: true,
+            verbatim: false,
         }
     }
 
@@ -189,6 +193,22 @@ impl Toast {
     pub fn dismissible(mut self, dismissible: bool) -> Self {
         self.dismissible = dismissible;
         self
+    }
+
+    /// Show the title and the message as they are, without translating them. The labels of the
+    /// [`actions`](Self::actions) are still translated.
+    pub fn verbatim(mut self) -> Self {
+        self.verbatim = true;
+        self
+    }
+
+    /// The title or message `text` as the toast shows it.
+    pub(super) fn shown_text(&self, ctx: &egui::Context, text: &str) -> String {
+        if self.verbatim {
+            text.to_owned()
+        } else {
+            crate::localization::text(ctx, text)
+        }
     }
 
     /// Check if the toast has expired
