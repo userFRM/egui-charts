@@ -606,6 +606,17 @@ impl HistoryRequest {
     }
 }
 
+/// A declaration stays with its candle on resume. An inferred gap depends on the old grid.
+#[cfg(feature = "widget")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnpricedReason {
+    Declared,
+    OffGrid,
+}
+
+#[cfg(feature = "widget")]
+pub(crate) type UnpricedFootprints = std::collections::BTreeMap<DateTime<Utc>, UnpricedReason>;
+
 /// One page of history. A page without bars ends scroll-back like `end_of_history` does, unless it
 /// names where older bars continue with [`continue_before`](Self::continue_before), so a feed that
 /// pages by time window can answer an empty window such as a weekend.

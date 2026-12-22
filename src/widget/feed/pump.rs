@@ -10,7 +10,7 @@ use crate::data::merge::{Origin, same_values};
 use crate::data::trades::Trades;
 use crate::data::{
     DepthHistory, DepthPage, DepthRequest, FeedCapabilities, FeedError, FeedState, HistoryPage,
-    HistoryRequest, Subscription, TradePage, TradeRequest,
+    HistoryRequest, Subscription, TradePage, TradeRequest, UnpricedReason,
 };
 use crate::model::{BarClock, ChartType, Instrument, Tick, Timeframe};
 use crate::widget::{Chart, SeriesId};
@@ -322,7 +322,6 @@ impl Chart {
                 link.footprints_complete = false;
                 link.footprints_stopped = false;
                 link.footprint_unavailable.clear();
-                link.declared_unpriced.clear();
                 link.footprint_unpriced.clear();
                 link.reset_footprint_requests();
                 if link.footprint.is_some() {
@@ -715,9 +714,8 @@ impl Chart {
         link.depth_complete = false;
         link.footprints_stopped = false;
         link.footprint_unavailable.clear();
-        link.footprint_unpriced.clear();
         if !resume {
-            link.declared_unpriced.clear();
+            link.footprint_unpriced.clear();
             link.footprints_complete = false;
             link.footprint = link
                 .footprint(None, &[])
@@ -735,11 +733,12 @@ impl Chart {
             let last = self.pop_bars(SeriesId::MAIN, 1);
             link.resumed_from = last.first().map(|bar| link.clock.bar_open(bar.time));
             let held = self.bars(SeriesId::MAIN);
-            link.declared_unpriced.retain(|open| {
-                held.binary_search_by_key(open, |bar| link.clock.bar_open(bar.time))
-                    .is_ok()
+            link.footprint_unpriced.retain(|open, reason| {
+                *reason == UnpricedReason::Declared
+                    && held
+                        .binary_search_by_key(open, |bar| link.clock.bar_open(bar.time))
+                        .is_ok()
             });
-            link.footprint_unpriced.extend(&link.declared_unpriced);
             // Kept bars from the stream are history now: the latest page counts their trades too.
             self.from_ticks.clear();
         } else {
@@ -819,7 +818,8 @@ impl Chart {
             flow.live.replay_before().is_some()
                 && Some(flow.live.tick_size()) != link.instrument.as_ref().and_then(|i| i.tick_size)
         }) {
-            link.footprint_unpriced.clone_from(&link.declared_unpriced);
+            link.footprint_unpriced
+                .retain(|_, reason| *reason == UnpricedReason::Declared);
             link.footprint = link
                 .footprint(None, &self.state.data().bars)
                 .map(crate::data::FootprintState::new);
@@ -1004,8 +1004,8 @@ impl Chart {
                     && !held[i].is_whitespace()
                     && !self.from_ticks.contains_key(&held[i].time)
                 {
-                    link.declared_unpriced.insert(open);
-                    link.footprint_unpriced.insert(open);
+                    link.footprint_unpriced
+                        .insert(open, UnpricedReason::Declared);
                 }
             }
             link.discard_unpriced_footprints();

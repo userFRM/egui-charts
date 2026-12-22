@@ -286,6 +286,10 @@ fn unpriced_history_withholds_a_retained_footprint_before_the_first_draw() {
         let feed = Arc::new(Script::default());
         feed.prepared_footprints.store(true, Ordering::Relaxed);
         let mut chart = fed(&feed, Some("A"));
+        // Keep the SVG fixture vector-only when icons cannot be embedded as PNG.
+        if cfg!(all(feature = "icons", not(feature = "png-export"))) {
+            chart.config_mut().show_right_axis = false;
+        }
         chart.set_timeframe(Timeframe::Min5);
         let mut frames = Frames::new();
         let instrument = || Instrument::new("A").with_tick_size(0.5);

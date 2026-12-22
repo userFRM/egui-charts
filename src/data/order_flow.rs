@@ -1480,10 +1480,7 @@ impl OrderFlowInput {
     }
 
     #[cfg(feature = "widget")]
-    pub(crate) fn discard_unpriced_footprints(
-        &self,
-        slots: &std::collections::BTreeSet<DateTime<Utc>>,
-    ) {
+    pub(crate) fn discard_unpriced_footprints(&self, slots: &crate::data::UnpricedFootprints) {
         let mut state = self.state();
         if let Some(open) = state
             .footprint
