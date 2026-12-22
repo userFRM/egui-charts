@@ -40,6 +40,7 @@ All notable changes to this project are documented in this file. The format is b
 - Missing values in the Data Window, legend and floating values card use the same en dash as the data table, which the bundled fonts can display. ([#4749](https://github.com/userFRM/egui-charts/issues/4749))
 - In short windows, the Go to date calendar scrolls without moving the title, Go or Cancel. This also applies to custom ranges. ([#4967](https://github.com/userFRM/egui-charts/issues/4967))
 
+- When available intervals change, a pending accessibility click follows its interval or does nothing if it was removed. ([#5002](https://github.com/userFRM/egui-charts/issues/5002))
 - Automatic text in Volume Steps footprints chooses the higher-contrast black or white against the painted cell, without changing its fill. ([#4918](https://github.com/userFRM/egui-charts/issues/4918))
 
 - Small price and volume values in the chart legend keep their direction colour when readable and adjust the text, not the candle, on low-contrast backgrounds. ([#4911](https://github.com/userFRM/egui-charts/issues/4911))
