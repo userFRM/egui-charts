@@ -1393,8 +1393,10 @@ mod tests {
             let AlertCondition::Crossing(level) = engine.alerts()[0].condition else {
                 panic!("expected crossing");
             };
-            let expected_drag =
-                expected - 45.0 / f64::from(map.rect.height()) * (range.max - range.min);
+            // A dragged price level moves in steps of the instrument's tick.
+            let expected_drag = (expected
+                - 45.0 / f64::from(map.rect.height()) * (range.max - range.min))
+            .round();
             assert!(
                 (level - expected_drag).abs() < 1e-6,
                 "{level} expected {expected_drag}"
