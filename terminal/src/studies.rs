@@ -2767,7 +2767,9 @@ mod tests {
                 }
                 let screen = frame(terminal, SIZE, vec![]);
                 if let (Some(pos), Some(ok)) = (screen.text_at(label), screen.text_at("Ok"))
-                    && (label == "Ok" || pos.y < ok.y - 40.0)
+                    // The tab's viewport ends about 48 points above Ok's centre; a row below it is
+                    // still labelled but cannot be clicked.
+                    && (label == "Ok" || pos.y < ok.y - 60.0)
                 {
                     return Some(pos);
                 }
