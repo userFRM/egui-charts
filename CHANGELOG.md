@@ -46,6 +46,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - VWAP Auto Anchored follows the chart interval to group intraday bars by exchange session, as VWAP does, even when the loaded bars are too sparse for two to share a UTC date. Daily and longer intervals keep their feed dates. ([#4769](https://github.com/userFRM/egui-charts/issues/4769))
 
+- The held floating values follow the `show_time` and `show_change` switches of `TooltipOptions`, as the hovered ones do. They always showed the time and never the change, so a host that shows values on long press now gets a change row unless it turns `show_change` off. ([#4748](https://github.com/userFRM/egui-charts/issues/4748))
 - With autosave on, edits made while a layout rename is being saved are kept under the new name.
 
 - Study settings keep rejected text in the dialog and show why the field cannot be applied. Other edits stay staged, the chart keeps the last valid preview, and Cancel restores the opening settings.

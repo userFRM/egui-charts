@@ -633,7 +633,7 @@ impl DemoApp {
         let mut options = egui_charts::config::ChartOptions::default();
         options.time_scale.bar_spacing = 6.1;
         options.tooltip.on_long_press = true;
-        options.tooltip.show_time = false;
+        options.tooltip.show_change = false;
         options.tooltip.font_size = 14.0;
         // A full-history range must also fit in a narrow window.
         options.time_scale.min_bar_spacing = 0.01;
