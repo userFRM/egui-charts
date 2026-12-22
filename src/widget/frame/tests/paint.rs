@@ -2735,7 +2735,7 @@ fn rect_at(painted: &[Shape], fill: egui::Color32) -> usize {
         .expect("rectangle painted, including its cached mesh")
 }
 
-#[cfg(all(feature = "drawings", feature = "studies"))]
+#[cfg(feature = "studies")]
 fn line_at(painted: &[Shape], color: egui::Color32) -> (usize, usize) {
     let is_line = |shape: &Shape| match shape {
         Shape::LineSegment { stroke, .. } => stroke.color == color,
@@ -4340,10 +4340,18 @@ fn chart_volume_lies_beneath_the_studies_added_before_it() {
 fn footprint_info_box_and_column_totals_paint_above_volume_overlay() {
     use crate::chart::overlays::{FootprintConfig, FootprintMode};
     use crate::data::Footprint;
-    use crate::model::{Bar, BarClock, BarData, OrderSide, Tick, Timeframe};
+    use crate::model::{Bar, BarClock, BarData, Marker, MarkerPos, OrderSide, Tick, Timeframe};
     use crate::theme::ThemeExt;
+    use crate::widget::{SeriesId, VisualOrder};
+    const LINE: egui::Color32 = egui::Color32::from_rgb(128, 40, 210);
 
-    for dark in [false, true] {
+    for (dark, show, behind) in [false, true].into_iter().flat_map(|dark| {
+        [
+            (dark, true, false),
+            (dark, true, true),
+            (dark, false, false),
+        ]
+    }) {
         let ctx = egui::Context::default();
         ctx.set_visuals(if dark {
             egui::Visuals::dark()
@@ -4361,12 +4369,22 @@ fn footprint_info_box_and_column_totals_paint_above_volume_overlay() {
             })
             .collect();
         let mut chart = crate::widget::Chart::new(BarData::from_bars(bars));
-        chart.config_mut().show_volume = true;
+        chart.config_mut().show_volume = show;
+        let time = chart.bars(SeriesId::MAIN)[3].time;
+        chart.set_markers(
+            SeriesId::MAIN,
+            vec![
+                Marker::new(time)
+                    .with_pos(MarkerPos::BelowBar)
+                    .with_text("Below"),
+            ],
+        );
+        chart.add_indicator(Box::new(crate::studies::SMA::new(2).with_color(LINE)));
         chart.config_mut().volume_height_fraction = 0.35;
         chart.apply_synced_time_scale(140.0, 1.0);
 
         let mut flow = Footprint::new(BarClock::new(Timeframe::Min1), 1.0, 1).unwrap();
-        for bar in chart.bars(crate::widget::SeriesId::MAIN).to_vec() {
+        for bar in chart.bars(SeriesId::MAIN) {
             for level in 100..=109 {
                 let price = level as f64;
                 flow.push(&Tick::new(bar.time, price, 5.0, Some(OrderSide::Sell)))
@@ -4382,7 +4400,11 @@ fn footprint_info_box_and_column_totals_paint_above_volume_overlay() {
         };
 
         let mut painted = Vec::new();
-        for _ in 0..2 {
+        for pass in 0..3 {
+            if pass == 1 && behind {
+                let id = chart.indicators().find(|(_, s)| s.is_volume()).unwrap().0;
+                assert!(chart.reorder_indicator(id, VisualOrder::SendToBack));
+            }
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 640.0))),
@@ -4396,17 +4418,22 @@ fn footprint_info_box_and_column_totals_paint_above_volume_overlay() {
             painted = output.shapes.into_iter().map(|s| s.shape).collect();
         }
 
-        let (_, study) = chart
+        let volume_colors: Vec<_> = chart
             .indicators()
-            .find(|(_, study)| study.is_volume())
-            .expect("the chart's volume study");
-        let volume_colors: Vec<_> = (0..2)
-            .flat_map(|line| {
-                (0..study.values().len())
-                    .filter_map(move |bar| study.plot_color(line, bar))
-                    .chain([study.plot_style(line).color])
+            .filter(|(_, study)| study.is_volume())
+            .flat_map(|(_, study)| {
+                (0..2).flat_map(move |line| {
+                    (0..study.values().len())
+                        .filter_map(move |bar| study.plot_color(line, bar))
+                        .chain([study.plot_style(line).color])
+                })
             })
             .collect();
+        let marker = painted
+            .iter()
+            .position(|shape| matches!(shape, Shape::Text(t) if t.galley.text() == "Below"))
+            .expect("below-bar marker");
+        let (sma, _) = line_at(&painted, LINE);
         let bg = ctx.active_theme().chart.bg.to_opaque();
         let price = chart.get_rendered_price_rect();
 
@@ -4418,16 +4445,16 @@ fn footprint_info_box_and_column_totals_paint_above_volume_overlay() {
                 _ => None,
             })
             .collect();
-        assert!(
-            !volume_columns.is_empty(),
-            "dark={dark}: volume columns painted"
-        );
-
+        assert_eq!(volume_columns.len(), if show { 6 } else { 0 });
         let bg_rects: Vec<_> = painted
             .iter()
             .enumerate()
             .filter_map(|(at, shape)| match shape {
-                Shape::Rect(rect) if rect.fill == bg && price.contains(rect.rect.center()) => {
+                Shape::Rect(rect)
+                    if rect.fill == bg
+                        && rect.rect.width() < price.width()
+                        && price.contains(rect.rect.center()) =>
+                {
                     Some((at, rect.rect))
                 }
                 _ => None,
@@ -4455,40 +4482,32 @@ fn footprint_info_box_and_column_totals_paint_above_volume_overlay() {
                 .iter()
                 .filter(|(_, text, _)| text == target)
                 .collect();
-            assert!(!matching.is_empty(), "dark={dark}: missing {target}");
-
-            let mut overlaps = 0;
-            let mut after = 0;
-            for (label_at, _, label_rect) in matching {
-                let mut last_vol_at = None;
-                for &(vol_at, vol_rect) in &volume_columns {
-                    if vol_rect.intersects(*label_rect) {
-                        overlaps += 1;
-                        if vol_at > *label_at {
-                            after += 1;
-                        }
-                        last_vol_at = Some(last_vol_at.map_or(vol_at, |m: usize| m.max(vol_at)));
-                    }
-                }
-                if let Some(vol_at) = last_vol_at {
-                    assert!(
-                        bg_rects.iter().any(|&(bg_at, bg_rect)| {
-                            bg_at > vol_at
-                                && bg_at < *label_at
-                                && bg_rect.contains_rect(*label_rect)
-                        }),
-                        "dark={dark}: {target} lacks an opaque backdrop above the volume bar"
-                    );
-                }
-            }
-            assert!(
-                overlaps > 0,
-                "dark={dark}: no volume column overlapped {target}"
-            );
             assert_eq!(
-                after, 0,
-                "dark={dark}: {after} of {overlaps} volume columns painted over {target}"
+                matching.len(),
+                6,
+                "dark={dark}: {target} painted once per bar"
             );
+            if show {
+                assert!(matching.iter().any(|(_, _, rect)| {
+                    volume_columns
+                        .iter()
+                        .any(|(_, column)| column.intersects(*rect))
+                }));
+            }
+            for (at, _, bounds) in matching {
+                assert!(
+                    *at < marker && *at < sma,
+                    "dark={dark}: {target} must be below the marker and SMA"
+                );
+                assert!(
+                    bg_rects.iter().any(|&(bg_at, rect)| {
+                        bg_at < *at
+                            && rect.contains_rect(*bounds)
+                            && volume_columns.iter().all(|(vol_at, _)| *vol_at < bg_at)
+                    }),
+                    "dark={dark}: {target} lacks an opaque backing above Volume"
+                );
+            }
         }
     }
 }

@@ -2646,8 +2646,8 @@ impl Chart {
                 );
             }
         };
-        let mut footprint_info_boxes: Vec<egui::Shape> = Vec::new();
-        let mut paint_main_series = || {
+        let paint_main_series = || {
+            let mut footprint_info_boxes = Vec::new();
             if self.main_series_visible {
                 if self.host_events.annotation_target.borrow().is_some()
                     && pointer.and_then(element_at).is_some_and(|(element, _)| {
@@ -2840,6 +2840,7 @@ impl Chart {
                 }
                 self.paint_last_price_pulse(&clipped_painter, price_rect, &coords, line_gradient);
             }
+            footprint_info_boxes
         };
         let paint_unhovered = |id: &super::SeriesId| {
             let element = if self.price_series.iter().any(|item| item.id == *id) {
@@ -2884,11 +2885,53 @@ impl Chart {
         if layered {
             marks.push(Some(primitives::next_shape(&clipped_painter)));
         }
-        if !main_on_top {
-            paint_main_series();
+        let finish_series = |boxes: Vec<egui::Shape>| {
+            if !boxes.is_empty() {
+                clipped_painter.with_clip_rect(price_rect).extend(boxes);
+            }
+            self.paint_marks(&clipped_price_ctx, &coords, MarkerZOrder::Normal);
+        };
+        let paint_front = |ids: &[super::SeriesId]| {
+            for id in ids.iter().filter(|id| **id != super::SeriesId::MAIN) {
+                #[cfg(feature = "drawings")]
+                if layered {
+                    marks.push(Some(primitives::next_shape(&clipped_painter)));
+                }
+                paint_unhovered(id);
+            }
+        };
+        #[cfg(feature = "drawings")]
+        let mut paint_front = paint_front;
+        // Finish the footprint just above Volume, before normal markers and later studies.
+        // Consume that prefix once, keeping the drawing boundaries in pane order.
+        let mut remaining = front;
+        let mut boxes = if main_on_top {
+            Vec::new()
+        } else {
+            paint_main_series()
+        };
+        let volume = |id: &super::SeriesId| {
+            show_volume
+                && shown_study(id).is_some_and(|study| study.is_volume())
+                && !self.has_renderer(*id)
+        };
+        // A hovered series or Volume can be painted last, outside its usual slot.
+        let finish_on_top = (main_on_top
+            && executions
+                .is_some_and(|(_, config, _)| crate::chart::overlays::summary_room(config) > 0.0)
+            && !session_profiles)
+            || (!boxes.is_empty()
+                && matches!(on_top, Some(super::ChartElementId::Indicator(id)) if volume(&id)));
+        if !finish_on_top {
+            if !boxes.is_empty()
+                && let Some(at) = front.iter().rposition(volume)
+            {
+                let (through_volume, rest) = front.split_at(at + 1);
+                paint_front(through_volume);
+                remaining = rest;
+            }
+            finish_series(std::mem::take(&mut boxes));
         }
-
-        self.paint_marks(&clipped_price_ctx, &coords, MarkerZOrder::Normal);
 
         if let Some(bubbles) = self
             .feed_link
@@ -2938,16 +2981,10 @@ impl Chart {
             );
         }
 
-        for id in front.iter().filter(|id| **id != super::SeriesId::MAIN) {
-            #[cfg(feature = "drawings")]
-            if layered {
-                marks.push(Some(primitives::next_shape(&clipped_painter)));
-            }
-            paint_unhovered(id);
-        }
+        paint_front(remaining);
         match on_top {
             Some(super::ChartElementId::Indicator(id)) => paint_overlay(&id),
-            _ if main_on_top => paint_main_series(),
+            _ if main_on_top => boxes = paint_main_series(),
             Some(super::ChartElementId::Series(id)) => {
                 if let Some(item) = self.main_pane_series().find(|item| item.id == id) {
                     self.paint_series(
@@ -2960,10 +2997,8 @@ impl Chart {
             }
             _ => {}
         }
-        if !footprint_info_boxes.is_empty() {
-            clipped_painter
-                .with_clip_rect(price_rect.intersect(clipped_painter.clip_rect()))
-                .extend(footprint_info_boxes);
+        if finish_on_top {
+            finish_series(boxes);
         }
         for study in studies
             .indicators()
