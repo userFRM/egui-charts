@@ -17,6 +17,7 @@ use egui_charts::ui::top_toolbar::{
     CompareAction, ComparePlacement, CompareSymbol, CompareSymbolsDialog, TopToolbarAction,
 };
 use egui_charts::widget::{SeriesId, SeriesOptions};
+use std::sync::LazyLock;
 
 pub(super) struct State {
     dialog: CompareSymbolsDialog,
@@ -87,10 +88,17 @@ impl Terminal {
             .map(|name| (name.clone(), name.clone()))
             .collect();
 
-        self.top_toolbar.builtin_indicator_templates = StudyTemplateSet::builtin()
-            .into_iter()
-            .map(|(name, _)| (name.to_string(), name.to_string()))
-            .collect();
+        // Keep only the menu entries. Applying a built-in still resolves its id afresh.
+        static BUILTINS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+            StudyTemplateSet::builtin()
+                .into_iter()
+                .map(|(name, _)| (name.to_owned(), name.to_owned()))
+                .collect()
+        });
+        let entries = &mut self.top_toolbar.builtin_indicator_templates;
+        if *entries != *BUILTINS {
+            entries.clone_from(&BUILTINS);
+        }
     }
 
     pub(super) fn compare_perform(&mut self, action: Action) -> Option<Action> {
@@ -840,6 +848,10 @@ mod tests {
             click(&mut terminal, SIZE, save);
             frame(&mut terminal, SIZE, vec![]);
             assert!(storage.get(StoreKind::StudyTemplates, "Average").is_some());
+            assert_eq!(
+                terminal.top_toolbar.indicator_templates,
+                [("Average".into(), "Average".into())]
+            );
             drop(terminal);
 
             let mut terminal = make_terminal();
@@ -897,6 +909,29 @@ mod tests {
                 "Study limit reached"
             );
         }
+    }
+
+    #[test]
+    fn builtin_template_entries_are_reused_without_storage() {
+        let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("EXAMPLE");
+        frame(&mut terminal, SIZE, vec![]);
+        let entries = &terminal.top_toolbar.builtin_indicator_templates;
+        assert!(!entries.is_empty());
+        let expected = entries.clone();
+        let buffer = entries.as_ptr();
+        frame(&mut terminal, SIZE, vec![]);
+        assert_eq!(
+            terminal.top_toolbar.builtin_indicator_templates.as_ptr(),
+            buffer
+        );
+
+        // A host can edit the public list between passes.
+        terminal
+            .top_toolbar_mut()
+            .builtin_indicator_templates
+            .reverse();
+        frame(&mut terminal, SIZE, vec![]);
+        assert_eq!(terminal.top_toolbar.builtin_indicator_templates, expected);
     }
 
     /// Built-in sets are listed in the template menu even with nothing saved,
