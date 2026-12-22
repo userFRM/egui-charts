@@ -105,7 +105,7 @@ impl Terminal {
     pub(super) fn layouts_show(&mut self, ui: &mut egui::Ui, region: Region) {
         match region {
             Region::Top => self.show_layout_tabs(ui),
-            // The toolbar has been drawn: its grid selector holds this frame's sync options.
+            // Grid menu input is handled before the layout reads the sync options.
             Region::Left => self.layout.sync = self.top_toolbar.chart_grid_selector.sync.clone(),
             Region::Windows => self.show_open_layout(ui.ctx()),
             _ => {}
@@ -681,6 +681,119 @@ mod tests {
     fn layout(terminal: &mut Terminal, action: LayoutAction) {
         assert!(terminal.run(Action::Layout(action)).is_none());
         settle(terminal);
+    }
+
+    #[test]
+    fn toolbar_follows_the_pressed_chart_in_the_same_pass() {
+        use egui::{Event, PointerButton, RawInput, Rect, Shape};
+        use egui_charts::model::{Instrument, Timeframe};
+        use egui_charts::theme::ThemeExt;
+
+        let mut terminal = Terminal::new(Arc::new(TestFeed))
+            .with_symbol_search(Arc::new(vec![
+                Instrument::new("AAPL"),
+                Instrument::new("EURUSD"),
+            ]))
+            .with_symbol("EURUSD")
+            .with_timeframe(Timeframe::Hour4);
+        layout(
+            &mut terminal,
+            LayoutAction::SelectGrid(ChartLayoutMode::TwoHorizontal),
+        );
+        terminal.chart_mut().set_symbol("AAPL");
+        terminal.chart_mut().set_timeframe(Timeframe::Min30);
+        settle(&mut terminal);
+
+        let ctx = terminal.ctx.clone().unwrap();
+        let mut panes = [Rect::NOTHING; 2];
+        let input = |events| RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input(vec![]), |ui| {
+            terminal.show_with(ui, |ui, slot, chart| {
+                panes[slot] = ui.max_rect();
+                chart.show(ui)
+            });
+        })
+        .drop_without_applying_deltas();
+
+        // Press the right chart with a menu open, then the left with only one pass available.
+        let interval = frame(&mut terminal, SIZE, vec![])
+            .text_at("30 minutes")
+            .unwrap();
+        click(&mut terminal, SIZE, interval);
+        settle(&mut terminal);
+        assert!(egui::Popup::is_any_open(&ctx));
+        let labels = [["AAPL", "30m"], ["EURUSD", "4h"]];
+        for target in [1, 0] {
+            if target == 0 {
+                ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+            }
+            let pos = panes[target].center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut terminal, SIZE, vec![Event::PointerMoved(pos)]);
+            assert_eq!(terminal.active, 1 - target);
+            let mut visits = [0; 2];
+            let mut canvas = None;
+            let mut output = ctx.run_ui(input(vec![button(true)]), |ui| {
+                let actions = terminal.show_with(ui, |ui, slot, chart| {
+                    visits[slot] += 1;
+                    let response = chart.show(ui);
+                    if slot == target {
+                        canvas = Some(response.id);
+                    }
+                    response
+                });
+                assert!(actions.is_empty());
+            });
+            output.textures_delta.clear();
+            assert_eq!(visits, [1, 1]);
+            assert_eq!(terminal.active, target);
+            assert_eq!(ctx.memory(|m| m.focused()), canvas);
+            let mut toolbar = Vec::new();
+            let mut borders = Vec::new();
+            for shape in &output.shapes {
+                match &shape.shape {
+                    Shape::Text(t)
+                        if t.pos.y < panes[0].top()
+                            && shape.clip_rect.contains(t.pos + t.galley.size() * 0.5)
+                            && labels
+                                .iter()
+                                .flatten()
+                                .any(|label| *label == t.galley.text()) =>
+                    {
+                        toolbar.push(t.galley.text());
+                    }
+                    Shape::Rect(r)
+                        if r.stroke.width == 2.0
+                            && r.stroke.color == ctx.active_theme().ui.accent
+                            && panes.contains(&r.rect) =>
+                    {
+                        borders.push(r.rect);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(borders, [panes[target]]);
+            assert_eq!(toolbar, labels[target]);
+            if target == 0 {
+                let action = TopToolbarAction::ChartStyleSelected(ChartType::Line);
+                assert!(terminal.run(Action::TopToolbar(action)).is_none());
+                assert_eq!(terminal.charts[0].chart_type(), ChartType::Line);
+                assert_eq!(terminal.charts[1].chart_type(), ChartType::Candles);
+            }
+            frame(&mut terminal, SIZE, vec![]);
+            frame(&mut terminal, SIZE, vec![button(false)]);
+            assert_eq!(terminal.active, target);
+            assert!(!egui::Popup::is_any_open(&ctx));
+        }
     }
 
     #[test]

@@ -36,6 +36,7 @@ All notable changes to this project are documented in this file. The format is b
 - The terminal's Copy price copies the text its menu row shows, on the clicked pane's or series' scale, where it wrote the price at the instrument's precision, and the series menu of a compared series opens its alert on that series' symbol, where it named the chart's. ([#4898](https://github.com/userFRM/egui-charts/issues/4898))
 - The terminal's Icons/Emojis picker offers the full Unicode emoji set in colour, and placed emoji, signposts and the Magic cursor's confetti draw in colour. ([#4386](https://github.com/userFRM/egui-charts/issues/4386))
 - The terminal keeps the flags of watchlist symbols that no list holds across restarts. ([#4045](https://github.com/userFRM/egui-charts/issues/4045))
+- The terminal's top toolbar shows the selected chart's symbol and interval as soon as the pointer presses that chart. ([#5001](https://github.com/userFRM/egui-charts/issues/5001))
 - Opening a saved layout keeps each chart's own currency or unit conversion instead of replacing it with the active chart's. ([#4035](https://github.com/userFRM/egui-charts/issues/4035))
 - Missing values in the Data Window, legend and floating values card use the same en dash as the data table, which the bundled fonts can display. ([#4749](https://github.com/userFRM/egui-charts/issues/4749))
 - In short windows, the Go to date calendar scrolls without moving the title, Go or Cancel. This also applies to custom ranges. ([#4967](https://github.com/userFRM/egui-charts/issues/4967))
