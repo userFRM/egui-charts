@@ -204,10 +204,26 @@ impl Terminal {
                 // not only the ones on show; otherwise a tab switch would spread
                 // the shown tab's older set.
                 self.apply_drawing_defaults(&defaults);
-                self.drawings.toolbar.state.magnet_hint_dismissed |= settings.magnet_hint_dismissed;
+                let toolbar = &mut self.drawings.toolbar.state;
+                toolbar.magnet_hint_dismissed |= settings.magnet_hint_dismissed;
+                toolbar.favorites = settings.drawing_favorites.clone();
+                toolbar.cursor_favorites = settings.cursor_favorites.clone();
+                toolbar.custom_favorites = settings.custom_drawing_favorites.clone();
+                toolbar.floating_visible = !settings.drawing_favorites_hidden;
+                toolbar.floating_pos = settings
+                    .drawing_favorites_pos
+                    .map(|(x, y)| egui::pos2(x, y));
             }
             Direction::Save => {
-                settings.magnet_hint_dismissed = self.drawings.toolbar.state.magnet_hint_dismissed;
+                let toolbar = &self.drawings.toolbar.state;
+                settings.magnet_hint_dismissed = toolbar.magnet_hint_dismissed;
+                settings.drawing_favorites = toolbar.favorites.clone();
+                settings.cursor_favorites = toolbar.cursor_favorites.clone();
+                settings.custom_drawing_favorites = toolbar.custom_favorites.clone();
+                settings.drawing_favorites_hidden = !toolbar.floating_visible;
+                settings.drawing_favorites_pos = toolbar
+                    .floating_pos
+                    .map(|position| (position.x, position.y));
                 settings.drawing_defaults = self
                     .chart()
                     .drawings()
@@ -278,6 +294,10 @@ impl Terminal {
         let drawings = &manager.drawings;
         toolbar.state.lock_all = !drawings.is_empty() && drawings.iter().all(|d| d.locked);
         toolbar.state.hide_drawings = !drawings.is_empty() && drawings.iter().all(|d| !d.visible);
+        // The switch reflects the chart's own group switches, not only the toggle,
+        // so a layout that restores a hidden chart state keeps the switch honest.
+        toolbar.state.hide_indicators =
+            chart.indicators_hidden() || chart.editable_indicators_hidden();
         let bg = ui.style().visuals.panel_fill;
         let mut action = DrawingToolbarAction::None;
         egui::Panel::left("drawing_toolbar")
@@ -470,10 +490,7 @@ impl Terminal {
                     .map(|drawing| drawing.id)
                     .collect();
                 let _ = manager.edit_drawings(&ids, |drawing| drawing.visible = false);
-                let ids: Vec<SeriesId> = chart.indicators().map(|(id, _)| id).collect();
-                for id in ids {
-                    chart.set_indicator_visible(id, false);
-                }
+                chart.set_editable_indicators_hidden(true);
             }
             DrawingToolbarAction::RemoveDrawingsAndIndicators => {
                 chart.drawings_mut().clear_all();
@@ -1587,12 +1604,7 @@ mod tests {
                 .iter()
                 .all(|d| !d.visible)
         );
-        assert!(
-            terminal
-                .chart()
-                .indicators()
-                .all(|(_, study)| !study.is_visible())
-        );
+        assert!(terminal.chart().editable_indicators_hidden());
         terminal.run(Action::TopToolbar(TopToolbarAction::Undo));
         assert!(
             terminal
@@ -1923,5 +1935,52 @@ mod tests {
                 4.0
             );
         }
+    }
+
+    /// Drawing, cursor and custom favourites, including the floating strip's visibility and
+    /// position, survive a restart. Settings saved before these toolbar preferences existed
+    /// restore their defaults.
+    #[test]
+    fn drawing_favourites_survive_a_restart() {
+        let storage = Arc::new(MemoryStorage::default());
+        let start = || {
+            let mut terminal = Terminal::new(Arc::new(TestFeed))
+                .with_symbol("AAPL")
+                .with_storage(storage.clone());
+            frame(&mut terminal, SIZE, vec![]);
+            terminal
+        };
+        let position = egui::pos2(321.0, 123.0);
+        let mut first = start();
+        {
+            let toolbar = &mut first.drawings.toolbar.state;
+            toolbar.favorites = vec![DrawingToolType::TrendLine, DrawingToolType::Rect];
+            toolbar.cursor_favorites = vec![CursorType::Dot];
+            toolbar.custom_favorites = vec!["midpoint".into()];
+            toolbar.floating_visible = false;
+            toolbar.floating_pos = Some(position);
+        }
+        assert!(first.flush_storage());
+        drop(first);
+
+        let mut restored = start();
+        let toolbar = &restored.drawings.toolbar.state;
+        assert_eq!(
+            toolbar.favorites,
+            [DrawingToolType::TrendLine, DrawingToolType::Rect]
+        );
+        assert_eq!(toolbar.cursor_favorites, [CursorType::Dot]);
+        assert_eq!(toolbar.custom_favorites, ["midpoint"]);
+        assert!(!toolbar.floating_visible);
+        assert_eq!(toolbar.floating_pos, Some(position));
+
+        let mut older = UserSettings::from_json(r#"{"version":1,"drawing_defaults":{}}"#).unwrap();
+        restored.drawings_settings(&mut older, Direction::Load);
+        let toolbar = &restored.drawings.toolbar.state;
+        assert!(toolbar.favorites.is_empty());
+        assert!(toolbar.cursor_favorites.is_empty());
+        assert!(toolbar.custom_favorites.is_empty());
+        assert!(toolbar.floating_visible);
+        assert_eq!(toolbar.floating_pos, None);
     }
 }
