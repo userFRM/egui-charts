@@ -1394,9 +1394,8 @@ mod tests {
                 panic!("expected crossing");
             };
             // A dragged price level moves in steps of the instrument's tick.
-            let expected_drag = (expected
-                - 45.0 / f64::from(map.rect.height()) * (range.max - range.min))
-            .round();
+            let expected_drag =
+                (expected - 45.0 / f64::from(map.rect.height()) * (range.max - range.min)).round();
             assert!(
                 (level - expected_drag).abs() < 1e-6,
                 "{level} expected {expected_drag}"
