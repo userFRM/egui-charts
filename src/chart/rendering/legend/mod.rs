@@ -913,7 +913,7 @@ impl<'a> Legend<'a> {
                         let value = study.plot_value(index, self.bar_index).unwrap_or(f64::NAN);
                         // A series formats its prices as its own price scale does.
                         let text = if !value.is_finite() {
-                            "∅".to_owned()
+                            crate::chart::rendering::MISSING_VALUE.to_owned()
                         } else if study.value_format() != crate::scales::StudyFormat::Price
                             || matches!(kind, Row::Series(_))
                         {
@@ -1803,6 +1803,31 @@ mod mark_tests {
 
 #[cfg(all(test, feature = "studies"))]
 mod tests {
+    #[test]
+    fn missing_study_value_uses_a_bundled_glyph() {
+        use crate::widget::test_frames::{chart, shapes};
+
+        // The chart has 100 bars, so only the longer average is missing.
+        for (period, missing) in [(101, true), (7, false)] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_to_egui(&ctx, &crate::theme::Theme::default());
+            ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
+            let mut chart = chart(&[100.0], &[105.0]);
+            chart.config_mut().show_volume = false;
+            chart.add_indicator(Box::new(crate::studies::SMA::new(period)));
+            let painted = shapes(&ctx, &mut chart, 0.0, vec![]);
+            let labels: Vec<_> = painted
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(labels.iter().any(|s| s.contains("SMA")));
+            assert_eq!(labels.contains(&"\u{2013}"), missing);
+        }
+    }
+
     /// Studies paint their inputs in both legends while the chart's Inputs setting and their own
     /// switch are on; turning one study's switch off hides only its inputs, the Volume average
     /// name included.
