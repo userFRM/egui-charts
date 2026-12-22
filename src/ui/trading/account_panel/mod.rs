@@ -605,11 +605,6 @@ impl AccountPanel {
         {
             self.editing = None;
         }
-        if let AccountEvent::Account(account) = event
-            && !account.capabilities.modify
-        {
-            self.editing = None;
-        }
         if let AccountEvent::Order(order) = event {
             self.fills.order(order);
         }
@@ -1074,8 +1069,9 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
         );
         order.filled = 1.0;
         let broker = Arc::new(Recorder {
+            state_only: true,
             state: vec![
-                AccountEvent::Account(Account::new("USD", 1000.0, capabilities)),
+                AccountEvent::Capabilities(capabilities),
                 AccountEvent::Order(order),
                 AccountEvent::Position(Position::new("SYM", 1.0, 100.0)),
             ],
@@ -1085,6 +1081,37 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
         trading.set_service(broker.clone());
         trading.poll(&egui::Context::default(), &mut Toasts::new());
         (trading, broker)
+    }
+
+    #[test]
+    fn account_symbol_buttons_select_the_symbol_even_when_read_only() {
+        let (trading, _) = working_order_account(Capabilities {
+            read_only: true,
+            ..Default::default()
+        });
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1000.0, 400.0))
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, state: &mut (Trading, Option<AccountPanelAction>)| {
+                    if let Some(action) = state.0.show_account_panel(ui, "OTHER") {
+                        state.1 = Some(action);
+                    }
+                },
+                (trading, None),
+            );
+        h.run();
+        for tab in ["Positions 1", "Orders 1"] {
+            h.get_by_label(tab).click();
+            h.run();
+            h.get_by_role_and_label(egui::Role::Button, "SYM")
+                .click_accesskit();
+            h.run();
+            assert_eq!(
+                h.state_mut().1.take(),
+                Some(AccountPanelAction::SelectSymbol("SYM".into()))
+            );
+        }
     }
 
     #[test]
@@ -1135,7 +1162,7 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
     }
 
     #[test]
-    fn read_only_account_rechecks_an_open_cancel_confirmation() {
+    fn read_only_account_dismisses_an_open_cancel_confirmation() {
         for withdraw in [false, true] {
             // No new order types: cancelling a working order is still allowed by default.
             let (mut trading, broker) = working_order_account(Capabilities::default());
@@ -1181,10 +1208,12 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
                     &mut Toasts::new(),
                 );
                 h.run();
+                assert!(h.query_by_label("Cancel order").is_none());
+            } else {
+                h.get_by_role_and_label(egui::Role::Button, "Cancel order")
+                    .click();
+                h.run();
             }
-            h.get_by_role_and_label(egui::Role::Button, "Cancel order")
-                .click();
-            h.run();
             assert!(h.query_by_label("Discard").is_none());
             let cancelled = broker.cancelled.lock().unwrap();
             if withdraw {
@@ -1267,7 +1296,8 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
 
     #[test]
     fn history_keeps_each_partial_fill_and_discards_stale_edits() {
-        let mut panel = AccountPanel::default();
+        let mut trading = Trading::default();
+        let panel = &mut trading.account_panel;
         let order = Order::new(
             crate::model::OrderId::new("7"),
             OrderRequest::new("SYM", OrderSide::Buy, 2.0, OrderType::Limit(100.0)),
@@ -1288,11 +1318,14 @@ SYM,Long,3,110.00,125.00,+45.00 USD,2024-01-01 00:00:00,2024-01-01 00:00:20".int
                 1000.0,
                 Default::default(),
             )),
+            AccountEvent::Capabilities(Default::default()),
         ] {
-            panel.editing = Some((order.clone(), order.request.clone(), "SYM".to_owned()));
-            panel.record(&event);
-            assert!(panel.editing.is_none());
+            trading.account_panel.editing =
+                Some((order.clone(), order.request.clone(), "SYM".into()));
+            trading.apply(&egui::Context::default(), event, &mut Toasts::new());
+            assert!(trading.account_panel.editing.is_none());
         }
+        let panel = &mut trading.account_panel;
         let mut trailing = order.clone();
         trailing.request.order_type = OrderType::TrailingStop {
             distance: crate::model::TrailDistance::Price(2.0),

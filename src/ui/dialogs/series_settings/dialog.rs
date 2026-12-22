@@ -162,6 +162,7 @@ impl SeriesSettingsDialog {
                         bullish_color: theme.chart.candle_up,
                         bearish_color: theme.chart.candle_down,
                         chart_alert_color: self.settings.chart_alert_color,
+                        price_line_source: Some(crate::model::PriceLineSource::default()),
                         ..Default::default()
                     };
                     // The theme does not change on Ok, so the chart will not follow it afterwards.
@@ -858,7 +859,8 @@ mod tests {
     }
 
     /// The Symbol tab of Range, Bars, Renko, Line Break and Candles charts edits each type's own
-    /// and forming colours in the draft. Ok applies each colour, paints with it where the fixture
+    /// and forming colours in the draft, and of Kagi and Point and Figure charts their forming
+    /// colours. Ok applies each colour, paints with it where the fixture
     /// shows that element and leaves the candle and completed colours alone.
     #[test]
     fn own_colour_wells_apply_on_ok_and_leave_the_candles() {
@@ -882,7 +884,31 @@ mod tests {
             fn(&mut ChartTypeStyles, &[Color32]),
             &'static [usize],
         );
-        let rows: [Row; 6] = [
+        let rows: [Row; 8] = [
+            (
+                ChartType::Kagi,
+                pair_seeded.clone(),
+                &["#0A141E", "#28323C"],
+                |styles| vec![styles.kagi.forming_up, styles.kagi.forming_down],
+                |styles, values| {
+                    [styles.kagi.forming_up, styles.kagi.forming_down] = [values[0], values[1]];
+                },
+                &[],
+            ),
+            (
+                ChartType::PointAndFigure,
+                pair_seeded.clone(),
+                &["#0A141E", "#28323C"],
+                |styles| {
+                    let style = &styles.point_figure;
+                    vec![style.forming_up, style.forming_down]
+                },
+                |styles, values| {
+                    let style = &mut styles.point_figure;
+                    [style.forming_up, style.forming_down] = [values[0], values[1]];
+                },
+                &[],
+            ),
             (
                 ChartType::Range,
                 four_seeded.clone(),

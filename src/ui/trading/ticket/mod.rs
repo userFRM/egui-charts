@@ -3614,6 +3614,113 @@ mod tests {
         }
     }
 
+    /// Removing the last extra level through the form leaves an order whose stop loss is the
+    /// first level's own stop, whether the ticket was typed, filled from a preset or opened for
+    /// an order. A first level without its own stop keeps the order's stop loss, and a level
+    /// stop the account does not take is never sent.
+    #[test]
+    fn removing_a_level_keeps_the_stop_of_the_level_left() {
+        use egui_kittest::kittest::Queryable;
+        let mut rules = TradingRules::new("ES");
+        rules.quantity_step = 0.5;
+        rules.min_quantity = 0.5;
+        let ticks = |value| Bracket::new(BracketMode::Ticks, value);
+        let mut second = PresetLevel::new(ticks(8.0), 50.0);
+        second.stop_loss = Some(ticks(8.0));
+        let typed = |first_level_stop_loss, stop_loss| OrderTicket {
+            symbol: "ES".into(),
+            quantity: 2.0,
+            take_profit: (true, ticks(4.0)),
+            levels: vec![second],
+            first_level_stop_loss,
+            stop_loss,
+            ..OrderTicket::default()
+        };
+        let off = (false, ticks(16.0));
+        let on = (true, ticks(16.0));
+        let mut preset = OrderPreset::new("Scale", 2.0);
+        preset.take_profit = Some(ticks(4.0));
+        preset.take_profit_levels = vec![second];
+        preset.first_level_stop_loss = Some(ticks(4.0));
+        let mut reopened = OrderRequest::new("ES", OrderSide::Buy, 2.0, OrderType::Market);
+        let mut first = TakeProfitLevel::new(4001.0, 1.0);
+        first.stop_loss = Some(3999.0);
+        let mut last = TakeProfitLevel::new(4002.0, 1.0);
+        last.stop_loss = Some(3998.0);
+        reopened.take_profit_levels = vec![first, last];
+        // row, level stops accepted, ticket -> stop loss sent.
+        for (row, accepted, ticket, expected) in [
+            (
+                "typed",
+                true,
+                Some(typed(Some(ticks(4.0)), off)),
+                Some(3999.0),
+            ),
+            ("preset", true, None, Some(3999.0)),
+            ("reopened", true, None, Some(3999.0)),
+            (
+                "over order stop",
+                true,
+                Some(typed(Some(ticks(4.0)), on)),
+                Some(3999.0),
+            ),
+            ("order stop kept", true, Some(typed(None, on)), Some(3996.0)),
+            (
+                "not accepted",
+                false,
+                Some(typed(Some(ticks(4.0)), off)),
+                None,
+            ),
+        ] {
+            let mut market = level_market(&rules);
+            market.capabilities.take_profit_level_stops = accepted;
+            let ticket = ticket.unwrap_or_else(|| {
+                let mut ticket = OrderTicket {
+                    symbol: "ES".into(),
+                    ..OrderTicket::default()
+                };
+                if row == "preset" {
+                    ticket.apply(&preset, &market);
+                } else {
+                    ticket.open(&reopened);
+                }
+                ticket
+            });
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .with_size(egui::vec2(340.0, 1600.0))
+                .with_accessibility_check(false)
+                .build_ui_state(
+                    |ui, ticket: &mut OrderTicket| {
+                        let mut market = level_market(&rules);
+                        market.capabilities.take_profit_level_stops = accepted;
+                        ticket.show(
+                            ui,
+                            &market,
+                            &mut std::collections::BTreeMap::new(),
+                            &mut false,
+                            &mut false,
+                            &mut false,
+                        );
+                    },
+                    ticket,
+                );
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::Role::Button, "Remove level")
+                .click();
+            harness.run();
+            let mut request = OrderRequest::new("ES", OrderSide::Buy, 2.0, OrderType::Market);
+            request.take_profit = Some(4001.0);
+            request.stop_loss = expected;
+            assert_eq!(
+                harness.state().request(&harness.ctx, &market),
+                Ok(request),
+                "{row}"
+            );
+        }
+    }
+
     /// The first level counts toward the maximum, including after restoring a larger preset.
     #[test]
     fn the_ticket_offers_levels_up_to_the_accounts_maximum() {

@@ -6,15 +6,46 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- The terminal's chart settings offer back adjustment of continuous futures and settlement as close for a futures chart when the host supplies a callback with `Terminal::with_futures_data`. The terminal hands a futures chart's symbol and choices to the callback once its instrument resolves and whenever they differ from what it last told the host for that chart, including after Apply, undo, redo or a symbol switch, and again when a layout is opened, a layout tab is shown or the grid adds a slot. Slots beyond the arrangement's chart count are not told; tabs count every slot. Within one frame the active chart is told last, so a layout tab shown again leaves the feed on the active chart's choices for its symbol, while after a layout is opened the chart that resolves last decides. When the callback reports that the feed's history changed, every chart showing that symbol reloads. ([#4852](https://github.com/userFRM/egui-charts/issues/4852))
+
+- Options Volume Profile can draw the cumulative net gamma exposure by strike for the selected expiries in Gamma exposure mode, using the selected weight. The curve is off by default, including in saved studies, and stops before a strike whose contribution is unknown. ([#4931](https://github.com/userFRM/egui-charts/issues/4931))
+
+- Hosts can supply an exact UTC cutoff for each expiry in Options Volume Profile. The implied-volatility band uses the time left until that instant, and both expected-move methods hide the band at expiry. Date-only inputs still use the next UTC midnight. ([#4845](https://github.com/userFRM/egui-charts/issues/4845))
+
+- Layout storage can now copy host-owned data from the original layout name when writing a renamed layout. Existing stores keep their save behavior; revision checks still apply to the destination and deleting the source still waits for sharing.
+
 - `Chart::next_separate_series_scale` returns the first labelled price scale available for a new series, accounting for scales reserved by the primary axis, existing series and shared studies. ([#4669](https://github.com/userFRM/egui-charts/issues/4669))
+
+- Hosts can use `Chart::set_historical_option_chain` to seek a locked Options Volume Profile without replacing the study or moving another chart that shares its snapshot. ([#4846](https://github.com/userFRM/egui-charts/issues/4846))
 
 - Session volume profile studies can carry the previous session's value-area boundaries and point of control across the following session, extend untested points of control until their first traded price contact, and show level captions. All three options start disabled, preserving existing saved studies and extension settings.
 
+- Options Volume Profile can weight gamma bars and their readouts by session volume instead of open interest. The call and put walls and provider zero-gamma level keep their original source. ([#4848](https://github.com/userFRM/egui-charts/issues/4848))
+
 - Time charts can show compact per-bar execution volume and delta labels using the footprint colours. Labels update with the forming bar and hide when complete values cannot fit the bar spacing. Both options start disabled in new and saved charts.
+
+- Brokers can report `AccountEvent::Capabilities` before a cash balance is known. A read-only account keeps its working orders visible without offering trading actions.
 
 - The optional Sell x buy profile footprint appearance shows sell x buy numbers over a proportional histogram, with sell, neutral unknown and buy segments, theme colours at half opacity and a thin POC outline. Apply it in footprint display settings or with `ChartTypeParams::apply_sell_buy_profile`; existing defaults and saved colours keep their meaning.
 
+- `Terminal::with_paper_account` offers a paper account in the terminal's broker picker. Account settings in its account panel open the account's leverage and commissions, and Reset account starts it again. A reset to another currency or initial capital connects a new paper account from `PaperAccount::restart_with` in its place, which keeps the old account's settings, symbol rules, types, expiries, continuous contracts, prices, quotes and replay clock; `Terminal::paper_account` returns the connected account for the host to feed. ([#4853](https://github.com/userFRM/egui-charts/issues/4853))
+
 ### Fixed
+
+- The terminal's Copy price copies the text its menu row shows, on the clicked pane's or series' scale, where it wrote the price at the instrument's precision, and the series menu of a compared series opens its alert on that series' symbol, where it named the chart's. ([#4898](https://github.com/userFRM/egui-charts/issues/4898))
+- The terminal's Icons/Emojis picker offers the full Unicode emoji set in colour, and placed emoji, signposts and the Magic cursor's confetti draw in colour. ([#4386](https://github.com/userFRM/egui-charts/issues/4386))
+- The terminal keeps the flags of watchlist symbols that no list holds across restarts. ([#4045](https://github.com/userFRM/egui-charts/issues/4045))
+- Opening a saved layout keeps each chart's own currency or unit conversion instead of replacing it with the active chart's. ([#4035](https://github.com/userFRM/egui-charts/issues/4035))
+- Missing values in the Data Window, legend and floating values card use the same en dash as the data table, which the bundled fonts can display. ([#4749](https://github.com/userFRM/egui-charts/issues/4749))
+- In short windows, the Go to date calendar scrolls without moving the title, Go or Cancel. This also applies to custom ranges. ([#4967](https://github.com/userFRM/egui-charts/issues/4967))
+
+- Automatic text in Volume Steps footprints chooses the higher-contrast black or white against the painted cell, without changing its fill. ([#4918](https://github.com/userFRM/egui-charts/issues/4918))
+
+- Small price and volume values in the chart legend keep their direction colour when readable and adjust the text, not the candle, on low-contrast backgrounds. ([#4911](https://github.com/userFRM/egui-charts/issues/4911))
+
+- VWAP Auto Anchored follows the chart interval to group intraday bars by exchange session, as VWAP does, even when the loaded bars are too sparse for two to share a UTC date. Daily and longer intervals keep their feed dates. ([#4769](https://github.com/userFRM/egui-charts/issues/4769))
+
+- With autosave on, edits made while a layout rename is being saved are kept under the new name.
 
 - Study settings keep rejected text in the dialog and show why the field cannot be applied. Other edits stay staged, the chart keeps the last valid preview, and Cancel restores the opening settings.
 
@@ -22,9 +53,15 @@ All notable changes to this project are documented in this file. The format is b
 
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
 
+- The strategy tester rejects price-fraction slippage of 1 or more without replacing the previous settings. Backtests restored with an invalid fraction report the error instead of filling at zero or negative prices. ([#4725](https://github.com/userFRM/egui-charts/issues/4725))
+
 - Footprints show known live quantities from a mid-minute stream immediately, with a partial marker, live side totals and a dashed provisional POC. Session Volume Profile includes these known contributions with its partial note. Certified history replaces provisional rows without counting executions twice.
 
 - Completed time-based footprint aggregates and session totals survive raw tape eviction within their own bar and row budgets. History overlaps replay only the mutable suffix; incomplete coverage stays marked, and reload and replay reset replace the retained prefix.
+
+- SVG snapshots retain Baseline fills and built-in drawings after repeated frames. ([#4762](https://github.com/userFRM/egui-charts/issues/4762))
+
+- Terminal alerts on a script study keep calculating the version of the script they were created with, also after a restart, when the Script editor applies an edited script under the same title. Before, they ran the latest script of that title. `Terminal::with_indicator_factory` gives the host's factory the same script rebuilding.
 
 ### Changed
 

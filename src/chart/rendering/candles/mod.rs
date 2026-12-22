@@ -433,6 +433,18 @@ pub fn render_chart_type(
         }
         ChartType::Kagi => {
             let built = price_based::kagi(ctx.full_data, ctx.revision, params.type_params);
+            let projected = ctx
+                .range_forming
+                .then(|| {
+                    japanese::kagi_projection(
+                        ctx.full_data,
+                        ctx.revision,
+                        params.type_params,
+                        &built,
+                        ctx.start_idx,
+                    )
+                })
+                .flatten();
             japanese::render_kagi(
                 painter,
                 built.shown(ctx.start_idx, ctx.visible_data.len()),
@@ -441,6 +453,7 @@ pub fn render_chart_type(
                 params.bullish_color(),
                 params.bearish_color(),
                 x_of,
+                projected,
             );
         }
         ChartType::LineBreak => {
@@ -460,15 +473,29 @@ pub fn render_chart_type(
         ChartType::PointAndFigure => {
             let built =
                 price_based::point_and_figure(ctx.full_data, ctx.revision, params.type_params);
+            let projected = ctx
+                .range_forming
+                .then(|| {
+                    japanese::pnf_projection(
+                        ctx.full_data,
+                        ctx.revision,
+                        params.type_params,
+                        &built,
+                        ctx.start_idx,
+                    )
+                })
+                .flatten();
             japanese::render_point_and_figure(
                 painter,
                 price_rect,
                 built.shown(ctx.start_idx, ctx.visible_data.len()),
                 params.bar_width(),
                 ctx.price_scale,
+                &params.type_params.styles.point_figure,
                 params.bullish_color(),
                 params.bearish_color(),
                 x_of,
+                projected,
             );
         }
 

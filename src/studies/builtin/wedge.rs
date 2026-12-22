@@ -21,9 +21,11 @@
 //! candidate is developing: its lines are output on every bar from the bar it is found until it
 //! is confirmed, replaced or ends. The wedge is confirmed on the first bar that closes below the
 //! lower line of a rising wedge or above the upper line of a falling one. It ends without
-//! confirmation when the close leaves it on the other side, when the lines meet, or after
-//! `max_bars` bars from the first anchor. A confirmed wedge consumes its pivots, so the next
-//! candidate needs new ones.
+//! confirmation when the close leaves it on the other side, when its lines meet before a close
+//! leaves it, or after `max_bars` bars from the first anchor. A confirmed wedge consumes its
+//! pivots, so the next candidate needs new ones. With Require closes inside the boundaries on, the
+//! default, a candidate one of whose closes from its first pivot to its last lies beyond either
+//! line is not a wedge; studies saved before restore with it off.
 //!
 //! A wedge that broke out projects a target the wedge's starting width beyond the broken line,
 //! below it for a rising wedge and above it for a falling one. From the next bar, a low (high)
@@ -49,7 +51,8 @@
 //! on the breakout bar; display filters change none of them. Numerical outputs remain causal in
 //! either presentation. Bars with a non-finite high, low or close are skipped. The defaults are 5
 //! bars on each side of a pivot, 2 touches, a convergence of 10 percent, at most 100 bars, 5
-//! confirmed wedges, Patterns and Price targets All and Latest 600 bars only on.
+//! confirmed wedges, Patterns and Price targets All, and Latest 600 bars only and Require closes
+//! inside the boundaries on.
 
 use super::chart_patterns::FormationStatus;
 use super::swings::{Swing, Swings};
@@ -131,6 +134,7 @@ pub struct Wedge<const RISING: bool> {
     pattern_filter: PatternFilter,
     price_targets: PriceTargets,
     recent: bool,
+    held_boundaries: bool,
     events: Vec<Events>,
     values: IndicatorValues,
     stepper: Stepper<State>,
@@ -194,6 +198,8 @@ struct State {
     #[cfg(feature = "drawings")]
     failed: VecDeque<Confirmed>,
     marks: VecDeque<(usize, usize)>,
+    /// The closes of the latest usable bars, the newest last.
+    closes: VecDeque<f64>,
     #[cfg(feature = "drawings")]
     last_usable: Option<(usize, usize)>,
 }
@@ -231,6 +237,7 @@ impl<const RISING: bool> Wedge<RISING> {
             pattern_filter: PatternFilter::All,
             price_targets: PriceTargets::All,
             recent: true,
+            held_boundaries: true,
             events: Vec::new(),
             values: IndicatorValues::new(),
             stepper: Stepper::default(),
@@ -260,6 +267,23 @@ impl<const RISING: bool> Wedge<RISING> {
             #[cfg(feature = "drawings")]
             label_precision: None,
         }
+    }
+
+    /// Whether every close from the candidate's first pivot to its last lies on or between its
+    /// lines; `closes` ends at position `newest`.
+    fn closes_inside(c: &Candidate, closes: &VecDeque<f64>, newest: usize) -> bool {
+        let Some(oldest) = (newest + 1).checked_sub(closes.len()) else {
+            return false;
+        };
+        let (from, to) = (c.first.position, c.last.position);
+        from >= oldest
+            && to <= newest
+            && (from..=to).all(|position| {
+                let (x, close) = (position as f64, closes[position - oldest]);
+                // A line value that overflows or cannot be evaluated is not crossed.
+                let (top, bottom) = (c.upper.at(x), c.lower.at(x));
+                !((close > top && top.is_finite()) || (close < bottom && bottom.is_finite()))
+            })
     }
 
     fn fail_level(c: &Candidate) -> f64 {
@@ -495,7 +519,8 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                 PriceTargets::None,
             ]
         ) if draw_pattern in [1],
-        recent: toggle("Latest 600 bars only")
+        recent: toggle("Latest 600 bars only"),
+        held_boundaries: toggle("Require closes inside the boundaries")
     ; {});
 
     fn name(&self) -> &str {
@@ -600,10 +625,19 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
             {
                 state.last_usable = Some((index, state.swings.position));
             }
+            state.closes.push_back(bar.close);
+            if state.closes.len() > self.max_bars.saturating_add(self.right).saturating_add(1) {
+                state.closes.pop_front();
+            }
             if state.swings.push(bar, self.left, self.right, capacity) {
+                let newest = state.swings.position - 1;
                 state.candidate = self
                     .detect(&state.swings.pivots)
-                    .filter(|candidate| !self.recent || candidate.first.index >= cutoff);
+                    .filter(|candidate| !self.recent || candidate.first.index >= cutoff)
+                    .filter(|candidate| {
+                        !self.held_boundaries
+                            || Self::closes_inside(candidate, &state.closes, newest)
+                    });
                 if state.candidate.is_some() {
                     event.found = true;
                 }
@@ -622,7 +656,10 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                 } else {
                     bar.close < lower
                 };
-                if broke {
+                // Lines that have met end the wedge; an overflowing line value meets nothing.
+                if upper.is_finite() && lower.is_finite() && upper <= lower {
+                    state.candidate = None;
+                } else if broke {
                     let level = if RISING { lower } else { upper };
                     let height = candidate.upper.at(first) - candidate.lower.at(first);
                     let target = if RISING {
@@ -663,7 +700,7 @@ impl<const RISING: bool> Indicator for Wedge<RISING> {
                     row[..3].copy_from_slice(&[upper, lower, level]);
                     state.candidate = None;
                     state.swings.pivots.clear();
-                } else if upper <= lower || x - first > self.max_bars as f64 {
+                } else if x - first > self.max_bars as f64 {
                     state.candidate = None;
                 } else if left_other_side {
                     #[cfg(feature = "drawings")]
@@ -1454,6 +1491,13 @@ mod tests {
                     .inputs
                     .iter()
                     .any(|(id, value)| id == "recent" && *value == InputValue::Toggle(false))
+            );
+            assert!(
+                identity
+                    .inputs
+                    .iter()
+                    .any(|(id, value)| id == "held_boundaries"
+                        && *value == InputValue::Toggle(false))
             );
 
             let alert = crate::model::AlertStudy::new(0, &saved.name, saved.inputs.clone());
@@ -2410,6 +2454,72 @@ mod tests {
             assert_eq!(all_history.values().value(2, 10), Some(sign * 19.0));
             #[cfg(feature = "drawings")]
             assert_eq!(all_history.drawings().len(), 3, "{}", all_history.name());
+        }
+    }
+
+    /// Closes along straight legs of 5 bars between `anchors`.
+    fn legs(anchors: &[f64]) -> Vec<f64> {
+        let mut closes = vec![anchors[0]];
+        for pair in anchors.windows(2) {
+            closes.extend((1..=5).map(|i| pair[0] + (pair[1] - pair[0]) * f64::from(i) / 5.0));
+        }
+        closes
+    }
+
+    /// The bars on which `wedge` breaks out.
+    fn breakouts<const RISING: bool>(wedge: &Wedge<RISING>, bars: &[Bar]) -> Vec<usize> {
+        let mut wedge = wedge.clone();
+        wedge.calculate(bars);
+        (0..bars.len())
+            .filter(|&bar| wedge.alert_condition(3, bar) == Some(true))
+            .collect()
+    }
+
+    /// A wedge through lows of 100 and 106 and highs of 110 and 111 has lines meeting at bar 24,
+    /// before its last pivot is known on bar 25: it ends without a breakout, in a full
+    /// calculation and bar by bar, and so does its falling mirror.
+    #[test]
+    fn wedges_end_where_their_lines_meet() {
+        let mut closes = legs(&[104.0, 100.0, 110.0, 106.0, 111.0]);
+        closes.resize(41, 110.0);
+        let mirrored: Vec<f64> = closes.iter().map(|c| 260.0 - c).collect();
+        let (rising, falling) = (RisingWedge::default(), FallingWedge::default());
+        assert!(breakouts(&rising, &flat_bars(&closes)).is_empty());
+        assert!(breakouts(&falling, &flat_bars(&mirrored)).is_empty());
+        super::super::assert_replay_matches_batch(&rising, &flat_bars(&closes));
+        super::super::assert_replay_matches_batch(&falling, &flat_bars(&mirrored));
+    }
+
+    /// A close beyond a line between a wedge's first and last pivot drops it; a close just
+    /// inside under a wick beyond the line does not. Saves from before the rule keep it.
+    #[test]
+    fn wedges_drop_closes_beyond_their_lines() {
+        let closes = legs(&[104.0, 100.0, 110.0, 104.0, 112.0, 95.0]);
+        let (rising, falling) = (
+            RisingWedge::new(3, 3, 2, 10, 100, 5),
+            FallingWedge::new(3, 3, 2, 10, 100, 5),
+        );
+        let saved = |wedge: &dyn Indicator| {
+            let mut template = crate::studies::StudyTemplate::from_study(wedge);
+            template.inputs.retain(|(id, _)| id != "held_boundaries");
+            template.create().unwrap()
+        };
+        for (close, expected) in [(104.3, vec![]), (104.5, vec![23])] {
+            let mut bars = flat_bars(&closes);
+            (bars[16].high, bars[16].low, bars[16].close) = (105.6, 104.3, close);
+            let mut mirrored = flat_bars(&closes.iter().map(|c| 260.0 - c).collect::<Vec<_>>());
+            (mirrored[16].high, mirrored[16].low, mirrored[16].close) =
+                (260.0 - 104.3, 260.0 - 105.6, 260.0 - close);
+            assert_eq!(breakouts(&rising, &bars), expected, "rising {close}");
+            assert_eq!(breakouts(&falling, &mirrored), expected, "falling {close}");
+            for (wedge, bars) in [(saved(&rising), &bars), (saved(&falling), &mirrored)] {
+                let mut wedge = wedge;
+                wedge.calculate(bars);
+                let got: Vec<_> = (0..bars.len())
+                    .filter(|&bar| wedge.alert_condition(3, bar) == Some(true))
+                    .collect();
+                assert_eq!(got, [23], "{} saved {close}", wedge.name());
+            }
         }
     }
 }

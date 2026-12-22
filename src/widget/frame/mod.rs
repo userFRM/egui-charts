@@ -2,6 +2,7 @@
 
 mod background;
 mod sessions;
+mod status_line;
 
 pub(super) use background::{background_at, paint_background};
 #[cfg(feature = "studies")]
@@ -16,6 +17,7 @@ use crate::localization as l10n;
 use crate::model::{AutoscaleMargins, ChartType, MarkerZOrder, PriceLine};
 use crate::theme::ThemeExt;
 use egui::{Pos2, Rect, Response, Sense, Ui, Vec2};
+use status_line::StatusLineFrame;
 
 impl Chart {
     /// Prepares the main-series conflation groups for `bar_spacing` in logical points and
@@ -525,6 +527,21 @@ impl Chart {
             (last.time, price),
             &self.last_price_pulse,
         );
+    }
+
+    /// The main series' colours, which its bars, the axes' labels and the status line take.
+    fn main_style_colors(&self) -> StyleColors {
+        let (bullish, bearish) = self.main_body_colors();
+        StyleColors {
+            bullish,
+            bearish,
+            text: self.config.text_color,
+            bullish_border: self.config.bullish_border_color,
+            bearish_border: self.config.bearish_border_color,
+            bullish_wick: self.config.bullish_wick_color,
+            bearish_wick: self.config.bearish_wick_color,
+            candle_border_width: self.config.candle_border_width,
+        }
     }
 
     /// Internal rendering method that orchestrates all modules
@@ -1186,8 +1203,26 @@ impl Chart {
                 egui::FontId::proportional(ui.active_theme().text.title),
                 self.config.text_color,
             );
-            self.paint_targets_notice(ui, chart_rect, chart_rect.top() + 4.0);
             self.paint_empty_pane_primitives(ui, &painter);
+            let status_line = self.show_status_line(
+                ui,
+                &StatusLineFrame {
+                    rect,
+                    price_rect: layout.price_rect,
+                    id: shown.id,
+                    study_indices: &study_indices,
+                    exchange_session: None,
+                    session_closes: None,
+                    extended_hours: &[],
+                },
+            );
+            self.paint_targets_notice(ui, chart_rect, status_line.bottom + 8.0);
+            if let Some(action) = status_line.study {
+                self.apply_study_action(action);
+            }
+            if let Some((id, action)) = status_line.series {
+                self.apply_series_action(id, action);
+            }
             self.record_host_click(ui, &response);
             return response;
         }
@@ -1771,17 +1806,7 @@ impl Chart {
             ),
             _ => (visible_data, coords.clone()),
         };
-        let (bullish, bearish) = self.main_body_colors();
-        let colors = StyleColors {
-            bullish,
-            bearish,
-            text: self.config.text_color,
-            bullish_border: self.config.bullish_border_color,
-            bearish_border: self.config.bearish_border_color,
-            bullish_wick: self.config.bullish_wick_color,
-            bearish_wick: self.config.bearish_wick_color,
-            candle_border_width: self.config.candle_border_width,
-        };
+        let colors = self.main_style_colors();
 
         let timezone = self.display_timezone();
         // Sampled once: inferred spacing sorts the gaps of the bars in view.
@@ -3061,6 +3086,16 @@ impl Chart {
                 match element_at(click_pos) {
                     Some((id, bar_idx)) => {
                         self.selection.select(id, Some(bar_idx));
+                        // An added series reads the click on its own scale, where it was hit.
+                        let price = match id {
+                            super::ChartElementId::Series(series) => self
+                                .main_pane_series()
+                                .find(|item| item.id == series)
+                                .map_or(price, |item| {
+                                    self.series_map(item, price_rect).y_to_price(click_pos.y)
+                                }),
+                            super::ChartElementId::Indicator(_) => price,
+                        };
                         RightClickTarget::Element {
                             id,
                             bar_idx,
@@ -4032,241 +4067,41 @@ impl Chart {
         let hover_pos = hover_pos.and_then(|pos| self.crosshair_position(pos, &coords));
         let crosshair_point = hover_pos.and_then(|pos| self.pointer_time(pos));
         let crosshair_time = crosshair_point.and_then(|(time, _)| time);
-        let mut study_action = None;
-        let mut series_action = None;
-        let mut legend_bottom = price_rect.top() + 8.0;
-        {
-            // The local pointer takes precedence over a crosshair this chart received from a
-            // linked chart or the host, as drawn below.
-            let crosshair_x = hover_pos.map(|pos| pos.x).or_else(|| {
-                self.synced_crosshair_bar_idx
-                    .filter(|_| !menu_open)
-                    .and_then(|index| {
-                        self.crosshair_position(
-                            Pos2::new(coords.index_to_x(index), price_rect.center().y),
-                            &coords,
-                        )
-                    })
-                    .map(|pos| pos.x)
-                    .filter(|x| coords.is_x_visible(*x))
-            });
-            let visible_data = self.state.visible_data();
-            self.readout_index = crosshair_x
-                .and_then(|x| coords.local_idx_at_x(x, visible_data.len()))
-                .map(|index| start_idx + index);
-            if let Some((strip, edge)) = &tpo_strip {
-                self.paint_tpo_statistics_strip(
-                    &painter,
-                    *strip,
-                    price_rect,
-                    start_idx..end_idx,
-                    edge,
-                );
-            }
-            let selected = self.readout_index.unwrap_or_else(|| {
-                // The last bar with a value, before any whitespace bars at the end.
-                let shown = self.state.shown();
-                shown
-                    .iter()
-                    .rposition(|bar| !bar.is_whitespace())
-                    .unwrap_or(shown.len().saturating_sub(1))
-            });
-            if let Some((bar, previous_close)) = self.readout_bar_at(selected) {
-                let session_close = (self.config.compact_legend
-                    && self.config.compact_legend_day_change)
-                    .then(|| self.readout_session_close(selected, &exchange_session))
-                    .flatten();
-                let timeframe = self.timeframe.map(|tf| tf.as_str()).unwrap_or_default();
-                #[cfg(feature = "ui")]
-                let order_quantity = self.order_quantity.take();
-                #[cfg(feature = "ui")]
-                let order_quantity_text = self.order_quantity_text.take();
-                #[cfg(feature = "ui")]
-                let order_presets = self.order_presets.take();
-                // Trading prices market orders at the last price, so Buy and Sell need no quote.
-                #[cfg(feature = "ui")]
-                let last_price = order_quantity.and_then(|_| {
-                    crate::model::last_with_value(self.bars(super::SeriesId::MAIN))
-                        .map(|bar| bar.close)
-                });
-                #[cfg(not(feature = "ui"))]
-                let last_price = None;
-                let show_quote_boxes = self.config.show_quote_boxes;
-                #[cfg(feature = "ui")]
-                let show_quote_boxes =
-                    !std::mem::take(&mut self.trading_read_only) && show_quote_boxes;
-                self.quote_buttons = self.main_series_visible
-                    && show_quote_boxes
-                    && rendering::quote_prices(self.quote.as_ref(), last_price).is_some();
-                let mut legend = super::Legend::new(&self.symbol, &timeframe, &bar);
-                let statuses: Vec<_> = self
-                    .legend_statuses
-                    .iter()
-                    .map(|(text, color, background)| super::LegendStatus {
-                        text,
-                        color: *color,
-                        background: *background,
-                    })
-                    .collect();
-                let study_formatters: Vec<_> = self
-                    .study_ids
-                    .iter()
-                    .zip(self.rendered_studies().indicators())
-                    .map(|(id, study)| self.study_formatter(*id, study.value_format()))
-                    .collect();
-                let raw_price_formatter = self.series_price_formatter(super::SeriesId::MAIN);
-                legend.formatters = self.value_formatters(raw_price_formatter.as_deref());
-                legend.study_formatters = &study_formatters;
-                legend.study_ids = &self.study_ids;
-                legend.thousands_sep = price_map.thousands_sep();
-                legend.price_decimals = self.readout_price_decimals();
-                legend.instrument = self.instrument();
-                legend.badge = self.legend_badge.clone();
-                legend.show_logo = self.config.show_legend_badge;
-                legend.statuses = &statuses;
-                legend.quote = self.quote.as_ref().filter(|_| {
-                    self.main_series_visible && show_quote_boxes && !self.config.quote_panel
-                });
-                legend.last_price = last_price.filter(|_| {
-                    self.main_series_visible && show_quote_boxes && !self.config.quote_panel
-                });
-                legend.show_title = self.main_series_present && self.config.show_symbol_labels;
-                legend.show_market_status = self.config.show_market_status;
-                legend.replaying = self.replay_time().is_some();
-                if legend.show_title && legend.show_market_status {
-                    // The quote's time is not a clock: it stops when quotes stop.
-                    let now = self.chart_time().unwrap_or_else(chrono::Utc::now);
-                    legend.session = rendering::exchange_session(
-                        self.instrument(),
-                        self.config.session_config.as_ref(),
-                        &self.display_timezone(),
-                        crate::model::Timeframe::Min1,
+        // The local pointer takes precedence over a crosshair this chart received from a
+        // linked chart or the host, as drawn below.
+        let crosshair_x = hover_pos.map(|pos| pos.x).or_else(|| {
+            self.synced_crosshair_bar_idx
+                .filter(|_| !menu_open)
+                .and_then(|index| {
+                    self.crosshair_position(
+                        Pos2::new(coords.index_to_x(index), price_rect.center().y),
+                        &coords,
                     )
-                    .market_session(now);
-                    if legend.session.is_some() && self.replay_time().is_none() {
-                        // Sessions change state on whole minutes.
-                        let seconds = now.timestamp().rem_euclid(60) as u64;
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_secs(60 - seconds));
-                    }
-                }
-                legend.series_visible = self.main_series_visible;
-                legend.show_settings = !self.settings_hidden;
-                legend.title_as_description = self.config.title_as_description;
-                // A whitespace bar has no values to show.
-                let values = self.main_series_visible && !bar.is_whitespace();
-                legend.show_ohlc = values && self.config.show_ohlc_info;
-                legend.show_change = values && self.config.show_ohlc_change;
-                legend.show_change_percent = values && self.config.show_ohlc_change_percent;
-                legend.show_indicator_titles = self.config.show_indicator_labels;
-                legend.show_indicator_inputs = self.config.show_indicator_inputs;
-                legend.show_indicator_values = self.config.show_indicator_last_val;
-                legend.day_change =
-                    session_closes.filter(|_| values && self.config.show_last_day_change);
-                legend.study_backdrop = self.config.indicator_backdrop();
-                legend.extended_hours = &extended_hours;
-                let background = |pos: Pos2| self.background_at(rect, pos);
-                legend.background = Some(&background);
-                let inputs: Vec<_> = (0..self.study_ids.len())
-                    .map(|at| self.study_caption(at))
-                    .collect();
-                legend.study_inputs = &inputs;
-                legend.previous_close = previous_close;
-                legend.compact = self.config.compact_legend;
-                legend.session_close = session_close;
-                legend.bar_index = selected;
-                legend.studies = self.rendered_studies().indicators();
-                legend.show_volume =
-                    values && self.chart_type.supports_volume() && self.config.show_legend_volume;
-                #[cfg(feature = "ui")]
-                {
-                    legend.quantity =
-                        order_quantity.map(|quantity| (quantity, order_quantity_text));
-                    legend.presets = order_presets;
-                }
-                let ((quote_action, study_settings, bottom, quantity, main_action, preset), panel) =
-                    ui.push_id(shown.id, |ui| {
-                        let result = legend.show_with_colors(
-                            ui,
-                            Rect::from_min_max(
-                                price_rect.min,
-                                egui::pos2(
-                                    (price_rect.right() - 48.0).min(rect.right() - 100.0),
-                                    price_rect.bottom(),
-                                ),
-                            ),
-                            &colors,
-                            Some(&study_indices),
-                            if self.layout_link_controls {
-                                rect.right() - super::layout::LINK_CONTROLS_INSET
-                            } else {
-                                f32::INFINITY
-                            },
-                        );
-                        let panel = (self.config.quote_panel
-                            && self.main_series_visible
-                            && show_quote_boxes)
-                            .then(|| rendering::quote_prices(self.quote.as_ref(), last_price))
-                            .flatten()
-                            .map(|prices| {
-                                legend.show_quote_panel(
-                                    ui,
-                                    &colors,
-                                    price_rect.shrink(8.0),
-                                    self.quote_panel_at.unwrap_or([0.5, 0.0]),
-                                    prices,
-                                    ui.scope_id().with("quote_panel"),
-                                )
-                            });
-                        (result, panel)
-                    })
-                    .inner;
-                let quote_action = panel
-                    .as_ref()
-                    .and_then(|panel| panel.action)
-                    .or(quote_action);
-                let quantity = panel.as_ref().and_then(|panel| panel.quantity).or(quantity);
-                let preset = panel
-                    .as_ref()
-                    .and_then(|panel| panel.preset.clone())
-                    .or(preset);
-                if let Some(panel) = panel {
-                    if let Some(place) = panel.moved {
-                        self.quote_panel_at = Some(place);
-                    }
-                    if panel.released {
-                        // Moving the panel is not undone, but its layout is saved again.
-                        self.history.edits += 1;
-                    }
-                }
-                if let Some(action) = quote_action {
-                    self.quote_action = Some(action);
-                }
-                #[cfg(feature = "ui")]
-                if quantity.is_some() {
-                    self.quantity_clicked = quantity;
-                }
-                #[cfg(not(feature = "ui"))]
-                let _ = quantity;
-                #[cfg(feature = "ui")]
-                if preset.is_some() {
-                    self.preset_chosen = preset;
-                }
-                #[cfg(not(feature = "ui"))]
-                let _ = preset;
-                study_action = study_settings;
-                series_action = main_action;
-                legend_bottom = bottom;
-            }
+                })
+                .map(|pos| pos.x)
+                .filter(|x| coords.is_x_visible(*x))
+        });
+        self.readout_index = crosshair_x
+            .and_then(|x| coords.local_idx_at_x(x, visible_data.len()))
+            .map(|index| start_idx + index);
+        if let Some((strip, edge)) = &tpo_strip {
+            self.paint_tpo_statistics_strip(&painter, *strip, price_rect, start_idx..end_idx, edge);
         }
-        let (legend_bottom, overlay_remove) = self.paint_secondary_legend(
+        let status_line = self.show_status_line(
             ui,
-            shown.id,
-            &painter,
-            price_rect,
-            legend_bottom + 4.0,
-            self.main_pane_series(),
+            &StatusLineFrame {
+                rect,
+                price_rect,
+                id: shown.id,
+                study_indices: &study_indices,
+                exchange_session: Some(&exchange_session),
+                session_closes,
+                extended_hours: &extended_hours,
+            },
         );
+        // Taken again after the status line's mutable use of the chart.
+        let visible_data = self.state.visible_data();
+        let legend_bottom = status_line.bottom + 4.0;
         #[cfg(feature = "studies")]
         if let Some((step, tick, profiles, shown)) = &execution_profiles {
             for profile in &profiles[*shown..] {
@@ -4327,7 +4162,11 @@ impl Chart {
                 source.bars,
                 source.visible(start_idx..end_idx),
                 self.tpo_revision(),
-                (&source.config, render_ctx.tick_size),
+                (
+                    &source.config,
+                    self.instrument()
+                        .and_then(|instrument| instrument.tick_size),
+                ),
                 &source.clock,
                 (price_rect, |i| coords.index_to_x(source.chart_position(i))),
                 |profile, config, anchor, column, _, _| {
@@ -4928,14 +4767,11 @@ impl Chart {
         crate::styles::focus::draw_focus_ring(ui, &shown, 0.0);
 
         self.show_signal_menu(ui, price_rect);
-        if let Some(action) = study_action {
+        if let Some(action) = status_line.study {
             self.apply_study_action(action);
         }
-        if let Some(action) = series_action {
-            self.apply_main_series_action(action);
-        }
-        if let Some(id) = overlay_remove {
-            self.user_action(|chart| chart.remove_series(id));
+        if let Some((id, action)) = status_line.series {
+            self.apply_series_action(id, action);
         }
         // The pane layout reads it to maximize or restore the price pane.
         self.price_plot_double_click = response.double_clicked()

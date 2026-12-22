@@ -386,7 +386,13 @@ impl DialogFooter {
                         } else {
                             // The text colour rather than the accent, so the confirming action
                             // has the strongest contrast in the dialog in every theme.
-                            let fill = [colors.text, colors.text_secondary, colors.text_muted];
+                            // The light preset uses black for both text colours.
+                            let hover = if colors.text_secondary == colors.text {
+                                colors.text.lerp_to_gamma(colors.text_muted, 0.5)
+                            } else {
+                                colors.text_secondary
+                            };
+                            let fill = [colors.text, hover, colors.text_muted];
                             (fill, colors.panel_bg)
                         };
                         let primary_clicked = ui
@@ -554,6 +560,49 @@ mod tests {
             [false, false],
             "the next Escape reaches the one below"
         );
+    }
+
+    #[test]
+    fn primary_footer_hover_is_distinct_from_rest_and_press() {
+        for (_, theme) in crate::theme::presets() {
+            let ctx = Context::default();
+            crate::theme::apply_to_egui(&ctx, &theme);
+            let frame = |event| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![event],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        DialogFooter::new("Apply").show(ui);
+                    },
+                );
+                output.textures_delta.clear();
+                output
+                    .shapes
+                    .iter()
+                    .rev()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => {
+                            Some((r.rect.center(), r.fill))
+                        }
+                        _ => None,
+                    })
+                    .expect("primary button")
+            };
+            let (pos, rest) = frame(egui::Event::PointerGone);
+            let (_, hover) = frame(egui::Event::PointerMoved(pos));
+            let (_, pressed) = frame(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            assert_eq!(rest, theme.ui.text);
+            assert_ne!(hover, rest);
+            assert_ne!(hover, pressed);
+            assert_eq!(pressed, theme.ui.text_muted);
+        }
     }
 
     #[test]

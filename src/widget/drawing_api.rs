@@ -216,8 +216,8 @@ impl Chart {
     }
 
     /// Replace an anchored VWAP's settings (source, whether it counts executions, bands, their
-    /// unit and line styles, fills, line plot, latest-value tracking and its precision) as one
-    /// undoable edit.
+    /// unit and line styles, fills, line plot, latest-value lines, where each line's value shows
+    /// and its precision) as one undoable edit.
     /// Unknown ids, locked drawings, other tools and invalid settings change nothing.
     pub fn set_vwap_config(
         &mut self,
@@ -1431,7 +1431,10 @@ mod tests {
         chart.set_vwap_config(7, edited).unwrap();
         assert_eq!(chart.drawings().drawings[0].vwap, Some(edited));
         assert!(chart.undo());
-        assert_eq!(chart.drawings().drawings[0].vwap, None);
+        assert_eq!(
+            chart.drawings().drawings[0].vwap,
+            Some(VwapConfig::drawing_default())
+        );
         assert!(!chart.can_undo());
         assert!(chart.redo());
         // An unchanged assignment does not create a second history entry.

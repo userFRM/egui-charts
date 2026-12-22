@@ -205,16 +205,17 @@ impl Chart {
         pos
     }
 
-    /// Applies a legend control of the main series to the chart's typed operations. Settings are
-    /// reported to the host, as for a study, with [`SeriesId::MAIN`].
-    pub(super) fn apply_main_series_action(&mut self, action: SeriesAction) {
+    /// Applies a legend control of a bar series to the chart's typed operations: the main
+    /// series' title controls or an added series' row. Settings are reported to the host, as for
+    /// a study, with the series' id.
+    pub(super) fn apply_series_action(&mut self, id: SeriesId, action: SeriesAction) {
         self.user_action(|chart| match action {
-            SeriesAction::Settings => chart.indicator_settings_request = Some(SeriesId::MAIN),
+            SeriesAction::Settings => chart.indicator_settings_request = Some(id),
             SeriesAction::ToggleVisibility => {
-                chart.set_main_series_visible(!chart.main_series_visible);
+                chart.set_series_visible(id, !chart.is_series_visible(id));
             }
             SeriesAction::Remove => {
-                chart.remove_series(SeriesId::MAIN);
+                chart.remove_series(id);
             }
         });
     }

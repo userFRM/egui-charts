@@ -268,12 +268,10 @@ impl Drawing {
             DrawingToolType::GannBox => self.render_gann_box(painter),
 
             // Pitchforks (4 tools)
-            DrawingToolType::Pitchfork => self.render_pitchfork(painter, rect),
-            DrawingToolType::SchiffPitchfork => self.render_pitchfork(painter, rect),
-            DrawingToolType::ModifiedSchiffPitchfork => {
-                self.render_modified_schiff_pitchfork(painter, rect)
-            }
-            DrawingToolType::InsidePitchfork => self.render_inside_pitchfork(painter, rect),
+            DrawingToolType::Pitchfork
+            | DrawingToolType::SchiffPitchfork
+            | DrawingToolType::ModifiedSchiffPitchfork
+            | DrawingToolType::InsidePitchfork => self.render_pitchfork(painter, rect),
 
             // Channels (4 tools)
             DrawingToolType::ParallelChannel
@@ -799,6 +797,37 @@ mod tests {
                 assert!(shapes.iter().any(|shape| matches!(shape,
                     Shape::Path(path) if path.closed && path.points == corners)));
             }
+        }
+    }
+
+    /// While its second anchor is placed, every pitchfork draws a hairline from its first anchor
+    /// to the pointer in its colour.
+    #[test]
+    fn pitchforks_draw_their_first_leg_while_the_second_anchor_is_placed() {
+        use egui::{Stroke, pos2};
+        let leg = [pos2(100., 100.), pos2(300., 200.)];
+        for tool in [
+            DrawingToolType::Pitchfork,
+            DrawingToolType::SchiffPitchfork,
+            DrawingToolType::ModifiedSchiffPitchfork,
+            DrawingToolType::InsidePitchfork,
+        ] {
+            let mut drawing = Drawing::new(1, tool);
+            drawing.points = leg.to_vec();
+            drawing.color = [200, 40, 40, 255];
+            drawing.line_style = crate::model::LineStyle::Solid;
+            let segments: Vec<_> = paint(&drawing)
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::LineSegment { points, stroke } => Some((*points, *stroke)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                segments,
+                [(leg, Stroke::new(1.0, Color32::from_rgb(200, 40, 40)))],
+                "{tool:?}"
+            );
         }
     }
 

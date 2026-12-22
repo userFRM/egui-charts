@@ -1263,7 +1263,9 @@ pub struct ChartTypeParams {
     pub kagi_source: super::PriceBasedSource,
     /// Line Break: close or high/low input.
     pub line_break_source: super::PriceBasedSource,
-    /// Point and Figure: high/low, the traditional method, or close input.
+    /// Point and Figure: the close, the default, or highs and lows, the traditional method.
+    /// Parameters saved without a source build from highs and lows, as they were drawn.
+    #[serde(default = "pnf_saved_high_low")]
     pub pnf_source: super::PriceBasedSource,
     /// Draw Renko wicks from the brick's actual high and low.
     pub renko_wicks: bool,
@@ -1457,6 +1459,11 @@ fn tpo_midpoint_drawn() -> bool {
     true
 }
 
+/// Point and Figure parameters saved without a source were built from highs and lows.
+fn pnf_saved_high_low() -> super::PriceBasedSource {
+    super::PriceBasedSource::HighLow
+}
+
 impl Default for ChartTypeParams {
     fn default() -> Self {
         Self {
@@ -1513,7 +1520,7 @@ impl Default for ChartTypeParams {
             renko_source: super::PriceBasedSource::Close,
             kagi_source: super::PriceBasedSource::Close,
             line_break_source: super::PriceBasedSource::Close,
-            pnf_source: super::PriceBasedSource::HighLow,
+            pnf_source: super::PriceBasedSource::Close,
             renko_wicks: false,
             renko_brick_size: 1.0,
             kagi_reversal: 1.0,
@@ -1749,13 +1756,29 @@ impl ChartTypeParams {
 
     /// Resolves the pending sizes from `bars`. A size stays pending while the bars give it no
     /// positive value, too few bars for its method included, and once they give one it is kept
-    /// until armed again, through prepends and live corrections.
+    /// until armed again, through prepends and live corrections. A percentage size rounds to the
+    /// nearest multiple of `tick`, at least one tick, when `tick` is positive and finite.
     #[cfg(feature = "widget")]
-    pub(crate) fn resolve_sizes(&mut self, bars: &[super::Bar], pending: &mut [bool; 4]) {
+    pub(crate) fn resolve_sizes(
+        &mut self,
+        bars: &[super::Bar],
+        pending: &mut [bool; 4],
+        tick: Option<f64>,
+    ) {
+        let tick = tick.filter(|tick| tick.is_finite() && *tick > 0.0);
         let methods = self.size_methods();
         for ((method, size), pending) in methods.into_iter().zip(self.sizes_mut()).zip(pending) {
             if *pending {
-                let resolved = method.resolve(*size, bars);
+                let resolved = method
+                    .resolve(*size, bars)
+                    .map(|size| match (method, tick) {
+                        (super::BoxSizeMethod::Percentage(_), Some(tick)) => {
+                            let rounded = (size / tick).round().max(1.0) * tick;
+                            // A tick too small to count the size in leaves it as resolved.
+                            if rounded.is_finite() { rounded } else { size }
+                        }
+                        _ => size,
+                    });
                 *size = resolved.unwrap_or(0.0);
                 *pending = resolved.is_none();
             }
@@ -2068,6 +2091,18 @@ mod tests {
                 older_expected.styles.columns.up_color,
                 older_expected.styles.columns.down_color,
             ] = placeholder;
+            [
+                older_expected.styles.kagi.forming_up,
+                older_expected.styles.kagi.forming_down,
+            ] = placeholder;
+            [
+                older_expected.styles.point_figure.forming_up,
+                older_expected.styles.point_figure.forming_down,
+            ] = placeholder;
+            older_expected.pnf_source = crate::model::PriceBasedSource::HighLow;
+            // The 45% Area fill: rgb(41, 98, 255) at alpha 115.
+            older_expected.styles.area.top_fill =
+                egui::Color32::from_rgba_unmultiplied(41, 98, 255, 115);
             older_expected.styles.range.thin_bars = false;
             older_expected.styles.range.blocks = true;
             older_expected.styles.range.legacy_gap_bars = true;
@@ -2406,6 +2441,37 @@ mod tests {
         let rows = [&recent[..], &paged[..], &flat[..], &recent[5..]]
             .map(|bars| params.footprint_row_size(bars, 1.0));
         assert_eq!(rows, [2, 2, 1, 4], "recent, paged, flat, newest only");
+    }
+
+    /// New Point and Figure charts build from closes; parameters saved without a source keep
+    /// building from highs and lows. Four bars closing at 100 with wicks at 90 and 110: on
+    /// closes one X box at 100; on highs and lows X to 110, then three reversals (20 >= 3 boxes
+    /// of 1) to O, X and O columns.
+    #[cfg(feature = "widget")]
+    #[test]
+    fn new_point_and_figure_charts_start_on_close_and_saves_keep_their_source() {
+        use crate::model::Bar;
+        use chrono::{Duration, TimeZone, Utc};
+        let start = Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap();
+        let bars: Vec<_> = (0..4)
+            .map(|day| Bar::new(start + Duration::days(day), 100.0, 110.0, 90.0, 100.0, 1.0))
+            .collect();
+        let saved = |json: &str| serde_json::from_str::<ChartTypeParams>(json).unwrap();
+        for (name, params, columns) in [
+            ("default", ChartTypeParams::default(), 1),
+            ("saved without a source", saved("{}"), 4),
+            ("saved on close", saved(r#"{"pnf_source":"Close"}"#), 1),
+            ("saved on high/low", saved(r#"{"pnf_source":"HighLow"}"#), 4),
+        ] {
+            let built = crate::chart::rendering::candles::price_based::elements(
+                ChartType::PointAndFigure,
+                &params,
+                &bars,
+                crate::model::next_revision(),
+            )
+            .unwrap();
+            assert_eq!(built.0.len(), columns, "{name}");
+        }
     }
 
     /// A zone chosen from the session zone list is listed once when the list is opened again,

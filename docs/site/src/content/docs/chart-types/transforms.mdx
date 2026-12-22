@@ -53,8 +53,8 @@ reference describes brick continuation and reversal rules.
 builds columns of rising Xs or falling Os. Set
 [`pnf_box_size`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/struct.ChartTypeParams.html#structfield.pnf_box_size)
 and `pnf_reversal`; a box size of 0.25 and reversal count of 3 require a
-0.75 move against the column to reverse. High/low is the default input;
-`pnf_source` can select close. With a reversal of one box,
+0.75 move against the column to reverse. Close is the default input;
+`pnf_source` can select high/low, which parameters saved without a source keep. With a reversal of one box,
 `pnf_one_step_back` draws a reversal that follows a column of one symbol in that
 column: the closes 100, 101, 100 and 101 with boxes of 1 give two columns instead
 of three, the second holding an O at 100 and an X at 101. The columns are drawn
@@ -113,6 +113,8 @@ newest element instead: closes that rise to 139 and end at 138.6 then show
 Renko, Kagi, Range and Point and Figure support
 [`BoxSizeMethod`](https://userfrm.github.io/egui-charts/docs/api/egui_charts/model/enum.BoxSizeMethod.html):
 fixed price units, Wilder ATR or a percentage of the absolute latest close.
+A percentage size rounds to the nearest multiple of the instrument's tick size,
+at least one tick.
 History-derived sizes resolve from loaded history and stay frozen while bars
 stream. Reapply parameters to explicitly recalculate them. Invalid sizes or
 insufficient history produce a chart message. Use
@@ -126,7 +128,9 @@ stroke widths and colours, Point and Figure its own column colours, Range its ow
 bar colours, and Renko its wick switch, borders and wick colours. The Kagi, Point
 and Figure and Range colours follow the theme while unedited, and documents
 saved before they existed draw these types in their candle body colours; Range
-styles saved before bold bars keep their filled blocks. The main candle style switches
+styles saved before bold bars keep their filled blocks. Kagi and Point and Figure
+draw the parts that only the bar in progress makes in their `forming_up` and
+`forming_down` colours. The main candle style switches
 are specific to `Candles`; they are not universal transform settings.
 
 Renko, Kagi, Line Break, Point and Figure, and Range have one time-scale slot per

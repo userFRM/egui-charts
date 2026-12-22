@@ -103,6 +103,96 @@ fn sample_backtest(symbol: &str, timeframe: Timeframe, bars: &[Bar]) -> Strategy
     report
 }
 
+/// The series of the tester's last run, drawn over the price pane of the chart while it shows the
+/// run's symbol and interval, in looks the report panel edits.
+#[derive(Default)]
+pub(super) struct StrategyPlots {
+    scope: Option<(String, Timeframe)>,
+    plots: Vec<egui_charts::strategies::StrategyPlot>,
+    /// Look per plot id, kept across runs for the session.
+    looks: Vec<(String, PlotLook)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlotLook {
+    color: egui::Color32,
+    /// Arm length beyond one pixel, as the chart's Crosses plot type uses it; 0.5 to 10.
+    width: f32,
+    visible: bool,
+}
+
+impl StrategyPlots {
+    fn default_look(index: usize, accent: egui::Color32) -> PlotLook {
+        let color = match index {
+            0 => egui::Color32::from_rgb(0xFF, 0x98, 0x00),
+            1 => egui::Color32::from_rgb(0x00, 0xBC, 0xD4),
+            _ => accent,
+        };
+        PlotLook {
+            color,
+            width: 3.0,
+            visible: true,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.scope = None;
+        self.plots.clear();
+    }
+
+    fn set(
+        &mut self,
+        symbol: String,
+        timeframe: Timeframe,
+        plots: Vec<egui_charts::strategies::StrategyPlot>,
+        accent: egui::Color32,
+    ) {
+        if plots.is_empty() {
+            self.clear();
+            return;
+        }
+        for (index, plot) in plots.iter().enumerate() {
+            if !self.looks.iter().any(|(id, _)| id == &plot.id) {
+                self.looks
+                    .push((plot.id.clone(), Self::default_look(index, accent)));
+            }
+        }
+        self.scope = Some((symbol, timeframe));
+        self.plots = plots;
+    }
+
+    fn look(&self, id: &str) -> Option<PlotLook> {
+        self.looks
+            .iter()
+            .find(|(seen, _)| seen == id)
+            .map(|(_, look)| *look)
+    }
+
+    fn show_controls(&mut self, ui: &mut egui::Ui) {
+        for plot in &self.plots {
+            let Some((_, look)) = self.looks.iter_mut().find(|(id, _)| id == &plot.id) else {
+                continue;
+            };
+            ui.separator();
+            ui.push_id(&plot.id, |ui| {
+                ui.checkbox(&mut look.visible, &plot.name);
+                let colour = format!("{} colour", plot.name);
+                ui.color_edit_button_srgba(&mut look.color)
+                    .on_hover_text(&colour)
+                    .accessible_name(&colour);
+                let width = format!("{} width", plot.name);
+                ui.add(
+                    egui::DragValue::new(&mut look.width)
+                        .range(0.5..=10.0)
+                        .speed(0.5),
+                )
+                .on_hover_text(&width)
+                .accessible_name(&width);
+            });
+        }
+    }
+}
+
 type StrategyHistory = (Vec<Bar>, Vec<Bar>, Vec<Bar>);
 
 impl DemoApp {
@@ -231,6 +321,7 @@ impl DemoApp {
             .expect("built-in strategy");
         self.strategy_session = self.timeframe_toolbar.state.session_type;
         self.strategy_trade = None;
+        self.strategy_plots.clear();
         self.refresh_strategy_signals();
     }
 
@@ -299,7 +390,11 @@ impl DemoApp {
                             self.stop_forward_test();
                         }
                     } else if ui.button("Forward test").clicked() {
+                        self.strategy_plots.clear();
                         self.start_live_strategy();
+                    }
+                    if !self.forward_testing() {
+                        self.strategy_plots.show_controls(ui);
                     }
                 });
                 if self.forward_testing() {
@@ -328,6 +423,7 @@ impl DemoApp {
             self.strategy_open = false;
             self.strategy_report.set_report(None, &[]);
             self.strategy_trade = None;
+            self.strategy_plots.clear();
             self.refresh_strategy_signals();
         } else {
             for action in action {
@@ -365,6 +461,13 @@ impl DemoApp {
                         settings,
                         ..
                     } => self.add_strategy_alert(&strategy, inputs, settings),
+                    StrategyTesterAction::Plots {
+                        symbol,
+                        timeframe,
+                        plots,
+                    } => self
+                        .strategy_plots
+                        .set(symbol, timeframe, plots, self.theme.ui.accent),
                     _ => {}
                 }
             }
@@ -428,6 +531,78 @@ impl DemoApp {
         if rect.is_positive() {
             ui.painter()
                 .rect_filled(rect, 0.0, self.theme.ui.accent.linear_multiply(0.12));
+        }
+    }
+
+    pub(super) fn paint_strategy_plots(&self, ui: &egui::Ui) {
+        if self.own_data.is_some() {
+            return;
+        }
+        let Some((symbol, timeframe)) = &self.strategy_plots.scope else {
+            return;
+        };
+        if self.chart.symbol() != symbol || self.chart.timeframe() != Some(*timeframe) {
+            return;
+        }
+        let mapping = self.chart.get_chart_mapping();
+        if !mapping.rect.is_positive() {
+            return;
+        }
+        let (Some(left), Some(right)) = (
+            self.chart.x_to_index(mapping.rect.left()),
+            self.chart.x_to_index(mapping.rect.right()),
+        ) else {
+            return;
+        };
+        if right < 0.0 {
+            return;
+        }
+        let Some(first_time) = self
+            .chart
+            .time_at_index((left.floor() - 1.0).max(0.0) as usize)
+        else {
+            return;
+        };
+        let last_time = self
+            .chart
+            .time_at_index((right.ceil() + 1.0).max(0.0) as usize);
+        let painter = ui.painter_at(mapping.rect);
+        for plot in &self.strategy_plots.plots {
+            let Some(look) = self.strategy_plots.look(&plot.id) else {
+                continue;
+            };
+            if !look.visible || plot.points.is_empty() {
+                continue;
+            }
+            let from = plot.points.partition_point(|(time, _)| *time < first_time);
+            let to = match last_time {
+                Some(last) => plot.points.partition_point(|(time, _)| *time <= last),
+                None => plot.points.len(),
+            };
+            if from >= to {
+                continue;
+            }
+            let arm = look.width + 1.0;
+            let stroke = egui::Stroke::new(1.0, look.color);
+            for &(time, value) in &plot.points[from..to] {
+                let Some(index) = self.chart.time_to_index(time) else {
+                    continue;
+                };
+                let Some(x) = self.chart.index_to_x(index.floor()) else {
+                    continue;
+                };
+                if !mapping.rect.x_range().contains(x) {
+                    continue;
+                }
+                let y = mapping.price_to_y(value);
+                if !y.is_finite() {
+                    continue;
+                }
+                let point = egui::pos2(x, y);
+                for delta in [egui::vec2(arm, 0.0), egui::vec2(0.0, arm)] {
+                    painter.line_segment([point - delta, point + delta], stroke);
+                }
+            }
         }
     }
 
@@ -1499,5 +1674,241 @@ mod tests {
             delays[8..].iter().all(|delay| *delay != Duration::ZERO),
             "subscribed again: {delays:?}"
         );
+    }
+
+    #[test]
+    fn sar_run_draws_editable_crosses_for_its_scope_until_replaced_or_cleared() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        let orange = egui::Color32::from_rgb(0xFF, 0x98, 0x00);
+        let aqua = egui::Color32::from_rgb(0x00, 0xBC, 0xD4);
+        let crosses = |output: &FullOutput, color: egui::Color32| -> Vec<[Pos2; 2]> {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::LineSegment { points, stroke }
+                        if *stroke == egui::Stroke::new(1.0, color) =>
+                    {
+                        Some(*points)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let half_length = |[a, b]: [Pos2; 2]| ((b.x - a.x).abs().max((b.y - a.y).abs())) / 2.0;
+
+        for theme in [super::super::Theme::light(), super::super::Theme::dark()] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = DemoApp::new_at(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                "2026-11-03T15:00:00Z".parse().unwrap(),
+                true,
+            );
+            super::super::tests::settle(&mut app, &ctx);
+            app.theme = theme.clone();
+            app.chart.set_theme(&ctx, &theme);
+            egui_charts::theme::apply_to_egui(&ctx, &theme);
+            app.live.set_paused(true);
+            app.chart.set_feed_paused(true);
+            app.strategy_open = true;
+            app.strategy_report
+                .select_strategy("Parabolic SAR")
+                .unwrap();
+
+            let frame = |app: &mut DemoApp, events| {
+                super::super::tests::finish_feed(&app.live);
+                ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            egui::vec2(1440.0, 900.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.show_strategy_report(ui, theme.ui.panel_bg);
+                        app.show_chart(ui, theme.chart.bg);
+                    },
+                )
+            };
+            let click = |app: &mut DemoApp, label: &str| {
+                let output = frame(app, vec![]);
+                let nodes = &output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes;
+                let target_node = super::super::tests::control(nodes, label).0;
+                output.drop_without_applying_deltas();
+                frame(
+                    app,
+                    vec![Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Click,
+                        target_tree: TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    })],
+                )
+                .drop_without_applying_deltas();
+            };
+
+            for _ in 0..3 {
+                frame(&mut app, vec![]).drop_without_applying_deltas();
+            }
+            click(&mut app, "Run");
+            for _ in 0..100 {
+                frame(&mut app, vec![]).drop_without_applying_deltas();
+                if !app.strategy_report.is_stale() {
+                    break;
+                }
+            }
+            assert!(!app.strategy_report.is_stale());
+            let output = frame(&mut app, vec![]);
+            let orange_segs = crosses(&output, orange);
+            let aqua_segs = crosses(&output, aqua);
+            assert!(!orange_segs.is_empty(), "current SAR crosses are drawn");
+            assert!(!aqua_segs.is_empty(), "forecast SAR crosses are drawn");
+            assert!(
+                orange_segs
+                    .iter()
+                    .all(|&seg| (half_length(seg) - 4.0).abs() < 1e-3),
+                "width 3 draws arm length 4"
+            );
+            assert!(
+                aqua_segs
+                    .iter()
+                    .all(|&seg| (half_length(seg) - 4.0).abs() < 1e-3),
+                "width 3 draws arm length 4"
+            );
+            let &(last_time, last_value) = app.strategy_plots.plots[0]
+                .points
+                .last()
+                .expect("current SAR points");
+            let x = app
+                .chart
+                .index_to_x(app.chart.time_to_index(last_time).unwrap().floor())
+                .unwrap();
+            let y = app.chart.get_chart_mapping().price_to_y(last_value);
+            assert!(
+                orange_segs.iter().any(|&[a, b]| {
+                    (a.y - b.y).abs() < 1e-3
+                        && ((a.x + b.x) / 2.0 - x).abs() <= 0.5
+                        && (a.y - y).abs() <= 0.5
+                }),
+                "horizontal orange segment centred at last Current SAR point ({x}, {y})"
+            );
+            let nodes = &output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes;
+            let width_node = super::super::tests::control(nodes, "Forecast SAR width").0;
+            let _ = super::super::tests::control(nodes, "Current SAR colour");
+            output.drop_without_applying_deltas();
+
+            // Unchecking Current SAR hides only orange crosses; changing forecast width to 5
+            // makes aqua crosses half-length 6.
+            click(&mut app, "Current SAR");
+            frame(
+                &mut app,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetValue,
+                    target_tree: TreeId::ROOT,
+                    target_node: width_node,
+                    data: Some(ActionData::NumericValue(5.0)),
+                })],
+            )
+            .drop_without_applying_deltas();
+            let output = frame(&mut app, vec![]);
+            assert!(crosses(&output, orange).is_empty());
+            let wider = crosses(&output, aqua);
+            assert!(!wider.is_empty());
+            assert!(
+                wider
+                    .iter()
+                    .all(|&seg| (half_length(seg) - 6.0).abs() < 1e-3),
+                "width 5 draws arm length 6"
+            );
+            output.drop_without_applying_deltas();
+
+            // Switching to another symbol hides the crosses; switching back restores them.
+            app.switch_symbol("TOKENA");
+            app.live.set_paused(true);
+            for _ in 0..3 {
+                frame(&mut app, vec![]).drop_without_applying_deltas();
+            }
+            let output = frame(&mut app, vec![]);
+            assert!(crosses(&output, orange).is_empty());
+            assert!(crosses(&output, aqua).is_empty());
+            output.drop_without_applying_deltas();
+
+            app.switch_symbol("SAMPLE");
+            app.live.set_paused(true);
+            for _ in 0..3 {
+                frame(&mut app, vec![]).drop_without_applying_deltas();
+            }
+            let output = frame(&mut app, vec![]);
+            assert!(crosses(&output, orange).is_empty());
+            assert!(!crosses(&output, aqua).is_empty());
+            output.drop_without_applying_deltas();
+
+            // Selecting another strategy in the combo removes the crosses.
+            click(&mut app, "Strategy");
+            click(&mut app, "Consecutive Up/Down");
+            let output = frame(&mut app, vec![]);
+            assert!(crosses(&output, orange).is_empty());
+            assert!(crosses(&output, aqua).is_empty());
+            output.drop_without_applying_deltas();
+
+            // A sample backtest replaces the run and clears the crosses.
+            app.strategy_report
+                .select_strategy("Parabolic SAR")
+                .unwrap();
+            for _ in 0..3 {
+                frame(&mut app, vec![]).drop_without_applying_deltas();
+            }
+            click(&mut app, "Run");
+            for _ in 0..100 {
+                frame(&mut app, vec![]).drop_without_applying_deltas();
+                if !app.strategy_report.is_stale() {
+                    break;
+                }
+            }
+            let output = frame(&mut app, vec![]);
+            assert!(!crosses(&output, aqua).is_empty());
+            output.drop_without_applying_deltas();
+            app.run_sample_backtest();
+            let output = frame(&mut app, vec![]);
+            assert!(crosses(&output, orange).is_empty());
+            assert!(crosses(&output, aqua).is_empty());
+            output.drop_without_applying_deltas();
+
+            // Running Parabolic SAR again and clicking Clear report removes the crosses.
+            app.strategy_report
+                .select_strategy("Parabolic SAR")
+                .unwrap();
+            for _ in 0..3 {
+                frame(&mut app, vec![]).drop_without_applying_deltas();
+            }
+            click(&mut app, "Run");
+            for _ in 0..100 {
+                frame(&mut app, vec![]).drop_without_applying_deltas();
+                if !app.strategy_report.is_stale() {
+                    break;
+                }
+            }
+            let output = frame(&mut app, vec![]);
+            assert!(!crosses(&output, aqua).is_empty());
+            output.drop_without_applying_deltas();
+            click(&mut app, "Clear report");
+            let output = frame(&mut app, vec![]);
+            assert!(crosses(&output, orange).is_empty());
+            assert!(crosses(&output, aqua).is_empty());
+            output.drop_without_applying_deltas();
+        }
     }
 }

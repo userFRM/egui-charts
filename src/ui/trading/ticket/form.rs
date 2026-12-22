@@ -34,14 +34,14 @@ impl OrderTicket {
             (TrailUnit::Ticks, "Ticks"),
             (TrailUnit::Percent, "%"),
         ];
-        muted(ui, "Trailing distance");
+        let caption = muted(ui, "Trailing distance").id;
         let places = match self.trail.0 {
             TrailUnit::Price => market.decimals,
             TrailUnit::Ticks => 0,
             TrailUnit::Percent => 2,
         };
         field(ui, |ui| {
-            number(ui, "Trailing distance", &mut self.trail.1, places);
+            number(ui, "Trailing distance", &mut self.trail.1, places).labelled_by(caption);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (_, caption) = UNITS[UNITS
                     .iter()
@@ -56,16 +56,18 @@ impl OrderTicket {
             });
         });
         let (on, price) = &mut self.activation;
-        ui.horizontal(|ui| {
-            toggle(ui, on, "Activation price");
-            muted(ui, "Activation price");
-        });
+        let caption = ui
+            .horizontal(|ui| {
+                toggle(ui, on, "Activation price");
+                muted(ui, "Activation price").id
+            })
+            .inner;
         if *on {
             if *price == 0.0 {
                 *price = touch.unwrap_or_default();
             }
             field(ui, |ui| {
-                number(ui, "Activation price", price, market.decimals);
+                number(ui, "Activation price", price, market.decimals).labelled_by(caption);
             });
         }
     }
@@ -103,7 +105,7 @@ impl OrderTicket {
         };
         let touch = self.reference(market);
         for &(label, limit) in prices {
-            muted(ui, label);
+            let caption = muted(ui, label).id;
             let in_ticks = self.price_in_ticks && touch.is_some();
             let price = if limit {
                 &mut self.limit
@@ -115,12 +117,15 @@ impl OrderTicket {
                 match touch.filter(|_| in_ticks) {
                     Some(touch) => {
                         let mut ticks = market.grid().steps_between(touch, *price);
-                        if number(ui, (label, "ticks"), &mut ticks, 0).changed() {
+                        if number(ui, (label, "ticks"), &mut ticks, 0)
+                            .labelled_by(caption)
+                            .changed()
+                        {
                             *price = market.grid().offset(touch, ticks);
                         }
                     }
                     None => {
-                        number(ui, label, price, market.decimals);
+                        number(ui, label, price, market.decimals).labelled_by(caption);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -179,6 +184,7 @@ impl OrderTicket {
                 Sizing::Units | Sizing::Risk => "Units".to_owned(),
             };
             let response = dropdown(ui, caption);
+            let caption = response.id;
             let mut sizing = ticket.sizing;
             egui::Popup::menu(&response).show(|ui| {
                 ui.selectable_value(&mut sizing, Sizing::Units, l10n::text(ui.ctx(), "Units"));
@@ -206,12 +212,13 @@ impl OrderTicket {
             if sizing != ticket.sizing {
                 ticket.resize(ui.ctx(), market, sizing, ticket.risk_in_money);
             }
+            caption
         };
-        let quantity_field = |ticket: &mut Self, ui: &mut Ui, suffix: bool| {
+        let quantity_field = |ticket: &mut Self, ui: &mut Ui, caption: egui::Id, suffix: bool| {
             let mut swapped = false;
             field(ui, |ui| {
                 if matches!(ticket.sizing, Sizing::Value | Sizing::Balance) {
-                    number(ui, "amount", &mut ticket.amount, 2);
+                    number(ui, "amount", &mut ticket.amount, 2).labelled_by(caption);
                 } else {
                     let mut shown = quantity;
                     let mut places = decimals(rules.quantity_step);
@@ -219,7 +226,10 @@ impl OrderTicket {
                         // A position's exit may be off the step; show it as the broker gives it.
                         places = places.max(quantity_decimals(quantity));
                     }
-                    if number(ui, "units", &mut shown, places).changed() {
+                    if number(ui, "units", &mut shown, places)
+                        .labelled_by(caption)
+                        .changed()
+                    {
                         (ticket.sizing, ticket.quantity) = (Sizing::Units, shown);
                     }
                 }
@@ -261,8 +271,8 @@ impl OrderTicket {
         };
         if self.brackets(market) && !compact {
             ui.columns(2, |columns| {
-                units(self, &mut columns[0]);
-                quantity_field(self, &mut columns[0], false);
+                let caption = units(self, &mut columns[0]);
+                quantity_field(self, &mut columns[0], caption, false);
                 let ui = &mut columns[1];
                 let money = l10n::text(ui.ctx(), BracketMode::Money.name(currency));
                 let in_money = l10n::format_text(
@@ -276,6 +286,7 @@ impl OrderTicket {
                     "Risk, % balance".to_owned()
                 };
                 let response = dropdown(ui, caption);
+                let caption = response.id;
                 let mut risk_in_money = self.risk_in_money;
                 egui::Popup::menu(&response).show(|ui| {
                     let share = ui.add_enabled(
@@ -313,7 +324,10 @@ impl OrderTicket {
                             (risk_money.zip(balance))
                                 .map_or(0.0, |(risk, balance)| risk / balance * 100.0)
                         };
-                        if number(ui, "risk", &mut risk, 2).changed() {
+                        if number(ui, "risk", &mut risk, 2)
+                            .labelled_by(caption)
+                            .changed()
+                        {
                             (self.sizing, self.amount) = (Sizing::Risk, risk);
                         }
                     });
@@ -323,8 +337,8 @@ impl OrderTicket {
             // A position's exit is sized by its position; it takes no exits either.
             let exit = self.edits_exit();
             ui.add_enabled_ui(!exit, |ui| {
-                units(self, ui);
-                quantity_field(self, ui, true);
+                let caption = units(self, ui);
+                quantity_field(self, ui, caption, true);
             });
             if exit {
                 muted(
@@ -713,7 +727,7 @@ impl OrderTicket {
                 price.is_finite().then(|| (entry, grid.snap(price)))
             });
             let mut mode = bracket.mode;
-            let enabled = ui
+            let (caption, enabled) = ui
                 .horizontal(|ui| {
                     let mode_name = l10n::text(ui.ctx(), bracket.mode.name(market.currency));
                     let caption = l10n::format_text(
@@ -741,8 +755,10 @@ impl OrderTicket {
                             ));
                         }
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| control(ui))
-                        .inner
+                    let enabled = ui
+                        .with_layout(Layout::right_to_left(Align::Center), |ui| control(ui))
+                        .inner;
+                    (response.id, enabled)
                 })
                 .inner;
             let mut swapped = false;
@@ -755,7 +771,7 @@ impl OrderTicket {
                             2
                         }
                     };
-                    number(ui, (profit, index), &mut bracket.value, places);
+                    number(ui, (profit, index), &mut bracket.value, places).labelled_by(caption);
                     let Some((entry, price)) = exit else {
                         return;
                     };
@@ -807,7 +823,13 @@ impl OrderTicket {
         // A level's share in percent, with the quantity it comes to at the right.
         let share_field = |ui: &mut Ui, index: usize, share: &mut f64| {
             field(ui, |ui| {
-                number(ui, ("take_profit_share", index), share, 2);
+                number(ui, ("take_profit_share", index), share, 2).accessible_name(
+                    l10n::format_text(
+                        ui.ctx(),
+                        "Take profit {0}, % of the quantity",
+                        &[("0", (index + 1).to_string())],
+                    ),
+                );
                 let Some(level) = level_quantity(index) else {
                     return;
                 };
@@ -931,6 +953,13 @@ impl OrderTicket {
         }
         if let Some(index) = removed {
             self.levels.remove(index);
+            // The level left closes the whole order, so its own stop becomes the order's stop loss.
+            if self.levels.is_empty()
+                && level_stops
+                && let Some(stop) = self.first_level_stop_loss.take()
+            {
+                self.stop_loss = (true, stop);
+            }
         }
         if market
             .capabilities

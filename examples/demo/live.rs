@@ -618,6 +618,9 @@ impl LiveFeed {
         if spec.exchange == "Futures" {
             instrument = instrument.with_symbol_type(SymbolType::Futures);
         }
+        if spec.exchange == "Forex" {
+            instrument = instrument.with_pip_size(0.0001);
+        }
         if !sim.continuous
             && let Some(session) = DemoSymbol::session(&sim.symbol)
         {
@@ -653,6 +656,12 @@ impl LiveFeed {
             .collect();
         sim.tape = sim.id;
         tape
+    }
+
+    /// Lists the retained trades again on the next [`Self::drain_tape`], after a replay replaced
+    /// them in Time and Sales.
+    pub(super) fn rewind_tape(&self) {
+        self.state().tape = 0;
     }
 
     /// The last displayed trade and previous session close, on the chart's session and price basis.
@@ -4419,6 +4428,99 @@ mod tests {
         assert!(scroll_to(&mut app, "Pre-market").is_some());
         assert!(scroll_to(&mut app, "Electronic trading hours").is_none());
         app.settings_dialog.close();
+    }
+
+    /// The demo's currency pair has a pip size, so the chart settings Trading tab offers pips for
+    /// positions, and a position shown in pips writes them on its line. The tab's line width and
+    /// length reach the trading lines on Ok.
+    #[test]
+    fn forex_pips_and_line_settings_apply_from_the_trading_tab() {
+        use super::super::DemoApp;
+        use super::super::tests::ui_frame;
+        use egui::accesskit::Role;
+        use egui_charts::chart::PnlUnit;
+        use egui_charts::model::OrderSide;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            "2026-11-18T15:30:00Z".parse().unwrap(),
+            true,
+        );
+        let size = egui::vec2(1440.0, 900.0);
+        app.switch_symbol("FOREXA");
+        // Line length applies only to lines that stop short of the chart's left edge.
+        app.trading.display.extend_lines = false;
+        app.open_chart_settings_dialog();
+        let mut h = Harness::builder()
+            .with_accessibility_check(false)
+            .with_size(size)
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run_steps(3);
+        h.get_by_label("Trading").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Profit & loss unit")
+            .click();
+        h.run_steps(3);
+        h.get_by_label("Pips").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::SpinButton, "Line width")
+            .set_value_accesskit(2.0);
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::SpinButton, "Line length")
+            .set_value_accesskit(50.0);
+        h.run_steps(3);
+        h.get_by_label("Ok").click();
+        h.run_steps(3);
+        let mut app = h.into_state();
+        let display = &app.trading.display;
+        assert_eq!(
+            (
+                display.position_pnl_unit,
+                display.line_width,
+                display.line_length
+            ),
+            (PnlUnit::Pips, 2.0, 0.5)
+        );
+        let symbol = app.chart.symbol().to_owned();
+        let last = app.chart.bars(SeriesId::MAIN).last().unwrap().close;
+        app.chart
+            .price_scale_mut()
+            .set_range(last * 0.99, last * 1.01);
+        app.paper.set_price(&symbol, last);
+        app.trading.set_service(app.paper.clone());
+        app.trading.poll(&ctx, &mut app.toasts);
+        // One frame connects the account and loads the symbol's trading rules.
+        ui_frame(&ctx, size, vec![], |ui| {
+            app.chart.show(ui);
+            app.trading.show(ui, &mut app.chart);
+        });
+        app.trading.poll(&ctx, &mut app.toasts);
+        app.trading.display.instant_orders = true;
+        app.trading.trade(symbol.clone(), OrderSide::Buy);
+        app.trading.poll(&ctx, &mut app.toasts);
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            texts = ui_frame(&ctx, size, vec![], |ui| {
+                app.chart.show(ui);
+                app.trading.show(ui, &mut app.chart);
+            });
+        }
+        // The paper account fills at its own last price, so only the unit is fixed.
+        let pane = app.chart.get_chart_mapping().rect;
+        assert!(
+            texts
+                .iter()
+                .any(|(text, rect)| text.ends_with(" pips") && pane.contains(rect.center())),
+            "{texts:?}"
+        );
     }
 
     #[test]

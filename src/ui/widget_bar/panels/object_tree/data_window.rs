@@ -19,7 +19,8 @@ impl DataWindowInfo {
     /// crosshair, whether from the pointer, a linked chart or the host, falling back to the
     /// latest bar with a value.
     /// Uses the chart's time formatter, price precision, visible added series and visible study
-    /// plots, leaving out the volume columns that the volume row shows.
+    /// plots, leaving out the volume columns that the volume row shows, then the lines of the
+    /// price pane's anchored VWAP drawings whose values show in the data window.
     /// Call after [`crate::widget::Chart::show`] so hover and study values describe the current frame.
     pub fn from_chart(chart: &crate::widget::Chart) -> Self {
         let index = chart
@@ -82,6 +83,12 @@ impl DataWindowInfo {
                 .filter(|(id, row)| !chart.is_volume_column(*id, row))
                 .map(|(_, row)| row)
                 .collect();
+            info.studies.extend(
+                chart
+                    .drawing_rows_at(index, |line| line.data_window)
+                    .into_iter()
+                    .flatten(),
+            );
         } else {
             // A chart without bars has no values, as its status line shows none.
             info = info
@@ -222,8 +229,13 @@ pub fn show_data_window(ui: &mut Ui, data: &DataWindowInfo, expanded: bool) -> b
                         for series in &data.series {
                             ui.hint_label(&series.name);
                             ui.label(
-                                RichText::new(series.value.as_deref().unwrap_or("∅"))
-                                    .color(series.color),
+                                RichText::new(
+                                    series
+                                        .value
+                                        .as_deref()
+                                        .unwrap_or(crate::chart::rendering::MISSING_VALUE),
+                                )
+                                .color(series.color),
                             );
                             ui.end_row();
                         }
@@ -356,6 +368,25 @@ fn has_values(data: &DataWindowInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_comparison_value_uses_a_bundled_glyph() {
+        let mut data = DataWindowInfo::new("ABC");
+        data.series
+            .push(DataWindowSeries::new("CMP", egui::Color32::WHITE, None));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                egui_extras::install_image_loaders(ctx);
+                crate::theme::apply_to_egui(ctx, &crate::theme::Theme::default());
+            })
+            .build_ui(|ui| {
+                show_data_window(ui, &data, true);
+            });
+        harness.run();
+        assert!(harness.output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "\u{2013}")
+        }));
+    }
 
     #[test]
     fn instrument_precision_formats_prices_change_and_volume() {

@@ -140,7 +140,9 @@ impl DrawingManager {
     /// their drawn geometry rather than only near a control point. Honors the
     /// active timeframe and group visibility, so hidden drawings are not hit.
     /// After [`Self::render_all`], uses the actual clipped paint geometry, including text and
-    /// data-driven bodies. Before the first paint, falls back to the tool's geometric outline.
+    /// data-driven bodies. Before the first paint, falls back to the tool's geometric outline,
+    /// except for the regression trend, the anchored VWAP and the volume profiles, which are laid
+    /// out from their bars and are hit only on their paint.
     /// Series and studies cover drawings at the pointer positions the chart probes each frame.
     pub fn hit_test(&self, point: Pos2) -> Option<usize> {
         let floor = self
@@ -179,14 +181,21 @@ impl DrawingManager {
                 {
                     return false;
                 }
+                // Tools laid out from their bars keep the clicked price in anchors that only
+                // choose bars, so only their paint is hit.
                 paint.is_some_and(|p| services::hit_test_painted(point, &p.shapes))
-                    || (drawing.tool_type != DrawingToolType::RegressionTrend
-                        && services::hit_test(
-                            point,
-                            std::slice::from_ref(*drawing),
-                            &self.curr_timeframe,
-                        )
-                        .is_some())
+                    || (!matches!(
+                        drawing.tool_type,
+                        DrawingToolType::RegressionTrend
+                            | DrawingToolType::AnchoredVWAP
+                            | DrawingToolType::AnchoredVolumeProfile
+                            | DrawingToolType::FixedRangeVolumeProfile
+                    ) && services::hit_test(
+                        point,
+                        std::slice::from_ref(*drawing),
+                        &self.curr_timeframe,
+                    )
+                    .is_some())
             })
             .map(|d| d.id)
     }
@@ -818,6 +827,78 @@ mod tests {
             assert!(
                 manager.painted.lock().unwrap().is_empty(),
                 "deleted geometry is released"
+            );
+        }
+    }
+
+    /// The anchored VWAP and the volume profiles keep the clicked price in anchors that only
+    /// choose bars. Over bars from 90 to 110 closing at 110, the VWAP is their HLC3, 310 / 3, and
+    /// the profiles end at 110, so after placing them at 112 a click there selects nothing and a
+    /// click on what they paint selects them.
+    #[test]
+    fn bar_laid_out_tools_are_hit_only_on_their_paint() {
+        use crate::widget::test_frames::{chart, frame};
+        use egui::{Context, Event, Modifiers, PointerButton};
+        for tool in [
+            DrawingToolType::AnchoredVWAP,
+            DrawingToolType::AnchoredVolumeProfile,
+            DrawingToolType::FixedRangeVolumeProfile,
+        ] {
+            let ctx = Context::default();
+            let mut chart = chart(&[90.0], &[110.0]);
+            let mut time = 0.0;
+            frame(&ctx, &mut chart, time, vec![]);
+            let map = chart.get_chart_mapping();
+            let mut click = |chart: &mut crate::widget::Chart, pos: Pos2| {
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                for events in [
+                    vec![Event::PointerMoved(pos)],
+                    vec![button(true)],
+                    vec![button(false)],
+                    vec![],
+                ] {
+                    time += 0.5;
+                    frame(&ctx, chart, time, events);
+                }
+            };
+            let placed = Pos2::new(map.index_to_x(90.0), map.price_to_y(112.0));
+            chart.drawings_mut().set_active_tool(Some(tool));
+            click(&mut chart, placed);
+            if tool == DrawingToolType::FixedRangeVolumeProfile {
+                click(
+                    &mut chart,
+                    Pos2::new(map.index_to_x(95.0), map.price_to_y(112.0)),
+                );
+            }
+            let manager = chart.drawings();
+            let [drawing] = manager.drawings.as_slice() else {
+                panic!("{tool:?} is placed once");
+            };
+            let id = drawing.id;
+            let (_, handle) = manager.get_handles(drawing)[0];
+            if tool == DrawingToolType::AnchoredVWAP {
+                assert!(
+                    (handle.y - map.price_to_y(310.0 / 3.0)).abs() < 0.5,
+                    "{handle:?}"
+                );
+            }
+            chart.drawings_mut().deselect();
+            click(&mut chart, placed);
+            assert_eq!(
+                chart.drawings().selected_ids().count(),
+                0,
+                "{tool:?} at its placement"
+            );
+            click(&mut chart, handle + egui::vec2(20.0, 0.0));
+            assert_eq!(
+                chart.drawings().selected_ids().collect::<Vec<_>>(),
+                [id],
+                "{tool:?} on its paint"
             );
         }
     }

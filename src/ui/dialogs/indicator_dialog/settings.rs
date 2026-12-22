@@ -613,8 +613,15 @@ impl IndicatorSettingsDialog {
                                 .iter()
                                 .map(|input| row_shown(input, &self.inputs, &self.text_errors))
                                 .collect();
+                            let active: Vec<_> = self
+                                .inputs
+                                .iter()
+                                .map(|input| input.is_active(&self.inputs))
+                                .collect();
                             FormGrid::new("study_inputs").show(ui, |ui| {
-                                for (input, shown) in self.inputs.iter_mut().zip(shown) {
+                                for ((input, shown), active) in
+                                    self.inputs.iter_mut().zip(shown).zip(active)
+                                {
                                     if study_source
                                         && matches!(
                                             input.id.as_str(),
@@ -649,17 +656,22 @@ impl IndicatorSettingsDialog {
                                         continue;
                                     }
                                     let error = self.text_errors.get(&input.id).map(String::as_str);
-                                    let changed = crate::ui::strategy_report::inputs::show_input(
-                                        ui,
-                                        input,
-                                        if input.id == "source" {
-                                            self.sources.as_slice()
-                                        } else {
-                                            &[]
-                                        },
-                                        zones,
-                                        error,
-                                    );
+                                    let mut changed = false;
+                                    // Greys the whole row, which may span several grid cells.
+                                    ui.add_enabled(active, |ui: &mut egui::Ui| {
+                                        changed = crate::ui::strategy_report::inputs::show_input(
+                                            ui,
+                                            input,
+                                            if input.id == "source" {
+                                                self.sources.as_slice()
+                                            } else {
+                                                &[]
+                                            },
+                                            zones,
+                                            error,
+                                        );
+                                        ui.response()
+                                    });
                                     inputs_changed |= changed;
                                     if changed
                                         && let (
@@ -702,9 +714,16 @@ impl IndicatorSettingsDialog {
                                     input.style && row_shown(input, &self.inputs, &self.text_errors)
                                 })
                                 .collect();
+                            let active: Vec<_> = self
+                                .inputs
+                                .iter()
+                                .map(|input| input.is_active(&self.inputs))
+                                .collect();
                             if shown.contains(&true) {
                                 FormGrid::new("study_style_inputs").show(ui, |ui| {
-                                    for (input, shown) in self.inputs.iter_mut().zip(shown) {
+                                    for ((input, shown), active) in
+                                        self.inputs.iter_mut().zip(shown).zip(active)
+                                    {
                                         if !shown {
                                             continue;
                                         }
@@ -735,18 +754,21 @@ impl IndicatorSettingsDialog {
                                         } else {
                                             let error =
                                                 self.text_errors.get(&input.id).map(String::as_str);
-                                            inputs_changed |=
-                                                crate::ui::strategy_report::inputs::show_input(
-                                                    ui,
-                                                    input,
-                                                    if input.id == "source" {
-                                                        self.sources.as_slice()
-                                                    } else {
-                                                        &[]
-                                                    },
-                                                    zones,
-                                                    error,
-                                                );
+                                            ui.add_enabled(active, |ui: &mut egui::Ui| {
+                                                inputs_changed |=
+                                                    crate::ui::strategy_report::inputs::show_input(
+                                                        ui,
+                                                        input,
+                                                        if input.id == "source" {
+                                                            self.sources.as_slice()
+                                                        } else {
+                                                            &[]
+                                                        },
+                                                        zones,
+                                                        error,
+                                                    );
+                                                ui.response()
+                                            });
                                         }
                                     }
                                 });
@@ -1259,6 +1281,59 @@ mod tests {
         show_preview(&mut dialog, &mut chart, &one, Some("Reset inputs"));
         show_preview(&mut dialog, &mut chart, &[("band_count", Length(3))], None);
         assert_eq!(study(&chart).1, Some(Number(3.0)));
+    }
+
+    /// The Time Price Opportunity study offers Hours and the session inputs that depend on it
+    /// only while each profile covers one trading day, so the open dialog hides them once an
+    /// edit joins days and shows them again with their staged values once profiles cover one
+    /// day. Apply keeps them in either state (#4869).
+    #[test]
+    fn tpo_hours_follow_the_profile_period_in_the_open_dialog() {
+        use crate::studies::TimePriceOpportunity;
+        use InputValue::{Choice, Length};
+
+        let mut study = TimePriceOpportunity::default();
+        study.set_input("hours", Choice(2)).unwrap();
+        let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+        let id = chart.add_indicator(Box::new(study));
+        let rows = |inputs: &[StudyInput]| {
+            ["hours", "session_start"].map(|id| {
+                let input = inputs.iter().find(|input| input.id == id).unwrap();
+                (input.is_shown(inputs), input.value.clone())
+            })
+        };
+        let custom = |shown| {
+            [
+                (shown, Choice(2)),
+                (shown, InputValue::TimeOfDay(chrono::NaiveTime::MIN)),
+            ]
+        };
+        let mut dialog = IndicatorSettingsDialog::default();
+        assert!(dialog.open_for_chart(&chart, id));
+        for (edit, one_day) in [
+            ([("profile_period", Choice(1))], false),
+            ([("profile_period", Choice(0))], true),
+            ([("profile_periods", Length(2))], false),
+        ] {
+            show_preview(&mut dialog, &mut chart, &edit, None);
+            assert_eq!(rows(&dialog.inputs), custom(one_day), "{edit:?}");
+        }
+        // Applied with two-day profiles, then with one-day profiles from a reopened dialog.
+        for (edit, one_day) in [(None, false), (Some(("profile_periods", Length(1))), true)] {
+            let edits: Vec<_> = edit.into_iter().collect();
+            let (_, applied) = show_preview(&mut dialog, &mut chart, &edits, Some("Apply"));
+            let applied = applied.unwrap();
+            chart.user_action(|chart| {
+                let study = chart.indicator_mut(id).unwrap();
+                study
+                    .apply_settings(&applied.inputs, applied.settings)
+                    .unwrap();
+            });
+            let inputs = chart.indicators().next().unwrap().1.inputs();
+            assert_eq!(rows(&inputs), custom(one_day), "applied {one_day}");
+            assert!(dialog.open_for_chart(&chart, id));
+            assert_eq!(rows(&dialog.inputs), custom(one_day), "reopened {one_day}");
+        }
     }
 
     /// Edits add and withdraw the inputs they change in the study's list, even for a study that
@@ -4501,5 +4576,36 @@ mod tests {
                 "the Style tab lists the plots in their order"
             );
         }
+    }
+
+    /// Gaps shows its trail length greyed out with its value while the limit is off, and lets it
+    /// be edited once the limit is switched on.
+    #[test]
+    fn gap_trail_length_is_editable_only_with_its_limit() {
+        use egui::accesskit::Role;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut dialog = IndicatorSettingsDialog::default();
+        let mut chart = crate::widget::test_frames::chart(&[100.0], &[110.0]);
+        let id = chart.add_indicator(Box::new(crate::studies::Gaps::default()));
+        assert!(dialog.open_for_chart(&chart, id));
+        let mut harness = Harness::builder()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .with_size(egui::Vec2::new(1440.0, 900.0))
+            .build_ui(|ui| {
+                dialog.show_preview_for_chart(ui.ctx(), &Theme::dark(), &mut chart);
+            });
+        harness.run();
+        let length = "Max gap trail length (bars)";
+        let field = harness.get_by_role_and_label(Role::SpinButton, length);
+        assert!(field.accesskit_node().is_disabled());
+        assert_eq!(field.value().as_deref(), Some("300"));
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Limit max gap trail length")
+            .click();
+        harness.run();
+        let field = harness.get_by_role_and_label(Role::SpinButton, length);
+        assert!(!field.accesskit_node().is_disabled());
     }
 }
