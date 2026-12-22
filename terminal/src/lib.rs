@@ -50,8 +50,8 @@ pub use services::{ExportContents, ExportFile};
 use egui_charts::data::Datafeed;
 use egui_charts::model::Timeframe;
 use egui_charts::services::{
-    Alerts, Broker, Chats, Marks, Notification, Notifications, Quotes, SettingsStore, Signals,
-    Storage, SymbolSearch,
+    Alerts, Broker, Chats, Marks, Notification, Notifications, PaperAccount, Quotes, SettingsStore,
+    Signals, Storage, SymbolSearch,
 };
 use egui_charts::theme::Theme;
 use egui_charts::ui::Control;
@@ -262,7 +262,25 @@ impl Terminal {
 
     /// Offers `service` in the broker picker as `tile`. Call once per broker.
     pub fn with_broker(mut self, tile: BrokerTile, service: Arc<dyn Broker>) -> Self {
-        self.services.brokers.push((tile, service));
+        self.services
+            .brokers
+            .push((tile, services::Offered::Broker(service)));
+        self
+    }
+
+    /// Offers the paper account `paper` in the broker picker as `tile`, like
+    /// [`with_broker`](Self::with_broker). While it is connected, Account settings in the account
+    /// panel open its leverage and commissions, and Reset account starts it again. A reset to
+    /// another currency or initial capital connects a new account from
+    /// [`PaperAccount::restart_with`] and offers that one in its place. The new account keeps
+    /// the settings, symbol rules, symbol types, expiries, continuous contracts, prices, quotes
+    /// and replay clock of the account it replaces, which is left as it was and is no longer
+    /// connected. Nothing is returned to the host for such a reset, so feed prices to the account
+    /// [`paper_account`](Self::paper_account) returns rather than to `paper`.
+    pub fn with_paper_account(mut self, tile: BrokerTile, paper: Arc<PaperAccount>) -> Self {
+        self.services
+            .brokers
+            .push((tile, services::Offered::Paper(paper)));
         self
     }
 
