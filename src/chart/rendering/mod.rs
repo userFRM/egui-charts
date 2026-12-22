@@ -25,6 +25,9 @@ mod trading_lines;
 pub(crate) mod volume_profile;
 mod watermark;
 
+/// The en dash used for missing table cells is available in the bundled fonts.
+pub(crate) const MISSING_VALUE: &str = "\u{2013}";
+
 // Re-export rendering functions
 pub(crate) use crate::painting::dashed_line::{draw_dashed_line, draw_dashed_polyline};
 pub use alert_levels::render_alert_levels;

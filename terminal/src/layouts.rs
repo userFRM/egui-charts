@@ -306,7 +306,6 @@ impl Terminal {
             return None;
         }
         chart.set_data(SeriesId::MAIN, source.bars(SeriesId::MAIN).to_vec());
-        chart.set_conversion(source.conversion().map(str::to_owned));
         chart.set_study_limit(source.study_limit());
         // A snapshot carries no drawing defaults, so a new slot starts from the
         // terminal's current defaults, not the built-in ones.
@@ -617,7 +616,6 @@ impl Terminal {
             chart.set_study_limit(source.study_limit());
             chart.set_price_targets_visible(source.price_targets_visible());
             chart.set_event_visibility(source.event_visibility().clone());
-            chart.set_conversion(source.conversion().map(str::to_owned));
             // A saved layout carries no drawing defaults, so a reopened layout
             // starts from the terminal's current defaults.
             chart.drawings_mut().tool_defaults = defaults.clone();
@@ -1098,6 +1096,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn opening_a_saved_layout_keeps_each_charts_conversion() {
+        let storage = Arc::new(MemoryStorage::default());
+        let mut terminal = new_terminal(&storage);
+        settle(&mut terminal);
+        layout(
+            &mut terminal,
+            LayoutAction::SelectGrid(ChartLayoutMode::TwoHorizontal),
+        );
+        terminal.activate_slot(0);
+        terminal.chart_mut().set_conversion(Some("EUR".into()));
+        terminal.activate_slot(1);
+        terminal.chart_mut().set_conversion(Some("oz".into()));
+        layout(&mut terminal, LayoutAction::Save);
+
+        terminal.activate_slot(0);
+        terminal.chart_mut().set_conversion(Some("GBP".into()));
+        layout(&mut terminal, LayoutAction::Open("Unnamed".into()));
+        assert_eq!(terminal.charts[0].conversion(), Some("EUR"));
+        assert_eq!(terminal.charts[1].conversion(), Some("oz"));
+
+        drop(terminal);
+        let mut terminal = new_terminal(&storage);
+        settle(&mut terminal);
+        terminal.activate_slot(0);
+        terminal.chart_mut().set_conversion(Some("GBP".into()));
+        layout(&mut terminal, LayoutAction::Open("Unnamed".into()));
+        assert_eq!(terminal.charts[0].conversion(), Some("EUR"));
+        assert_eq!(terminal.charts[1].conversion(), Some("oz"));
     }
 
     /// A saved layout opens at the chart sizes it was saved with, whatever borders were moved
