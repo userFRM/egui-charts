@@ -22,6 +22,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - Options Volume Profile can weight gamma bars and their readouts by session volume instead of open interest. The call and put walls and provider zero-gamma level keep their original source. ([#4848](https://github.com/userFRM/egui-charts/issues/4848))
 
+- `Chart::show_footprint_with` lets callers prepare a footprint from the bars and trades applied for the current draw. ([#5003](https://github.com/userFRM/egui-charts/issues/5003))
+
 - Time charts can show compact per-bar execution volume and delta labels using the footprint colours. Labels update with the forming bar and hide when complete values cannot fit the bar spacing. Both options start disabled in new and saved charts.
 
 - Brokers can report `AccountEvent::Capabilities` before a cash balance is known. A read-only account keeps its working orders visible without offering trading actions.

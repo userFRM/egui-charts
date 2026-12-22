@@ -2997,6 +2997,113 @@ fn prepared_first_live_instant_needs_trade_history_even_on_a_bar_open() {
 }
 
 #[test]
+fn host_footprint_prepares_after_one_feed_drain_and_skips_replay() {
+    use crate::chart::overlays::FootprintConfig;
+    use crate::model::{FootprintStatistic, OrderSide};
+
+    let feed = Arc::new(Script::default());
+    let mut chart = fed(&feed, Some("A"));
+    // Keep the SVG fixture vector-only when icons cannot be embedded as PNG.
+    if cfg!(all(feature = "icons", not(feature = "png-export"))) {
+        chart.config_mut().show_right_axis = false;
+    }
+    let mut frames = Frames::new();
+    frames.run(&mut chart);
+    feed.resolve()
+        .send(Ok(Instrument::new("A").with_tick_size(0.5)));
+    frames.run(&mut chart);
+    feed.page().send(page(vec![], true));
+    frames.run(&mut chart);
+    let start = bars(1)[0].time;
+    let buy = |second, size| {
+        Tick::new(
+            start + TimeDelta::seconds(second),
+            37.5,
+            size,
+            Some(OrderSide::Buy),
+        )
+    };
+    let sink = feed.sink();
+    sink.push_tick(buy(1, 17.0));
+    frames.run(&mut chart);
+    chart.apply_synced_time_scale(120.0, 1.0);
+    let config = FootprintConfig {
+        statistics: true,
+        statistics_rows: vec![FootprintStatistic::Volume],
+        info_box: false,
+        ..Default::default()
+    };
+    // A second layout pass could hide a one-draw lag.
+    frames
+        .ctx
+        .options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let main = SeriesId::MAIN;
+    sink.push_tick(buy(5, 26.0));
+    assert_eq!(chart.bars(main)[0].volume, 17.0);
+    assert_eq!(chart.trades(main).count(), 1);
+    for (count, volume) in [(2, 43.0), (3, 54.0), (1, 7.0)] {
+        let mut prepared = None;
+        let mut calls = 0;
+        let output = frames.ctx.run_ui(Default::default(), |ui| {
+            chart.show_footprint_with(ui, &config, |chart| {
+                calls += 1;
+                assert_eq!(chart.bars(main)[0].volume, volume);
+                assert_eq!(chart.trades(main).count(), count);
+                let clock = chart.bar_clock();
+                let mut flow = Footprint::new(clock.clone(), 0.5, 1).unwrap();
+                for tick in chart.trades(main) {
+                    flow.push(tick).unwrap();
+                }
+                if count == 2 {
+                    sink.push_tick(buy(9, 11.0));
+                } else if count == 3 {
+                    sink.reset_replay(start + TimeDelta::minutes(1));
+                    sink.push_tick(buy(1, 7.0));
+                }
+                prepared.insert(
+                    Footprint::from_bars(clock, 0.5, 1, flow.bars().values().cloned()).unwrap(),
+                )
+            });
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(chart.bars(main)[0].volume, volume);
+        assert_eq!(chart.trades(main).count(), count);
+        if count > 1 {
+            assert!(
+                output.viewport_output[&ViewportId::ROOT]
+                    .repaint_delay
+                    .is_zero()
+            );
+        }
+        let bottom = chart.get_rendered_price_rect().bottom();
+        let label = volume.to_string();
+        assert!(output.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.pos.y >= bottom && t.galley.text() == label
+        )));
+        output.drop_without_applying_deltas();
+
+        // Export these rows even if the feed has queued a later tick or reset.
+        let svg = chart
+            .export_layout_svg(&frames.ctx, &Default::default(), |ui, frozen| {
+                frozen.show_footprint(ui, prepared.as_ref().unwrap(), &config);
+            })
+            .unwrap();
+        assert!(svg.contains(&format!(">{label}</text>")));
+    }
+
+    chart.set_replay_time(Some(start + TimeDelta::minutes(1)));
+    frames
+        .ctx
+        .run_ui(Default::default(), |ui| {
+            chart.show_footprint_with(ui, &config, |_| -> Footprint {
+                panic!("replay must skip live footprint preparation")
+            });
+        })
+        .drop_without_applying_deltas();
+}
+
+#[test]
 fn host_footprint_overrides_prepared_rows_for_one_draw() {
     use crate::chart::overlays::{FootprintConfig, FootprintMode};
     let (feed, mut chart, mut frames) = prepared_chart();
