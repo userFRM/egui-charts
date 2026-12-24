@@ -285,6 +285,9 @@ mod tests {
         until(&ctx, &mut app.chart, "the visitor's history", complete);
         assert_eq!(shown(&app.chart), [B3, B4, B5]);
 
+        // A quote the paper account still holds for a symbol of this name.
+        app.paper.set_bid_ask("ABC", Some(1.0), Some(2.0));
+
         // A second of whole frames later, what is stored is still the synthetic workspace.
         let parked = workspace(&app);
         let later = egui::RawInput {
@@ -301,6 +304,19 @@ mod tests {
         .drop_without_applying_deltas();
         assert_eq!(workspace(&app), parked);
         assert_eq!(app.user_settings().symbol.as_deref(), Some(symbol.as_str()));
+
+        // The data has no bid or ask, so a market order fills at its last close.
+        app.trading.set_service(app.paper.clone());
+        app.trading.display.instant_orders = true;
+        // The first call after connecting requests the symbol's trading rules.
+        for _ in 0..2 {
+            app.trading.poll(&ctx, &mut app.toasts);
+            app.trading
+                .trade("ABC".into(), egui_charts::model::OrderSide::Buy);
+        }
+        app.trading.poll(&ctx, &mut app.toasts);
+        let saved = serde_json::to_value(app.paper.save()).unwrap();
+        assert_eq!(saved["executions"][0]["price"], 100.25, "{saved}");
 
         // What belongs to the synthetic session refuses, and says so.
         app.toggle_replay();

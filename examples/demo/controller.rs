@@ -4659,9 +4659,10 @@ impl DemoApp {
                         .iter()
                         .rfind(|bar| !bar.is_whitespace())
                 {
-                    self.active_paper()
-                        .set_price(self.chart.symbol(), bar.close);
                     // Replay has no historical spread; its close prices both broker and ticket.
+                    let paper = self.active_paper();
+                    paper.set_price(self.chart.symbol(), bar.close);
+                    paper.set_bid_ask(self.chart.symbol(), None, None);
                     self.trading.set_quote(
                         self.chart.symbol(),
                         egui_charts::model::Quote::new(bar.close, bar.close, bar.time),
