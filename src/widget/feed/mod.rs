@@ -971,6 +971,7 @@ impl Chart {
         #[cfg(feature = "drawings")]
         {
             self.drawings.curr_timeframe = timeframe.as_str().into_owned();
+            self.drawings.deselect_off_interval();
         }
         if changed {
             self.pending_from.fill(Some(0));

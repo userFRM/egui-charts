@@ -224,11 +224,11 @@ impl FloatingSelectionToolbar {
             self.colour_drag = false;
         }
         let drawing = chart.drawings().sel_drawing().and_then(|id| {
-            chart
-                .drawings()
-                .drawings
-                .iter()
-                .find(|d| d.id == id && d.visible && d.completed)
+            chart.drawings().drawings.iter().find(|d| {
+                d.id == id
+                    && d.is_visible_on_timeframe(&chart.drawings().curr_timeframe)
+                    && d.completed
+            })
         });
         let Some(drawing) = drawing else {
             self.hide();
@@ -1951,6 +1951,48 @@ mod tests {
         for (drawing, filter) in chart.drawings().drawings.iter().zip(filters) {
             assert_eq!(drawing.timeframe_visibility, filter);
         }
+    }
+
+    /// A drawing the current interval hides takes the toolbar down, and switching to such an
+    /// interval deselects it.
+    #[test]
+    fn interval_hidden_drawing_hides_the_toolbar() {
+        use crate::drawings::TimeframeVisibility;
+        use crate::model::Timeframe;
+        let ctx = egui::Context::default();
+        let mut chart = Chart::new(crate::model::BarData::new());
+        chart.set_timeframe(Timeframe::Day1);
+        let mut line = Drawing::new(7, DrawingToolType::TrendLine);
+        line.completed = true;
+        line.points = vec![Pos2::new(100.0, 100.0), Pos2::new(300.0, 200.0)];
+        line.chart_points = vec![ChartPoint::new(1.0, 105.0), ChartPoint::new(2.0, 106.0)];
+        line.timeframe_visibility = TimeframeVisibility::specific(&["1D"]);
+        chart.drawings_mut().drawings.push(line);
+        chart.drawings_mut().select(7);
+        let mut toolbar = FloatingSelectionToolbar::new();
+        let mut frame = |chart: &mut Chart| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    toolbar.show_and_apply(ui, chart);
+                },
+            )
+            .drop_without_applying_deltas();
+            toolbar.is_visible()
+        };
+        assert!(frame(&mut chart));
+        chart.set_timeframe(Timeframe::Hour1);
+        assert_eq!(chart.drawings().sel_drawing(), None);
+        assert!(!frame(&mut chart));
+        // A host selecting it anyway still gets no toolbar on this interval.
+        chart.drawings_mut().select(7);
+        assert!(!frame(&mut chart));
+        chart.set_timeframe(Timeframe::Day1);
+        chart.drawings_mut().select(7);
+        assert!(frame(&mut chart));
     }
 
     /// Alert availability comes from the drawing and chart, and honours the shared control.

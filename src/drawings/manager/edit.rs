@@ -547,7 +547,7 @@ impl DrawingManager {
             return Err(reason);
         }
         let drawing = &self.drawings[index];
-        if !drawing.selectable || (old.visible && !drawing.visible) {
+        if !drawing.selectable || self.edit_hides(&old, drawing) {
             self.selection.deselect(id);
         }
         self.queue_edit(&old);
@@ -656,7 +656,7 @@ impl DrawingManager {
         // Only once every drawing took the edit, so that a refused one keeps the selection.
         for (index, old) in &before {
             let drawing = &self.drawings[*index];
-            if !drawing.selectable || (old.visible && !drawing.visible) {
+            if !drawing.selectable || self.edit_hides(old, drawing) {
                 self.selection.deselect(old.id);
             }
         }
@@ -701,6 +701,10 @@ impl DrawingManager {
         if let Err(reason) = checked.and_then(|()| self.check_identity(index, &old)) {
             self.drawings[index] = old;
             return Err(reason);
+        }
+        // A linked chart takes an edit made on another chart through here.
+        if self.edit_hides(&old, &self.drawings[index]) {
+            self.selection.deselect(id);
         }
         // Only an applied frame starts the gesture, so a refused first frame leaves nothing for
         // `end_drag_handle` to record.
@@ -929,6 +933,25 @@ impl DrawingManager {
     /// Whether [`Self::set_hidden`] hides every drawing.
     pub fn is_hidden(&self) -> bool {
         self.hidden
+    }
+
+    /// Whether an edit from `old` to `new` hides the drawing, by its own visibility or by its
+    /// interval filter on the current interval.
+    fn edit_hides(&self, old: &Drawing, new: &Drawing) -> bool {
+        let shown = |d: &Drawing| d.is_visible_on_timeframe(&self.curr_timeframe);
+        (old.visible && !new.visible) || (shown(old) && !shown(new))
+    }
+
+    /// Deselects the drawings that the current interval hides, so that the toolbar, Delete and
+    /// the arrow keys do not act on a drawing the chart does not show.
+    pub(crate) fn deselect_off_interval(&mut self) {
+        let shown = self
+            .drawings
+            .iter()
+            .filter(|d| d.timeframe_visibility.is_visible_on(&self.curr_timeframe))
+            .map(|d| d.id)
+            .collect();
+        self.selection.prune(&shown);
     }
 
     /// Hides symbol-wide drawings on this chart only. Off by default. This includes

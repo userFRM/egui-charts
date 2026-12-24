@@ -804,7 +804,7 @@ impl DrawingManager {
             &self
                 .drawings
                 .iter()
-                .filter(|d| d.visible)
+                .filter(|d| d.is_visible_on_timeframe(&self.curr_timeframe))
                 .map(|d| d.id)
                 .collect(),
         );
