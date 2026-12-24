@@ -1394,7 +1394,10 @@ impl Chart {
             } else {
                 self.timeframe = None;
                 #[cfg(feature = "drawings")]
-                self.drawings.curr_timeframe.clear();
+                {
+                    self.drawings.curr_timeframe.clear();
+                    self.drawings.deselect_off_interval();
+                }
             }
             *interval = current;
         }

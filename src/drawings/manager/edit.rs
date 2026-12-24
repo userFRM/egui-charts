@@ -378,7 +378,7 @@ impl DrawingManager {
     }
 
     /// Paste copies three bars to the right with fresh identities and user edits on, selecting
-    /// them as one undoable addition. On a chart with
+    /// those the current interval shows, as one undoable addition. On a chart with
     /// [`local_placement_folder`](super::DrawingManagerOptions::local_placement_folder) set, the
     /// copies go into that chart-only folder, as a placed drawing does.
     /// The caller maps clipboard anchors into this manager's chart coordinates first. Leaves out a
@@ -415,6 +415,7 @@ impl DrawingManager {
             return;
         }
         self.select_drawings(ids.iter().copied());
+        self.deselect_off_interval();
         self.history
             .push_command(crate::drawings::services::DrawingCommand::Snapshot {
                 drawings: Vec::new(),
@@ -547,7 +548,7 @@ impl DrawingManager {
             return Err(reason);
         }
         let drawing = &self.drawings[index];
-        if !drawing.selectable || (old.visible && !drawing.visible) {
+        if !drawing.selectable || self.edit_hides(&old, drawing) {
             self.selection.deselect(id);
         }
         self.queue_edit(&old);
@@ -656,7 +657,7 @@ impl DrawingManager {
         // Only once every drawing took the edit, so that a refused one keeps the selection.
         for (index, old) in &before {
             let drawing = &self.drawings[*index];
-            if !drawing.selectable || (old.visible && !drawing.visible) {
+            if !drawing.selectable || self.edit_hides(old, drawing) {
                 self.selection.deselect(old.id);
             }
         }
@@ -701,6 +702,10 @@ impl DrawingManager {
         if let Err(reason) = checked.and_then(|()| self.check_identity(index, &old)) {
             self.drawings[index] = old;
             return Err(reason);
+        }
+        // A linked chart takes an edit made on another chart through here.
+        if self.edit_hides(&old, &self.drawings[index]) {
+            self.selection.deselect(id);
         }
         // Only an applied frame starts the gesture, so a refused first frame leaves nothing for
         // `end_drag_handle` to record.
@@ -929,6 +934,25 @@ impl DrawingManager {
     /// Whether [`Self::set_hidden`] hides every drawing.
     pub fn is_hidden(&self) -> bool {
         self.hidden
+    }
+
+    /// Whether an edit from `old` to `new` hides the drawing, by its own visibility or by its
+    /// interval filter on the current interval.
+    fn edit_hides(&self, old: &Drawing, new: &Drawing) -> bool {
+        let shown = |d: &Drawing| d.is_visible_on_timeframe(&self.curr_timeframe);
+        (old.visible && !new.visible) || (shown(old) && !shown(new))
+    }
+
+    /// Deselects the drawings that the current interval hides, so that the toolbar, Delete and
+    /// the arrow keys do not act on a drawing the chart does not show.
+    pub(crate) fn deselect_off_interval(&mut self) {
+        let shown = self
+            .drawings
+            .iter()
+            .filter(|d| d.timeframe_visibility.is_visible_on(&self.curr_timeframe))
+            .map(|d| d.id)
+            .collect();
+        self.selection.prune(&shown);
     }
 
     /// Hides symbol-wide drawings on this chart only. Off by default. This includes
@@ -1273,6 +1297,33 @@ mod tests {
 
     fn folders(manager: &DrawingManager) -> Vec<Vec<String>> {
         manager.drawings.iter().map(|d| d.folder.clone()).collect()
+    }
+
+    /// A copy or a new drawing that its interval filter hides on this chart is added unselected.
+    #[test]
+    fn drawings_added_off_their_interval_are_not_selected() {
+        use crate::drawings::TimeframeVisibility;
+        for (interval, selected) in [("1D", 1), ("1h", 0)] {
+            let mut line = Drawing::new(0, DrawingToolType::TrendLine);
+            line.points = vec![egui::Pos2::ZERO, egui::Pos2::new(50.0, 50.0)];
+            line.chart_points = vec![ChartPoint::new(1.0, 1.0), ChartPoint::new(2.0, 2.0)];
+            line.timeframe_visibility = TimeframeVisibility::specific(&["1D"]);
+            let mut pasted = DrawingManager::new();
+            pasted.curr_timeframe = interval.into();
+            pasted.paste_drawings(&[line.clone()]);
+            let mut placed = DrawingManager::new();
+            placed.curr_timeframe = interval.into();
+            placed.curr_drawing = Some(line);
+            placed.complete_curr_drawing();
+            for (manager, how) in [(pasted, "pasted"), (placed, "placed")] {
+                assert_eq!(manager.drawings.len(), 1, "{how} on {interval}");
+                assert_eq!(
+                    manager.selected_ids().count(),
+                    selected,
+                    "{how} on {interval}"
+                );
+            }
+        }
     }
 
     /// Group hiding keeps own visibility, also for newly added drawings (#3152).

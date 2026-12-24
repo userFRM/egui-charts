@@ -1397,6 +1397,8 @@ impl DrawingManager {
             let id = drawing.id;
             self.drawings.push(drawing);
             self.select(id);
+            // A saved tool default can hold an interval filter.
+            self.deselect_off_interval();
             self.queue(DrawingSyncAction::SaveDrawing(id));
             self.report(id, DrawingEventKind::Created);
             if !self.stay_in_drawing_mode {

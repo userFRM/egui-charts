@@ -801,12 +801,13 @@ mod tests {
         }
     }
 
-    /// Drawings hidden by Ctrl+Alt+H or by undoing a show are deselected, so Delete and the
-    /// arrows leave them alone.
+    /// Drawings hidden by Ctrl+Alt+H, by undoing a show or by their interval filter are
+    /// deselected, so Delete and the arrows leave them alone.
     #[cfg(feature = "drawings")]
     #[test]
     fn hidden_drawings_ignore_delete_and_arrow_keys() {
-        use crate::drawings::{ChartPoint, Drawing, DrawingToolType};
+        use crate::drawings::{ChartPoint, Drawing, DrawingToolType, TimeframeVisibility};
+        use crate::model::Timeframe;
         use crate::widget::test_frames::frame;
         let ctx = Context::default();
         let mut chart = chart(&[10.0], &[20.0]);
@@ -838,6 +839,64 @@ mod tests {
         let delete = press(Key::Delete, Modifiers::NONE);
         frame(&ctx, &mut chart, 5.0, vec![delete]);
         assert_eq!(chart.drawings().drawings.len(), 1);
+        // An interval filter deselects too: on an interval change, a filter edit, one copied from a
+        // linked chart, an undo or a redo.
+        for hide_by in ["interval", "filter", "linked edit", "undo", "redo"] {
+            let ctx = Context::default();
+            let mut chart = self::chart(&[10.0], &[20.0]);
+            chart.set_timeframe(Timeframe::Day1);
+            chart.drawings_mut().drawings.push(drawing.clone());
+            chart.drawings_mut().select(7);
+            frame(&ctx, &mut chart, 0.0, vec![]);
+            let daily = TimeframeVisibility::specific(&["1D"]);
+            match hide_by {
+                "interval" => {
+                    chart.drawings_mut().drawings[0].timeframe_visibility = daily;
+                    chart.set_timeframe(Timeframe::Hour1);
+                }
+                "filter" => {
+                    chart.set_timeframe(Timeframe::Hour1);
+                    let edit = |d: &mut Drawing| d.timeframe_visibility = daily.clone();
+                    assert!(chart.drawings_mut().edit_drawing(7, edit).is_ok());
+                }
+                "linked edit" => {
+                    chart.set_timeframe(Timeframe::Hour1);
+                    let edit = |d: &mut Drawing| d.timeframe_visibility = daily.clone();
+                    assert!(chart.drawings_mut().drag_edit_drawing(7, edit).is_ok());
+                    chart.drawings_mut().end_drag_handle();
+                }
+                // Back to a chart whose interval was never set.
+                "undo" => {
+                    chart = self::chart(&[10.0], &[20.0]);
+                    chart.drawings_mut().drawings.push(drawing.clone());
+                    chart.drawings_mut().drawings[0].timeframe_visibility = daily;
+                    chart.user_action(|chart| chart.set_timeframe(Timeframe::Day1));
+                    chart.drawings_mut().select(7);
+                    assert!(chart.undo());
+                }
+                _ => {
+                    chart.set_timeframe(Timeframe::Hour1);
+                    let edit = |d: &mut Drawing| d.timeframe_visibility = daily.clone();
+                    assert!(chart.drawings_mut().edit_drawings(&[7], edit).is_ok());
+                    assert_eq!(chart.drawings().sel_drawing(), None, "group edit");
+                    assert!(chart.drawings_mut().undo());
+                    chart.drawings_mut().select(7);
+                    assert!(chart.drawings_mut().redo());
+                }
+            }
+            assert_eq!(chart.drawings().sel_drawing(), None, "{hide_by}");
+            for (i, key) in [Key::Delete, Key::ArrowRight].into_iter().enumerate() {
+                frame(
+                    &ctx,
+                    &mut chart,
+                    1.0 + i as f64,
+                    vec![press(key, Modifiers::NONE)],
+                );
+            }
+            let drawings = &chart.drawings().drawings;
+            assert_eq!(drawings.len(), 1, "{hide_by}");
+            assert_eq!(drawings[0].chart_points, drawing.chart_points, "{hide_by}");
+        }
     }
 
     /// Delete removes editable selected drawings, keeps protected drawings silently and reports
