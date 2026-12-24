@@ -840,8 +840,8 @@ mod tests {
         frame(&ctx, &mut chart, 5.0, vec![delete]);
         assert_eq!(chart.drawings().drawings.len(), 1);
         // An interval filter deselects too: on an interval change, a filter edit, one copied from a
-        // linked chart, or a redo.
-        for hide_by in ["interval", "filter", "linked edit", "redo"] {
+        // linked chart, an undo or a redo.
+        for hide_by in ["interval", "filter", "linked edit", "undo", "redo"] {
             let ctx = Context::default();
             let mut chart = self::chart(&[10.0], &[20.0]);
             chart.set_timeframe(Timeframe::Day1);
@@ -864,6 +864,15 @@ mod tests {
                     let edit = |d: &mut Drawing| d.timeframe_visibility = daily.clone();
                     assert!(chart.drawings_mut().drag_edit_drawing(7, edit).is_ok());
                     chart.drawings_mut().end_drag_handle();
+                }
+                // Back to a chart whose interval was never set.
+                "undo" => {
+                    chart = self::chart(&[10.0], &[20.0]);
+                    chart.drawings_mut().drawings.push(drawing.clone());
+                    chart.drawings_mut().drawings[0].timeframe_visibility = daily;
+                    chart.user_action(|chart| chart.set_timeframe(Timeframe::Day1));
+                    chart.drawings_mut().select(7);
+                    assert!(chart.undo());
                 }
                 _ => {
                     chart.set_timeframe(Timeframe::Hour1);

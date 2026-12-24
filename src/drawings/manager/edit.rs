@@ -378,7 +378,7 @@ impl DrawingManager {
     }
 
     /// Paste copies three bars to the right with fresh identities and user edits on, selecting
-    /// them as one undoable addition. On a chart with
+    /// those the current interval shows, as one undoable addition. On a chart with
     /// [`local_placement_folder`](super::DrawingManagerOptions::local_placement_folder) set, the
     /// copies go into that chart-only folder, as a placed drawing does.
     /// The caller maps clipboard anchors into this manager's chart coordinates first. Leaves out a
@@ -415,6 +415,7 @@ impl DrawingManager {
             return;
         }
         self.select_drawings(ids.iter().copied());
+        self.deselect_off_interval();
         self.history
             .push_command(crate::drawings::services::DrawingCommand::Snapshot {
                 drawings: Vec::new(),
@@ -1296,6 +1297,33 @@ mod tests {
 
     fn folders(manager: &DrawingManager) -> Vec<Vec<String>> {
         manager.drawings.iter().map(|d| d.folder.clone()).collect()
+    }
+
+    /// A copy or a new drawing that its interval filter hides on this chart is added unselected.
+    #[test]
+    fn drawings_added_off_their_interval_are_not_selected() {
+        use crate::drawings::TimeframeVisibility;
+        for (interval, selected) in [("1D", 1), ("1h", 0)] {
+            let mut line = Drawing::new(0, DrawingToolType::TrendLine);
+            line.points = vec![egui::Pos2::ZERO, egui::Pos2::new(50.0, 50.0)];
+            line.chart_points = vec![ChartPoint::new(1.0, 1.0), ChartPoint::new(2.0, 2.0)];
+            line.timeframe_visibility = TimeframeVisibility::specific(&["1D"]);
+            let mut pasted = DrawingManager::new();
+            pasted.curr_timeframe = interval.into();
+            pasted.paste_drawings(&[line.clone()]);
+            let mut placed = DrawingManager::new();
+            placed.curr_timeframe = interval.into();
+            placed.curr_drawing = Some(line);
+            placed.complete_curr_drawing();
+            for (manager, how) in [(pasted, "pasted"), (placed, "placed")] {
+                assert_eq!(manager.drawings.len(), 1, "{how} on {interval}");
+                assert_eq!(
+                    manager.selected_ids().count(),
+                    selected,
+                    "{how} on {interval}"
+                );
+            }
+        }
     }
 
     /// Group hiding keeps own visibility, also for newly added drawings (#3152).

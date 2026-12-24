@@ -40,12 +40,12 @@ impl Chart {
 
     /// Paste drawing clipboard text as one undoable addition, with new identities and a
     /// three-bar offset. Copies belong to this chart's symbol; timestamps and study panes are
-    /// mapped against this chart. Selects the copies. Before changing any drawing, rejects text
-    /// that is not drawing clipboard text ([`LoadError::NotClipboard`]), invalid data or a
-    /// version from a newer release, drawings that could not all be read ([`LoadError::Skipped`])
-    /// and a chart without the history to place them ([`LoadError::NeedsHistory`]). The host
-    /// handles the system clipboard and forwards its paste event here. Copies of a disabled
-    /// tool, and copies that saving would refuse, are left out.
+    /// mapped against this chart. Selects the copies that the current interval shows. Before
+    /// changing any drawing, rejects text that is not drawing clipboard text
+    /// ([`LoadError::NotClipboard`]), invalid data or a version from a newer release, drawings that
+    /// could not all be read ([`LoadError::Skipped`]) and a chart without the history to place them
+    /// ([`LoadError::NeedsHistory`]). The host handles the system clipboard and forwards its paste
+    /// event here. Copies of a disabled tool, and copies that saving would refuse, are left out.
     pub fn paste_drawings(&mut self, text: &str) -> Result<(), LoadError> {
         let json = text.strip_prefix(PREFIX).ok_or(LoadError::NotClipboard)?;
         let (storage, skipped) = DrawingStorage::from_json(json)?;
