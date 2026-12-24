@@ -251,6 +251,7 @@ impl super::DemoApp {
                 if let Some(quote) = self.live.market_quote(spec.symbol, self.live.now()) {
                     self.paper
                         .set_price(spec.symbol, quote.extended.map_or(quote.last, |q| q.last));
+                    self.paper.set_bid_ask(spec.symbol, quote.bid, quote.ask);
                 }
             }
         }
@@ -2127,6 +2128,77 @@ mod tests {
         demo_frame(&mut app, &ctx, vec![]);
         let (_, moved) = working(&app);
         near(moved, trigger - s * 10.0 * tick, tick);
+    }
+
+    /// Market orders from the ticket fill at the ask and the bid it shows, and during replay at
+    /// the replay price.
+    #[test]
+    fn market_orders_from_the_ticket_fill_at_the_shown_bid_and_ask() {
+        use egui_charts::model::{OrderRequest, OrderSide, OrderType};
+        let ctx = egui::Context::default();
+        let now = "2026-10-23T15:00:00Z".parse().unwrap();
+        let mut app = super::super::DemoApp::new_at(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            now,
+            true,
+        );
+        app.switch_symbol("TOKENA");
+        app.trading.set_service(app.paper.clone());
+        app.trading.display.instant_orders = true;
+        // Sends a market order from the ticket; returns the ticket's texts and the fill's price.
+        let fill = |app: &mut super::super::DemoApp, side| {
+            app.trading
+                .open_ticket(OrderRequest::new("TOKENA", side, 1.0, OrderType::Market));
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = demo_frame(app, &ctx, vec![]);
+            }
+            let point = texts
+                .iter()
+                .find(|(text, _)| text.contains("TOKENA MKT"))
+                .expect("the market order submit button")
+                .1
+                .center();
+            let click = [true, false].map(|pressed| egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            demo_frame(app, &ctx, vec![egui::Event::PointerMoved(point)]);
+            demo_frame(app, &ctx, click.to_vec());
+            demo_frame(app, &ctx, vec![]);
+            let saved = serde_json::to_value(app.active_paper().save()).unwrap();
+            let execution = saved["executions"].as_array().unwrap().last().unwrap();
+            assert_eq!(execution["side"], format!("{side:?}"), "{saved}");
+            (texts, execution["price"].as_f64().unwrap())
+        };
+        // The first frames load the chart, whose feed then has a book.
+        for _ in 0..3 {
+            demo_frame(&mut app, &ctx, vec![]);
+        }
+        let quote = app.live.quote(now).unwrap();
+        let (bid, ask) = (quote.bid.unwrap(), quote.ask.unwrap());
+        assert!(bid < quote.last && quote.last < ask, "{quote:?}");
+        for (side, price) in [(OrderSide::Buy, ask), (OrderSide::Sell, bid)] {
+            let (texts, filled) = fill(&mut app, side);
+            assert_eq!(filled, price, "{side:?}");
+            let shown = format!("{price:.2}");
+            assert!(
+                texts.iter().any(|(text, _)| text.replace(',', "") == shown),
+                "the ticket shows {shown}: {texts:?}"
+            );
+        }
+        app.start_replay();
+        let close = app
+            .chart
+            .bars(egui_charts::widget::SeriesId::MAIN)
+            .last()
+            .unwrap()
+            .close;
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            assert_eq!(fill(&mut app, side).1, close, "replay {side:?}");
+        }
     }
 
     #[test]
