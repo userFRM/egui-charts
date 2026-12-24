@@ -15,7 +15,9 @@ use egui_charts::ui::dialogs::{
     KeyboardShortcutsDialog, SeriesContextMenuAction, StudyContextMenuAction,
 };
 use egui_charts::ui::drawing_toolbar::DrawingToolbarAction;
-use egui_charts::ui::study_editor::{Diagnostic, Severity, StudyEditor, StudyEditorAction};
+use egui_charts::ui::study_editor::{
+    Completion, Diagnostic, Severity, StudyEditor, StudyEditorAction,
+};
 use egui_charts::ui::top_toolbar::components::indicator_dialog::{
     IndicatorDialog, IndicatorDialogAction, IndicatorPreferences, IndicatorSettingsDialog,
     StudyEdit,
@@ -25,9 +27,10 @@ use egui_charts::ui::top_toolbar::{SettingsDialog, SymbolSearchDialog, TopToolba
 use egui_charts::ui::widget_bar::{RightBarIcon, WidgetBarAction};
 use egui_charts::widget::settings::ChartSettingsState;
 use egui_charts::widget::{Chart, ChartElementId, ChartEvent, PointerTarget, SeriesId};
-use egui_charts_scripting::Script;
+use egui_charts_scripting::{Reference, Script};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 pub(super) struct State {
     pub(super) indicators: IndicatorDialog,
@@ -437,6 +440,17 @@ impl Terminal {
         self.studies.script_open = true;
         self.studies.script_editor.get_or_insert_with(|| {
             let mut editor = StudyEditor::new().with_apply_only();
+            // The studies Apply compiles against, so none it would refuse as unknown is offered.
+            let reference = Reference::new(&IndicatorFactory::new());
+            editor.set_completer(Arc::new(move |text: &str, cursor: usize| {
+                let entries = reference.complete(text, cursor).into_iter();
+                entries
+                    .map(|entry| {
+                        let detail = format!("{}: {}", entry.signature, entry.summary);
+                        Completion::new(&entry.name, &entry.name, detail)
+                    })
+                    .collect()
+            }));
             editor.open_document(
                 "Scripted Volume Delta",
                 r#"plot("Delta", study("Volume Delta", lower_interval = "1min"));"#,
@@ -1227,6 +1241,63 @@ mod tests {
     }
 
     #[test]
+    fn script_editor_completes_keywords_locals_and_plot_options() {
+        use egui::{Key, Modifiers};
+
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("AAPL");
+            test_support::frame_with(&mut terminal, SIZE, vec![], |input| {
+                input.system_theme = Some(theme);
+            });
+            for _ in 0..4 {
+                frame(&mut terminal, SIZE, vec![]);
+            }
+            assert_eq!(terminal.theme.dark, theme == egui::Theme::Dark);
+            terminal.run(Action::TopToolbar(TopToolbarAction::OpenQuickSearch));
+            let events = vec![Event::Text("Script editor".to_owned())];
+            frame(&mut terminal, SIZE, events);
+            let enter = test_support::key(Key::Enter, Modifiers::NONE);
+            frame(&mut terminal, SIZE, vec![enter]);
+
+            for (typed, label, detail, completed) in [
+                ("le", "let", "let: Declare a local variable.", "let"),
+                (
+                    "let zz_local = close; plot(\"x\", zz_lo",
+                    "zz_local",
+                    "let zz_local: Local variable declared before the cursor.",
+                    "let zz_local = close; plot(\"x\", zz_local",
+                ),
+                (
+                    "plot(\"x\", close, co",
+                    "color",
+                    "color = COLOR:",
+                    "plot(\"x\", close, color",
+                ),
+            ] {
+                let editor = terminal.studies.script_editor.as_mut().unwrap();
+                editor.open_document("Completion", "// text");
+                let text = (0..6)
+                    .find_map(|_| frame(&mut terminal, SIZE, vec![]).painted_text_at("// text"))
+                    .expect("the editor shows its document");
+                click(&mut terminal, SIZE, text);
+                let select_all = test_support::key(Key::A, Modifiers::COMMAND);
+                frame(&mut terminal, SIZE, vec![select_all]);
+                frame(&mut terminal, SIZE, vec![Event::Text(typed.to_owned())]);
+                let screen = frame(&mut terminal, SIZE, vec![]);
+                assert!(screen.painted_text_at(label).is_some(), "{typed}");
+                assert!(
+                    screen.painted_texts().any(|text| text.starts_with(detail)),
+                    "{typed}"
+                );
+                let tab = test_support::key(Key::Tab, Modifiers::NONE);
+                frame(&mut terminal, SIZE, vec![tab]);
+                let editor = terminal.studies.script_editor.as_ref().unwrap();
+                assert_eq!(editor.text(), completed);
+            }
+        }
+    }
+
+    #[test]
     fn script_editor_replaces_the_same_title_as_one_undoable_edit() {
         let title = "Session average";
         let mut terminal = terminal();
@@ -1708,8 +1779,6 @@ mod tests {
         main.push_tick(Tick::new(at(80), 11.0, 1.0, Some(OrderSide::Sell)));
         wait_for(&mut terminal, &[2.0, 4.0], &[2.0, 5.0]);
     }
-
-    use std::sync::Arc;
 
     fn terminal() -> Terminal {
         let mut terminal = Terminal::new(Arc::new(TestFeed)).with_symbol("AAPL");
