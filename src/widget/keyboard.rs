@@ -878,6 +878,7 @@ mod tests {
                     chart.set_timeframe(Timeframe::Hour1);
                     let edit = |d: &mut Drawing| d.timeframe_visibility = daily.clone();
                     assert!(chart.drawings_mut().edit_drawings(&[7], edit).is_ok());
+                    assert_eq!(chart.drawings().sel_drawing(), None, "group edit");
                     assert!(chart.drawings_mut().undo());
                     chart.drawings_mut().select(7);
                     assert!(chart.drawings_mut().redo());
