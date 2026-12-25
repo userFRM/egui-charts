@@ -14,6 +14,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - Layout storage can now copy host-owned data from the original layout name when writing a renamed layout. Existing stores keep their save behavior; revision checks still apply to the destination and deleting the source still waits for sharing.
 
+- Hosts can use `CustomIndicator::with_layout_version` to identify a native calculation across catalogue rebuilds and restarts. Change the version when the calculation changes. ([#4675](https://github.com/userFRM/egui-charts/issues/4675))
+
 - `Chart::next_separate_series_scale` returns the first labelled price scale available for a new series, accounting for scales reserved by the primary axis, existing series and shared studies. ([#4669](https://github.com/userFRM/egui-charts/issues/4669))
 
 - Hosts can use `Chart::set_historical_option_chain` to seek a locked Options Volume Profile without replacing the study or moving another chart that shares its snapshot. ([#4846](https://github.com/userFRM/egui-charts/issues/4846))
@@ -53,6 +55,8 @@ All notable changes to this project are documented in this file. The format is b
 - The terminal's date range buttons, 1D through All, keep the chart's configured right margin after the newest bar instead of leaving half an empty slot. ([#4803](https://github.com/userFRM/egui-charts/issues/4803))
 
 - Long and short position drawings placed on the forming bar mark their open P&L at that bar's latest close on every update, instead of reading zero until the next bar opens. The entry bar's earlier range still cannot close the position.
+
+- Layouts can reopen an edited script from its saved source through `IndicatorFactory::create_defined`. Saving now refuses a native closure without a definition or version if it did not come from the current factory registration. ([#4675](https://github.com/userFRM/egui-charts/issues/4675))
 
 - The strategy tester rejects price-fraction slippage of 1 or more without replacing the previous settings. Backtests restored with an invalid fraction report the error instead of filling at zero or negative prices. ([#4725](https://github.com/userFRM/egui-charts/issues/4725))
 

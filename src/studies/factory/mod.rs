@@ -560,6 +560,15 @@ impl IndicatorFactory {
         }
         self.defaults.remove(&name);
         self.hosts.insert(name.clone());
+        #[cfg(feature = "ui")]
+        let constructor = {
+            let registration = std::sync::Arc::new(());
+            move || {
+                let mut study = constructor();
+                ConfiguredStudy::mark_registration(study.as_mut(), &registration);
+                study
+            }
+        };
         self.constructors
             .insert(name, (Some(category), Box::new(constructor)));
         true
@@ -703,7 +712,7 @@ impl IndicatorFactory {
 
     /// A factory that resolves only `name`, as a study the host registered, to copies of
     /// `study`, so that a saved template rebuilds that exact study.
-    #[cfg(feature = "alert-engine")]
+    #[cfg(any(feature = "alert-engine", feature = "ui"))]
     pub(crate) fn only(name: &str, study: Box<dyn Indicator>) -> Self {
         let study = std::sync::Mutex::new(study);
         let mut factory = Self {

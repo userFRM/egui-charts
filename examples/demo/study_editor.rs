@@ -23,7 +23,7 @@ use std::sync::Arc;
 const TITLE: &str = "Sample close difference";
 /// A sample study the demo offers as premium, to show the browser's Premium section.
 const PREMIUM_TITLE: &str = "Sample premium close difference";
-const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts showing a script of the same title keep the version they run until they are opened again. An alert keeps the version of the script it was created with. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
+const GUIDE: &str = "Scripts are Rhai with declarations for inputs, plots and study calls; Examples opens the bundled ones. alert(\"name\", condition) declares an alert condition: after Apply, Add alert offers it as a condition of the study, and alert(\"name\", condition, \"message\") gives it the message the alert dialog fills in when it is chosen. raise_alert(message) raises one more condition with a message built from the bar's values, as \"Close \" + close, which the alert delivers. plot(..., color = EXPR) colours a plot per bar with rgb(r, g, b), rgba(r, g, b, alpha), \"#RRGGBB\" or a color input, and the colour set in the study's settings paints the bars where EXPR is na; style = \"bar_color\" or \"background_color\" paints the price bars or the background; label, segment, zone and marker draw on the chart in the colour of the plot they name. Apply checks the script on the active chart's bars, then adds it to the chart and saves it locally; Profile lines takes effect at the next Apply. Other charts keep their applied version. Layouts and alerts keep the script they were saved with. A script that places orders is a strategy: Apply saves it and selects it in the strategy tester, where Run backtests it.";
 
 pub(super) struct SampleStudyEditor {
     pub open: bool,
@@ -114,7 +114,7 @@ impl SampleStudyEditor {
                 Box::new(script.study())
             });
         }
-        // Alerts rebuild a script from the text they were created with, not the title's latest version.
+        // Alerts and layouts can rebuild the script from the text they saved.
         factory.set_definitions(egui_charts_scripting::defined_study);
         factory
     }
@@ -175,6 +175,8 @@ impl SampleStudyEditor {
 /// The native sample: the close less the close a number of bars before, 10 by default.
 fn sample(title: &str, color: egui::Color32) -> CustomIndicator {
     CustomIndicator::new(title, |bars| difference(bars, 10))
+        // Saving a script rebuilds the catalogue, but leaves this calculation unchanged.
+        .with_layout_version(1)
         .with_overlay(false)
         .with_color(color)
         .with_inputs(
@@ -976,6 +978,20 @@ mod tests {
                 .iter()
                 .any(|(text, _)| *text == coloured)
         );
+        // Save changed the catalogue, but the workspace still holds the applied script.
+        app.capture_layout().unwrap();
+        assert_eq!(values(&app.chart, id), [None, Some(-3.0), Some(-5.0)]);
+
+        // Apply the saved text before checkpointing the workspace. Keep a non-default input.
+        click(&mut app, &ctx, "Apply");
+        calculated(&mut app, &ctx);
+        let id = study_id(&app.chart, "Close difference");
+        assert_eq!(values(&app.chart, id), [None, Some(3.0), Some(5.0)]);
+        app.chart
+            .indicator_mut(id)
+            .unwrap()
+            .set_input("lookback", InputValue::Length(2))
+            .unwrap();
         // The restarted application has storage: its first-visit choice is already answered.
         let answered = super::super::owndata::store::Saved {
             asked: true,
@@ -1009,7 +1025,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let saved_version = ("Lookback bars".to_owned(), InputValue::Length(1));
+        let saved_version = ("Lookback bars".to_owned(), InputValue::Length(2));
         assert_eq!(
             restored_study(&restored),
             std::slice::from_ref(&saved_version)
@@ -1017,9 +1033,25 @@ mod tests {
         restored.paste_drawing_text(&app.chart.copy_indicator(id).unwrap());
         assert_eq!(restored_study(&restored).len(), 2);
         restored.load_study_template(&app.chart.study_template_set());
-        assert_eq!(restored_study(&restored), [saved_version]);
-        // A layout saved before those edits opens too.
+        assert_eq!(
+            restored_study(&restored),
+            std::slice::from_ref(&saved_version)
+        );
+        // The named layout still runs the earlier script despite the newer saved document.
         assert!(restored.restore_layout("Before the edits".into(), layout, Ok(Vec::new())));
+        assert_eq!(
+            restored_study(&restored),
+            [("Bars back".to_owned(), InputValue::Length(1))]
+        );
+
+        // Keep the restored chart's feed from replacing the three test bars.
+        restored.chart.set_feed_paused(true);
+        restored
+            .chart
+            .set_data(SeriesId::MAIN, minute_bars([100.0, 103.0, 108.0]));
+        calculated(&mut restored, &ctx);
+        let id = study_id(&restored.chart, "Close difference");
+        assert_eq!(values(&restored.chart, id), [None, Some(-3.0), Some(-5.0)]);
 
         // A template saved on 9e84e7444 keeps the Offset of a script that discovers histories.
         let (source, saved) = (

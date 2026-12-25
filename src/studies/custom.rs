@@ -432,6 +432,12 @@ pub struct CustomIndicator {
     flow_revisions: Vec<(crate::data::OrderFlowInput, u64)>,
     /// The text a host rebuilds this study from; see [`with_definition`](Self::with_definition).
     definition: Option<Arc<str>>,
+    // Shared by creations and clones from one host registration. Unlike a definition this
+    // cannot identify a closure across processes and is never written into a layout.
+    #[cfg(feature = "ui")]
+    pub(crate) registration: Option<Arc<()>>,
+    #[cfg(feature = "ui")]
+    pub(crate) layout_version: Option<u64>,
 }
 
 impl std::fmt::Debug for CustomIndicator {
@@ -484,6 +490,10 @@ impl CustomIndicator {
             chart_clock: None,
             flow_revisions: Vec::new(),
             definition: None,
+            #[cfg(feature = "ui")]
+            registration: None,
+            #[cfg(feature = "ui")]
+            layout_version: None,
         }
     }
 
@@ -700,9 +710,18 @@ impl CustomIndicator {
         self
     }
 
-    /// Set the text a host rebuilds this study from, such as the source of the script that
-    /// defines it, which [`Indicator::definition`] reports and alerts save with the study. The
-    /// host rebuilds it with the constructor it passes to `IndicatorFactory::set_definitions`.
+    /// Identify a native calculation across factory rebuilds and application restarts.
+    /// Increment the version when the calculation under this name changes. Layouts compare
+    /// this version only when no [`definition`](Indicator::definition) is supplied.
+    #[cfg(feature = "ui")]
+    pub fn with_layout_version(mut self, version: u64) -> Self {
+        self.layout_version = Some(version);
+        self
+    }
+
+    /// Set the text [`Indicator::definition`] reports, such as script source. Layouts and
+    /// alerts can rebuild the saved study from this text with the constructor the host
+    /// passes to `IndicatorFactory::set_definitions`.
     pub fn with_definition(mut self, definition: impl Into<Arc<str>>) -> Self {
         self.definition = Some(definition.into());
         self
