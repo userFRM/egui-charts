@@ -281,8 +281,9 @@ impl Chart {
     /// that each study can be built again, so that custom studies it registers are accepted.
     ///
     /// Layouts store [`Indicator::definition`] (including script source) or a native
-    /// [`CustomIndicator::with_layout_version`] and refuse a mismatch on open. Without
-    /// either, a custom closure must come from this registration to save. The host must
+    /// [`CustomIndicator::with_layout_version`]. A changed or missing definition must be
+    /// recoverable through [`IndicatorFactory::create_defined`]. Without either identifier,
+    /// a custom closure must come from this registration to save. The host must
     /// then keep that name's calculation stable between launches.
     pub fn snapshot_with(&self, factory: &IndicatorFactory) -> Result<ChartSnapshot, SaveError> {
         if self
@@ -526,7 +527,8 @@ impl Chart {
 
     /// Shows what `snapshot` captured like [`restore`](Self::restore), building the studies
     /// through `factory`, so that studies it registers are restored with their inputs, styles
-    /// and source links.
+    /// and source links. When the registered study no longer matches a saved definition,
+    /// [`IndicatorFactory::create_defined`] must rebuild that version before the chart changes.
     pub fn restore_with(
         &mut self,
         snapshot: &ChartSnapshot,
@@ -941,10 +943,19 @@ fn check(
         .iter()
         .enumerate()
         .map(|(index, saved)| {
-            let study = saved
-                .study
-                .create_with(factory)
-                .map_err(|error| RestoreError::Study { index, error })?;
+            let mut study = saved.study.create_with(factory);
+            // An edit can change the inputs as well as the formula. Apply the saved template
+            // to the original script even when the current catalogue refused its inputs.
+            if let Some(SavedCalculation::Definition(text)) = &saved.calculation
+                && !study
+                    .as_ref()
+                    .is_ok_and(|current| current.definition() == Some(text.as_str()))
+                && let Some(original) = factory.create_defined(&saved.study.name, text)
+            {
+                let single = IndicatorFactory::only(&saved.study.name, original);
+                study = saved.study.create_with(&single);
+            }
+            let study = study.map_err(|error| RestoreError::Study { index, error })?;
             if saved.calculation.is_some()
                 && saved.calculation != SavedCalculation::capture(study.as_ref())
             {
@@ -1360,6 +1371,10 @@ mod tests {
         assert_eq!(fresh.symbol(), "KEEP");
         assert!(chart.snapshot_with(&factory).is_err());
 
+        factory.set_definitions(move |_, _, _| Some(study("plot(-2)")));
+        assert!(fresh.restore_with(&saved, &factory).is_err());
+        assert_eq!(fresh.symbol(), "KEEP");
+
         // Older layouts only recorded a name and settings.
         json["studies"][0]
             .as_object_mut()
@@ -1368,6 +1383,36 @@ mod tests {
         fresh
             .restore_with(&serde_json::from_value(json).unwrap(), &factory)
             .unwrap();
+    }
+
+    #[test]
+    fn layout_keeps_two_versions_of_one_script_after_an_edit() {
+        let study =
+            |text: &str| Box::new(CustomIndicator::new("Delta", |_| vec![]).with_definition(text));
+        let mut factory = IndicatorFactory::new();
+        factory.register("Delta", move || study("plot(-2)"));
+        factory.set_definitions(move |_, text, _| Some(study(text)));
+        let versions = ["plot(2)", "plot(-2)"];
+        let charts = versions
+            .iter()
+            .map(|text| {
+                let mut chart = Chart::new(BarData::default());
+                chart.add_indicator(study(text));
+                chart.snapshot_with(&factory).unwrap()
+            })
+            .collect();
+        let json = SavedLayout::new(ChartLayoutMode::TwoHorizontal, charts)
+            .to_json()
+            .unwrap();
+        let layout = SavedLayout::from_json(&json).unwrap();
+        // The saved sources still work when the author removes the catalogue entry.
+        assert!(factory.unregister("Delta"));
+        for (saved, text) in layout.charts.iter().zip(versions) {
+            let mut chart = Chart::new(BarData::default());
+            chart.restore_with(saved, &factory).unwrap();
+            let (_, restored) = chart.indicators().next().unwrap();
+            assert_eq!(restored.definition(), Some(text));
+        }
     }
 
     /// Restoring a layout that leaves its drawings to storage keeps the chart's drawings, also

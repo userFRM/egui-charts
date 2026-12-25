@@ -719,9 +719,9 @@ impl CustomIndicator {
         self
     }
 
-    /// Set the text [`Indicator::definition`] reports, such as script source. A layout stores
-    /// it to check the registered study when reopening. An alert can rebuild the study with
-    /// the constructor the host passes to `IndicatorFactory::set_definitions`.
+    /// Set the text [`Indicator::definition`] reports, such as script source. Layouts and
+    /// alerts can rebuild the saved study from this text with the constructor the host
+    /// passes to `IndicatorFactory::set_definitions`.
     pub fn with_definition(mut self, definition: impl Into<Arc<str>>) -> Self {
         self.definition = Some(definition.into());
         self

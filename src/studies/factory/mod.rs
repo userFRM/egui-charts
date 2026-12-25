@@ -712,7 +712,7 @@ impl IndicatorFactory {
 
     /// A factory that resolves only `name`, as a study the host registered, to copies of
     /// `study`, so that a saved template rebuilds that exact study.
-    #[cfg(feature = "alert-engine")]
+    #[cfg(any(feature = "alert-engine", feature = "ui"))]
     pub(crate) fn only(name: &str, study: Box<dyn Indicator>) -> Self {
         let study = std::sync::Mutex::new(study);
         let mut factory = Self {
