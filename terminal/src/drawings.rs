@@ -298,6 +298,10 @@ impl Terminal {
         // so a layout that restores a hidden chart state keeps the switch honest.
         toolbar.state.hide_indicators =
             chart.indicators_hidden() || chart.editable_indicators_hidden();
+        // The toolbar offers the active chart's tools. The registry is lent for the pass, not
+        // cloned in every frame.
+        let manager = self.charts[self.active].drawings_mut();
+        std::mem::swap(&mut toolbar.registry, &mut manager.registry);
         let bg = ui.style().visuals.panel_fill;
         let mut action = DrawingToolbarAction::None;
         egui::Panel::left("drawing_toolbar")
@@ -316,6 +320,7 @@ impl Terminal {
                     }),
             )
             .show(ui, |ui| action = toolbar.show_with_action(ui));
+        std::mem::swap(&mut toolbar.registry, &mut manager.registry);
         if !matches!(action, DrawingToolbarAction::None) {
             self.emit(Action::DrawingToolbar(action));
         }
@@ -372,6 +377,10 @@ impl Terminal {
             DrawingToolbarAction::ToggleValuesTooltip => chart.set_tooltip_enabled(values_tooltip),
             DrawingToolbarAction::SelectTool(tool) => {
                 chart.drawings_mut().set_active_tool(Some(tool));
+            }
+            // The toolbar offers only registered tools that are enabled.
+            DrawingToolbarAction::SelectCustomTool(id) => {
+                let _ = chart.drawings_mut().set_custom_tool(&id);
             }
             DrawingToolbarAction::ToggleMagnet => {
                 let manager = chart.drawings_mut();
@@ -776,7 +785,10 @@ mod tests {
     use super::super::test_support::{MemoryStorage, SIZE, TestFeed, click, frame};
     use super::*;
     use egui::{Event, pos2};
-    use egui_charts::drawings::{ChartPoint, Drawing};
+    use egui_charts::drawings::{
+        ChartPoint, Drawing, DrawingRenderer, RegisteredDrawingTool, ToolAvailability,
+        rendering::ChartView,
+    };
     use egui_charts::model::ChartType;
     use egui_charts::services::{StoreKind, UserSettings};
     use egui_charts::studies::{CustomIndicator, IndicatorValue, SMA};
@@ -888,6 +900,56 @@ mod tests {
         output.textures_delta.clear();
         output.drop_without_applying_deltas();
         found.unwrap_or_else(|| panic!("{value} not rendered"))
+    }
+
+    /// The toolbar offers the active chart's registry: its registered tools, which a pick arms,
+    /// and none of the tools the host hid on it.
+    #[test]
+    fn the_toolbar_offers_the_active_charts_registry() {
+        struct Dot;
+        impl DrawingRenderer for Dot {
+            fn render(&self, _: &Drawing, _: &egui::Painter, _: egui::Rect, _: &ChartView) {}
+            fn hit_test(&self, _: &Drawing, _: egui::Pos2, _: f32) -> bool {
+                false
+            }
+        }
+
+        let mut terminal = ready();
+        apply_layout(
+            &mut terminal,
+            LayoutAction::SelectGrid(ChartLayoutMode::TwoHorizontal),
+        );
+        let registry = &mut terminal.charts[0].drawings_mut().registry;
+        let mut tool = RegisteredDrawingTool::new("Host dot", 1, Arc::new(Dot));
+        tool.category = Some("Lines".into());
+        registry.register("dot", tool).unwrap();
+        let mut hidden = ToolAvailability::default();
+        hidden.visible = false;
+        registry.set_availability(DrawingToolType::Ray, hidden);
+
+        // The category button is named after its first tool until one is picked.
+        let lines = frame(&mut terminal, SIZE, vec![])
+            .text_at("Trend Line")
+            .unwrap();
+        // The second chart keeps its own registry, with Ray and without the registered tool.
+        for (slot, registered) in [(0, true), (1, false), (0, true)] {
+            terminal.activate_slot(slot);
+            click(&mut terminal, SIZE, lines);
+            let flyout = frame(&mut terminal, SIZE, vec![]);
+            assert!(flyout.painted_text_at("Trend Line").is_some());
+            assert_eq!(flyout.painted_text_at("Host dot").is_some(), registered);
+            assert_eq!(flyout.painted_text_at("Ray").is_none(), registered);
+            if let Some(row) = flyout.painted_text_at("Host dot") {
+                click(&mut terminal, SIZE, row);
+                let manager = terminal.chart().drawings();
+                assert_eq!(manager.active_custom_tool(), Some("dot"));
+                assert!(manager.registry.get("dot").is_some());
+                terminal.chart_mut().drawings_mut().set_active_tool(None);
+            } else {
+                click(&mut terminal, SIZE, lines);
+            }
+            assert!(terminal.charts[1].drawings().registry.get("dot").is_none());
+        }
     }
 
     /// A new tool's fill follows toolbar colours at its own opacity, except independent fills.
