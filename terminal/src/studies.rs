@@ -614,7 +614,7 @@ impl Terminal {
 
     /// Opens the settings of series `id`: the chart's for the main series, the study's for a
     /// study and the compare dialog's for a comparison.
-    fn open_study_settings(&mut self, id: SeriesId) {
+    pub(super) fn open_study_settings(&mut self, id: SeriesId) {
         if id == SeriesId::MAIN {
             self.open_chart_settings();
         } else if self
