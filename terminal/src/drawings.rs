@@ -292,7 +292,8 @@ impl Terminal {
                 .color,
         });
         let drawings = &manager.drawings;
-        toolbar.state.lock_all = !drawings.is_empty() && drawings.iter().all(|d| d.locked);
+        let mut lockable = drawings.iter().filter(|d| d.user_edit_enabled).peekable();
+        toolbar.state.lock_all = lockable.peek().is_some() && lockable.all(|d| d.locked);
         toolbar.state.hide_drawings = !drawings.is_empty() && drawings.iter().all(|d| !d.visible);
         // The switch reflects the chart's own group switches, not only the toggle,
         // so a layout that restores a hidden chart state keeps the switch honest.
@@ -464,7 +465,7 @@ impl Terminal {
                 let ids: Vec<_> = manager
                     .drawings
                     .iter()
-                    .filter(|drawing| drawing.locked != lock_all)
+                    .filter(|drawing| drawing.locked != lock_all && drawing.user_edit_enabled)
                     .map(|drawing| drawing.id)
                     .collect();
                 let _ = manager.edit_drawings(&ids, |drawing| drawing.locked = lock_all);
@@ -662,14 +663,7 @@ impl Terminal {
             items.push(item);
         }
         for drawing in chart.drawings().listed_drawings() {
-            let mut item = SourceItem::drawing(drawing.id, drawing.tool_type, drawing.color32())
-                .with_panes(chart);
-            item.visible = drawing.visible;
-            item.locked = drawing.locked;
-            item.z_index = drawing.z_order;
-            item.label = drawing.label.clone();
-            item.folder = drawing.folder.clone();
-            items.push(item);
+            items.push(SourceItem::for_drawing(chart, drawing));
         }
         items
     }
@@ -741,7 +735,12 @@ impl Terminal {
                         if let Some(study) = chart.indicator_mut(study) {
                             study.set_color(0, color);
                         }
-                    } else {
+                    } else if chart
+                        .drawings()
+                        .drawings
+                        .iter()
+                        .any(|d| d.id == id && chart.drawings().accepts_user_edits(d))
+                    {
                         let _ = chart
                             .drawings_mut()
                             .drag_edit_drawing(id, |d| d.color = color.to_srgba_unmultiplied());
@@ -1544,6 +1543,53 @@ mod tests {
         assert!(terminal.chart_mut().undo());
         assert_eq!(terminal.chart().drawings().drawings.len(), 3);
         assert!(terminal.chart().indicators().any(|(id, _)| id == study));
+    }
+
+    /// The user cannot recolour or lock a drawing whose user edits are off, and Lock all drawings
+    /// reads its state from the others.
+    #[test]
+    fn drawings_without_user_edits_stay_as_the_host_set_them() {
+        let mut terminal = ready();
+        let manager = terminal.chart_mut().drawings_mut();
+        let read_only = manager.add_drawing(line(1)).unwrap();
+        manager
+            .edit_drawing(read_only, |drawing| drawing.user_edit_enabled = false)
+            .unwrap();
+        let locked = |terminal: &Terminal| -> Vec<_> {
+            let drawings = &terminal.chart().drawings().drawings;
+            drawings.iter().map(|drawing| drawing.locked).collect()
+        };
+        let color = terminal.chart().drawings().drawings[0].color;
+
+        let rows = terminal.build_source_items();
+        let row = rows.iter().find(|row| row.id == read_only).unwrap();
+        assert!(!row.user_edit_enabled);
+        let recolour = ObjectTreeAction::ChangeColor(read_only, egui::Color32::RED);
+        terminal.run(Action::ObjectTree(recolour));
+        assert_eq!(terminal.chart().drawings().drawings[0].color, color);
+        assert!(!terminal.drawings.colour_drag);
+
+        // Locked by the host, it is unlocked by nobody else and does not switch the button on.
+        for host_lock in [false, true] {
+            terminal.chart_mut().drawings_mut().drawings[0].locked = host_lock;
+            frame(&mut terminal, SIZE, vec![]);
+            assert!(!terminal.drawings.toolbar.state.lock_all);
+            for lock_all in [true, false] {
+                terminal.drawings.toolbar.state.lock_all = lock_all;
+                run(&mut terminal, DrawingToolbarAction::LockAllDrawings);
+                assert_eq!(locked(&terminal), [host_lock]);
+            }
+        }
+
+        // The other drawing is locked, which is all the button counts.
+        terminal.chart_mut().drawings_mut().drawings[0].locked = false;
+        let manager = terminal.chart_mut().drawings_mut();
+        manager.add_drawing(line(2)).unwrap();
+        terminal.drawings.toolbar.state.lock_all = true;
+        run(&mut terminal, DrawingToolbarAction::LockAllDrawings);
+        assert_eq!(locked(&terminal), [false, true]);
+        frame(&mut terminal, SIZE, vec![]);
+        assert!(terminal.drawings.toolbar.state.lock_all);
     }
 
     #[test]
