@@ -53,6 +53,7 @@ fn quick_search_commands(factory: &IndicatorFactory) -> Vec<Command> {
         ("symbols", "Symbol search", "Actions"),
         ("indicators", "Indicators", "Actions"),
         ("script-editor", "Script editor", "Studies"),
+        ("strategy-tester", "Strategy tester", "Actions"),
         ("settings", "Chart settings", "Settings"),
         ("export", "Export chart", "Actions"),
         ("reset", "Reset chart view", "Actions"),
@@ -365,7 +366,7 @@ impl Terminal {
     }
 
     /// Runs the quick search entry `id` by the action it stands for.
-    fn run_quick_command(&mut self, id: &str) {
+    pub(super) fn run_quick_command(&mut self, id: &str) {
         if self.commands.host_commands.contains(id) {
             self.emit(Action::Command(id.to_owned()));
             return;
@@ -392,6 +393,10 @@ impl Terminal {
             "indicators" => Action::TopToolbar(TopToolbarAction::OpenIndicators),
             "script-editor" => {
                 self.open_study_script();
+                return;
+            }
+            "strategy-tester" => {
+                self.open_strategy_tester();
                 return;
             }
             "settings" => Action::TopToolbar(TopToolbarAction::OpenSettings),

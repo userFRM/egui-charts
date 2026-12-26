@@ -37,6 +37,7 @@ mod layouts;
 mod panels;
 mod replay;
 mod services;
+mod strategy;
 mod studies;
 #[cfg(test)]
 mod test_support;
