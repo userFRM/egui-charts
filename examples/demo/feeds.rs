@@ -701,6 +701,7 @@ pub(super) fn screen(
     }
     Ok(rows
         .into_iter()
+        .skip(query.offset)
         .take(query.limit)
         .map(|(_, row)| row)
         .collect())
@@ -1978,6 +1979,38 @@ mod tests {
             "the screener must follow the selected layout's market clock"
         );
         output.drop_without_applying_deltas();
+    }
+
+    /// Successive screener pages join into the whole screen, in its order and under its filters.
+    #[test]
+    fn demo_screener_pages_are_disjoint_and_end() {
+        let live = LiveFeed::new("SAMPLE", "2026-11-18T15:30:00Z".parse().unwrap());
+        for spec in DemoSymbol::catalog() {
+            let _ = live.market_quote(spec.symbol, live.now());
+        }
+        super::super::tests::finish_feed(&live);
+        let mut query = ScreenerQuery::new(DemoSymbol::catalog().len());
+        query.columns = vec!["price".into(), "exchange".into()];
+        let mut sorted = query.clone();
+        sorted.sort_by = Some("price".into());
+        sorted.descending = true;
+        sorted.filters.push(egui_charts::data::ScreenerFilter::new(
+            "price",
+            ScreenerCondition::Above(1.0),
+        ));
+        for query in [query, sorted] {
+            let whole = screen(&query, &live).unwrap();
+            assert!(whole.len() > 6, "the screen must fill more than two pages");
+            let page = |offset| {
+                let mut query = query.clone();
+                (query.offset, query.limit) = (offset, 3);
+                screen(&query, &live).unwrap()
+            };
+            let pages: Vec<_> = (0..whole.len()).step_by(3).flat_map(page).collect();
+            assert_eq!(pages, whole);
+            assert!(page(whole.len()).is_empty());
+            assert!(page(1000).is_empty());
+        }
     }
 
     #[test]

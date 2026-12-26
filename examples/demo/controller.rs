@@ -3679,6 +3679,8 @@ impl DemoApp {
             self.highlights.set_feed(self.live.clone());
             self.screener.set_feed(self.live.clone());
             self.hotlists.set_feed(self.live.clone());
+        } else if self.live.take_stale_screen() {
+            self.screener.refresh();
         }
         self.quotes.publish(now);
         self.watchlist.poll(ctx);
@@ -9788,6 +9790,72 @@ mod tests {
             .1
             .center();
         hotlist_pointer_click(app, ctx, point, egui::PointerButton::Primary);
+    }
+
+    /// Opening the demo's Screener while quotes load shows blank cells, and the panel fills them
+    /// by itself once every quote is in. Each app builds its own market, so no loaded one hides
+    /// the wait.
+    #[test]
+    fn demo_screener_fills_the_cells_it_opened_without() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let ctx = egui::Context::default();
+        let now = "2026-11-18T15:30:00Z".parse().unwrap();
+        let app = DemoApp::new_at(&eframe::CreationContext::_new_kittest(ctx), now, true);
+        app.live.set_paused(true);
+        let mut h = Harness::builder()
+            .with_context_setup(egui_extras::install_image_loaders)
+            .with_size(egui::vec2(1440.0, 900.0))
+            .build_ui_state(
+                |ui, app: &mut Box<DemoApp>| {
+                    eframe::App::ui(&mut **app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        let row = |h: &Harness<'_, Box<DemoApp>>| {
+            let texts: Vec<_> = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.pos.x > 1000.0 => {
+                        Some((text.galley.text().to_owned(), text.pos.y))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let y = texts.iter().find(|(text, _)| text == "TOKENA").unwrap().1;
+            texts
+                .into_iter()
+                .filter(|(text, at)| !text.is_empty() && (at - y).abs() < 4.0)
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+        };
+        h.get_by_role_and_label(egui::Role::Button, "Screener")
+            .click();
+        let opened = (0..4)
+            .find_map(|_| {
+                h.step();
+                (h.state().open_panel == Some(SidePanel::Screener)).then(|| row(&h))
+            })
+            .expect("the toolbar opens the screener");
+        assert_eq!(opened, ["TOKENA"], "the quotes must still be loading");
+
+        finish_feed(&h.state().live);
+        h.run_steps(4);
+        let live = h.state().live.clone();
+        let quote = live.market_quote("TOKENA", live.now()).unwrap();
+        let shown = row(&h);
+        assert_eq!(
+            shown[..3],
+            [
+                "TOKENA".to_owned(),
+                format!("{:.2}", quote.last),
+                format!("{:+.2}%", quote.change_percent()),
+            ]
+        );
+        assert_eq!(shown.len(), 4, "the volume must be filled too: {shown:?}");
+        assert!(!live.take_stale_screen(), "the panel must ask again once");
     }
 
     /// The demo screener filters its catalog by exchange: the host declares the text column and

@@ -131,6 +131,8 @@ struct Simulation {
     depth_requests: VecDeque<(DepthRequest, Reply<DepthPage>)>,
     /// Footprint pages asked for while retained executions are still being generated.
     footprint_requests: VecDeque<(FootprintRequest, Reply<FootprintPage>)>,
+    /// The last screen was answered before every catalog quote had loaded.
+    screen_waits: bool,
     paused: bool,
     continuous: bool,
     adjusted: bool,
@@ -200,6 +202,7 @@ impl LiveFeed {
             trade_requests: VecDeque::new(),
             depth_requests: VecDeque::new(),
             footprint_requests: VecDeque::new(),
+            screen_waits: false,
             paused: false,
             continuous: true,
             adjusted: false,
@@ -280,6 +283,7 @@ impl LiveFeed {
                 trade_requests: VecDeque::new(),
                 depth_requests: VecDeque::new(),
                 footprint_requests: VecDeque::new(),
+                screen_waits: false,
                 paused: sim.paused,
                 continuous: sim.continuous,
                 adjusted: sim.adjusted,
@@ -753,6 +757,23 @@ impl LiveFeed {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .quote(symbol, now)
+    }
+
+    fn quotes_loaded(&self) -> bool {
+        let now = self.now();
+        DemoSymbol::catalog()
+            .iter()
+            .all(|spec| self.market_quote(spec.symbol, now).is_some())
+    }
+
+    /// Whether the last screen lacked quotes that have loaded since, reported once.
+    pub(super) fn take_stale_screen(&self) -> bool {
+        let waits = self.state().screen_waits;
+        let stale = waits && self.quotes_loaded();
+        if stale {
+            self.state().screen_waits = false;
+        }
+        stale
     }
 
     /// The volume traded since midnight UTC and the average volume of the earlier whole days.
@@ -2692,6 +2713,8 @@ impl Datafeed for LiveFeed {
     /// The catalog symbols screened on their synthetic quotes.
     fn screen(&self, query: ScreenerQuery, reply: Reply<Vec<ScreenerRow>>) {
         reply.send(super::feeds::screen(&query, self));
+        let waits = !self.quotes_loaded();
+        self.state().screen_waits = waits;
     }
 
     /// Synthetic releases, earnings, dividends and offerings.
