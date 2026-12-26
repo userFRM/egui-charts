@@ -97,6 +97,7 @@ impl Terminal {
                         .then(|| (self.alerts.panel.alerts(), &self.studies.settings.alerts));
                     self.layout.show_with(ui, &mut slots, |ui, index, chart| {
                         let response = render(ui, index, chart);
+                        self.trading.plots.paint(ui, chart);
                         if let Some((panel_alerts, settings)) = alerts
                             && let Some(alert) =
                                 Terminal::show_chart_alert_levels(ui, chart, panel_alerts, settings)

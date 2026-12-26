@@ -4,6 +4,7 @@
 use super::core::Direction;
 use super::layout::{Region, panel_frame};
 use super::services::Offered;
+use super::strategy::{StrategyPlots, completed_bars};
 use super::{Action, ExportContents, Terminal};
 use egui::{Role, Sense, WidgetInfo, pos2, vec2};
 use egui_charts::localization as l10n;
@@ -12,7 +13,9 @@ use egui_charts::services::{Events, PaperAccount, SignalEvent, Signals, UserSett
 use egui_charts::ui::Control;
 use egui_charts::ui::context_menu::{ChartContextAction, ContextMenuAction};
 use egui_charts::ui::drawing_toolbar::DrawingToolbarAction;
-use egui_charts::ui::strategy_report::{StrategyReportAction, StrategyReportPanel};
+use egui_charts::ui::strategy_report::{
+    StrategyReportAction, StrategyTester, StrategyTesterAction,
+};
 use egui_charts::ui::top_toolbar::TopToolbarAction;
 use egui_charts::ui::trading::{AccountPanelAction, BrokerPicker, BrokerPickerAction, Trading};
 use egui_charts::widget::{QuoteSide, SeriesId};
@@ -69,7 +72,13 @@ pub(super) struct State {
     picker: BrokerPicker,
     dock: Dock,
     tab: Tab,
-    report: StrategyReportPanel,
+    /// Shows the report, below its form while `tester_open`.
+    pub(super) report: StrategyTester,
+    tester_open: bool,
+    /// The symbol and tick size the tester's settings follow.
+    pub(super) tester_tick: Option<(String, Option<f64>)>,
+    /// The series of the tester's last run.
+    pub(super) plots: StrategyPlots,
     /// The trade of the report selected in its list, by index into the report's trades.
     trade: Option<usize>,
     /// The entries and exits of the mounted report, drawn as signals.
@@ -80,8 +89,27 @@ pub(super) struct State {
     connected: Option<usize>,
 }
 
+impl State {
+    pub(super) fn open_tester(&mut self) {
+        self.tester_open = true;
+        (self.dock, self.tab) = (Dock::Normal, Tab::Report);
+    }
+
+    /// Marks the fills of the tester's run that completed or continued.
+    pub(super) fn mark_run(&mut self) {
+        self.markers = self.report.report().map(|report| {
+            Arc::new(ReportMarkers {
+                report: report.clone(),
+            })
+        });
+        self.trade = self.report.selected_trade();
+        self.marked_slots = 0;
+    }
+}
+
 impl Terminal {
-    /// Shows `report` in the strategy report panel, or closes it with `None`.
+    /// Shows `report` in the strategy report panel, or closes it and the strategy tester with
+    /// `None`.
     /// Charts retain its last 10,000 fill markers in the report's original trade order.
     pub fn set_strategy_report(&mut self, report: Option<StrategyReport>) {
         self.trading.strategy_report = Some(report);
@@ -166,6 +194,7 @@ impl Terminal {
                 *show = !*show;
             }
             Action::StrategyReport(action) => return self.perform_report(action),
+            Action::StrategyTester(action) => return self.perform_tester(action),
             action if !self.trading_enabled() => return Some(action),
             Action::TopToolbar(TopToolbarAction::ToggleTrading) => {
                 let trading = &mut self.trading;
@@ -302,7 +331,7 @@ impl Terminal {
         None
     }
 
-    fn perform_report(&mut self, action: StrategyReportAction) -> Option<Action> {
+    pub(super) fn perform_report(&mut self, action: StrategyReportAction) -> Option<Action> {
         match action {
             StrategyReportAction::SelectTrade(trade) => {
                 if self.replay_active {
@@ -372,6 +401,8 @@ impl Terminal {
             trading.markers = report
                 .clone()
                 .map(|report| Arc::new(ReportMarkers { report }));
+            trading.tester_open &= report.is_some();
+            trading.plots.clear();
             if report.is_some() {
                 (trading.dock, trading.tab) = (Dock::Normal, Tab::Report);
             }
@@ -401,7 +432,7 @@ impl Terminal {
         if self.trading_enabled() && self.trading.account.has_broker() {
             tabs.push(Tab::Account);
         }
-        if self.trading.report.report().is_some() {
+        if self.trading.tester_open || self.trading.report.report().is_some() {
             tabs.push(Tab::Report);
         }
         tabs
@@ -425,12 +456,17 @@ impl Terminal {
         // The chart keeps 96 points over the 40 point bottom bar.
         let height = (STRIP + body + 5.0).min((available - 136.0).max(STRIP + 5.0));
         let theme = self.theme.clone();
-        let symbol = self.chart().symbol().to_owned();
+        if self.trading.tester_open {
+            self.prepare_tester();
+        }
+        let chart = &self.charts[self.active];
+        let symbol = chart.symbol().to_owned();
+        let bars = completed_bars(chart, self.replay_active);
         let (dock, tab) = (self.trading.dock, self.trading.tab);
         let trading = &mut self.trading;
         let mut click = StripClick::default();
         let mut account = None;
-        let mut report = StrategyReportAction::None;
+        let mut report = Vec::new();
         let mut clear = false;
         egui::Panel::bottom("egui_charts_terminal_dock")
             .exact_size(height)
@@ -455,8 +491,16 @@ impl Terminal {
                 match tab {
                     Tab::Account => account = trading.account.show_account_panel(ui, &symbol),
                     Tab::Report => {
-                        clear = ui.button(l10n::text(ui.ctx(), "Clear report")).clicked();
-                        report = trading.report.show(ui);
+                        ui.horizontal_wrapped(|ui| {
+                            clear = ui.button(l10n::text(ui.ctx(), "Clear report")).clicked();
+                            trading.plots.show_controls(ui);
+                        });
+                        report = match chart.timeframe().filter(|_| trading.tester_open) {
+                            Some(timeframe) => trading.report.show(ui, &symbol, timeframe, bars),
+                            None => {
+                                vec![StrategyTesterAction::Report(trading.report.show_report(ui))]
+                            }
+                        };
                     }
                 }
             });
@@ -477,8 +521,12 @@ impl Terminal {
         if let Some(action) = account {
             self.emit(Action::Account(action));
         }
-        if report != StrategyReportAction::None {
-            self.emit(Action::StrategyReport(report));
+        for action in report {
+            match action {
+                StrategyTesterAction::Report(StrategyReportAction::None) => {}
+                StrategyTesterAction::Report(action) => self.emit(Action::StrategyReport(action)),
+                action => self.emit(Action::StrategyTester(action)),
+            }
         }
     }
 

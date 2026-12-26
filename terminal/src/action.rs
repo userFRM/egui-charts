@@ -8,7 +8,7 @@ use egui_charts::ui::drawing_toolbar::DrawingToolbarAction;
 use egui_charts::ui::export::ExportResponse;
 use egui_charts::ui::floating_replay_control::ReplayControlAction;
 use egui_charts::ui::replay::ReplayStartAction;
-use egui_charts::ui::strategy_report::StrategyReportAction;
+use egui_charts::ui::strategy_report::{StrategyReportAction, StrategyTesterAction};
 use egui_charts::ui::timeframe_toolbar::{DatePickerAction, TimeframeToolbarAction};
 use egui_charts::ui::top_toolbar::components::indicator_dialog::IndicatorDialogAction;
 use egui_charts::ui::top_toolbar::components::settings_menu::SettingsAction;
@@ -95,6 +95,11 @@ pub enum Action {
     BrokerPicker(BrokerPickerAction),
     /// The strategy report panel.
     StrategyReport(StrategyReportAction),
+    /// The strategy tester panel. The host gets the history requests the active chart's loaded
+    /// bars do not answer, to answer through
+    /// [`Terminal::strategy_tester_mut`](super::Terminal::strategy_tester_mut), and the requests
+    /// for an alert on a strategy.
+    StrategyTester(StrategyTesterAction),
     /// The dialog that settles settings another window or device changed.
     StorageConflict(ConflictChoice),
     /// The dialog that settles the drawings of a symbol, named first, that another window or
