@@ -26,7 +26,8 @@ use std::collections::HashMap;
 
 /// Object tree id of the main series.
 const MAIN_SERIES_ID: usize = usize::MAX;
-/// Object tree ids of studies start here, above any drawing id, and end below the main series.
+/// Object tree ids of studies and added series start here, above any drawing id, and end below the
+/// main series.
 const STUDY_ID_BASE: usize = usize::MAX / 2;
 
 /// What a drawing clipboard text starts with.
@@ -129,7 +130,10 @@ impl Terminal {
     pub(super) fn drawings_perform(&mut self, action: Action) -> Option<Action> {
         match action {
             Action::DrawingToolbar(action) => self.perform_drawing_toolbar(action),
-            Action::ObjectTree(action) => self.perform_object_tree(action),
+            Action::ObjectTree(action) => {
+                self.perform_object_tree(action);
+                None
+            }
             Action::DrawingProperties(action) => {
                 match action {
                     DrawingPropertiesAction::Delete(id) => {
@@ -622,6 +626,9 @@ impl Terminal {
         };
         let data_window = self.build_data_window();
         let mut sources = self.build_source_items();
+        if panel == SidePanel::ObjectTree {
+            self.refresh_symbol_drawings();
+        }
         let state = &mut self.drawings;
         let mut action = ObjectTreeAction::None;
         egui::Panel::right("detail_panel")
@@ -641,6 +648,19 @@ impl Terminal {
         }
     }
 
+    /// Gives the object tree the drawings by symbol of the charts the arrangement counts, while it
+    /// lists them.
+    fn refresh_symbol_drawings(&mut self) {
+        let inventory = if self.drawings.object_tree.state().showing_symbol_drawings {
+            let shown = self.layout.mode.chart_count();
+            let charts: Vec<_> = self.charts.iter_mut().take(shown).collect();
+            self.layout.drawing_inventory(&charts)
+        } else {
+            Vec::new()
+        };
+        self.drawings.object_tree.state_mut().symbol_drawings = Some(inventory);
+    }
+
     /// The rows of the object tree, read from the active chart.
     fn build_source_items(&self) -> Vec<SourceItem> {
         let chart = self.chart();
@@ -650,6 +670,28 @@ impl Terminal {
                 .with_series_id(SeriesId::MAIN);
         main.visible = chart.is_main_series_visible();
         let mut items = vec![main];
+        for (id, options) in chart.series() {
+            let mut item =
+                SourceItem::data_source(study_tree_id(id), &options.name).with_series_id(id);
+            item.visible = chart.is_series_visible(id);
+            item.color = options.color;
+            items.push(item);
+        }
+        // The tree lists higher layers first, so each pane reads from its front series to its back.
+        let panes = chart.panes();
+        items.sort_by_key(|item| {
+            let id = item.series_id.unwrap_or(SeriesId::MAIN);
+            (
+                panes
+                    .iter()
+                    .position(|pane| Some(*pane) == chart.series_pane(id)),
+                std::cmp::Reverse(chart.series_order(id)),
+            )
+        });
+        let rows = items.len() as i32;
+        for (row, item) in (0..).zip(&mut items) {
+            item.z_index = rows - row;
+        }
         for (id, study) in chart.indicators() {
             let color = study
                 .colors()
@@ -669,6 +711,7 @@ impl Terminal {
             item.z_index = drawing.z_order;
             item.label = drawing.label.clone();
             item.folder = drawing.folder.clone();
+            item.folder_sync = drawing.folder_sync_mode();
             items.push(item);
         }
         items
@@ -724,22 +767,44 @@ impl Terminal {
         }
     }
 
-    /// Performs an object tree action as one undoable step. Settings of the main series and of
-    /// studies belong to the studies group, and what it leaves is returned.
-    fn perform_object_tree(&mut self, action: ObjectTreeAction) -> Option<Action> {
+    /// Performs an object tree action as one undoable step.
+    fn perform_object_tree(&mut self, action: ObjectTreeAction) {
+        // The drawings by symbol belong to the layout, and each chart records its part of a
+        // deletion as its own step.
+        let shown = self.layout.mode.chart_count();
+        match &action {
+            ObjectTreeAction::ReadSymbolDrawings => {
+                let mut charts: Vec<_> = self.charts.iter_mut().take(shown).collect();
+                self.layout.read_drawing_inventory(&mut charts);
+                return;
+            }
+            ObjectTreeAction::DeleteSymbolDrawings(symbol) => {
+                let mut charts: Vec<_> = self.charts.iter_mut().take(shown).collect();
+                self.layout.delete_symbol_drawings(&mut charts, symbol);
+                return;
+            }
+            _ => {}
+        }
         let sources = self.build_source_items();
         let state = &mut self.drawings;
         let chart = &mut self.charts[self.active];
+        let mut settings = None;
         chart.begin_user_action();
-        let handoff = 'edit: {
-            if state.object_tree.apply_to_chart(chart, &action, &sources) {
-                break 'edit None;
-            }
+        if !state.object_tree.apply_to_chart(chart, &action, &sources) {
             match action {
                 ObjectTreeAction::ChangeColor(id, color) => {
-                    if let Some(study) = study_from_tree_id(id) {
-                        if let Some(study) = chart.indicator_mut(study) {
+                    if let Some(series) = study_from_tree_id(id) {
+                        if let Some(study) = chart.indicator_mut(series) {
                             study.set_color(0, color);
+                        } else {
+                            let options = chart
+                                .series()
+                                .find(|(id, _)| *id == series)
+                                .map(|(_, options)| options.clone());
+                            if let Some(mut options) = options {
+                                options.color = color;
+                                chart.set_series_options(series, options);
+                            }
                         }
                     } else {
                         let _ = chart
@@ -747,27 +812,24 @@ impl Terminal {
                             .drag_edit_drawing(id, |d| d.color = color.to_srgba_unmultiplied());
                         state.colour_drag = true;
                     }
-                    None
                 }
                 ObjectTreeAction::OpenProperties(id)
                 | ObjectTreeAction::OpenIndicatorSettings(id) => {
                     if id == MAIN_SERIES_ID {
-                        Some(ChartContextAction::Chart(ContextMenuAction::OpenSettings))
-                    } else if let Some(study) = study_from_tree_id(id) {
-                        Some(ChartContextAction::Study {
-                            id: study,
-                            action: StudyContextMenuAction::Settings,
-                        })
+                        settings = Some(SeriesId::MAIN);
+                    } else if let Some(series) = study_from_tree_id(id) {
+                        settings = Some(series);
                     } else {
                         state.properties.open_for_chart(chart, DrawingId(id));
-                        None
                     }
                 }
-                _ => None,
+                _ => {}
             }
-        };
+        }
         chart.end_user_action();
-        handoff.and_then(|menu| self.perform(Action::ChartMenu(menu)))
+        if let Some(series) = settings {
+            self.open_study_settings(series);
+        }
     }
 }
 
@@ -780,7 +842,7 @@ mod tests {
     use egui_charts::model::ChartType;
     use egui_charts::services::{StoreKind, UserSettings};
     use egui_charts::studies::{CustomIndicator, IndicatorValue, SMA};
-    use egui_charts::ui::top_toolbar::{LayoutAction, TopToolbarAction};
+    use egui_charts::ui::top_toolbar::{CompareAction, LayoutAction, TopToolbarAction};
     use egui_charts::widget::ChartLayoutMode;
     use std::sync::Arc;
 
@@ -1544,6 +1606,240 @@ mod tests {
         assert!(terminal.chart_mut().undo());
         assert_eq!(terminal.chart().drawings().drawings.len(), 3);
         assert!(terminal.chart().indicators().any(|(id, _)| id == study));
+    }
+
+    /// Every added series has one row, in the draw order of its pane, whose actions reach the series
+    /// and undo as one step.
+    #[test]
+    fn object_tree_rows_of_added_series_hide_recolour_order_and_remove_them() {
+        let mut terminal = ready();
+        for symbol in ["EURUSD", "AAPL-EURUSD"] {
+            terminal.run(Action::Compare(CompareAction::AddSymbol(
+                symbol.into(),
+                Default::default(),
+            )));
+            frame(&mut terminal, SIZE, vec![]);
+        }
+        let series: Vec<_> = terminal
+            .chart()
+            .series()
+            .map(|(id, options)| (id, options.name.clone()))
+            .collect();
+        assert_eq!(series.len(), 2);
+        let object_tree = |terminal: &mut Terminal, action| {
+            assert!(terminal.run(Action::ObjectTree(action)).is_none());
+        };
+        let row = |terminal: &Terminal, id| {
+            let rows = terminal.build_source_items();
+            let mut rows = rows.into_iter().filter(|row| row.series_id == Some(id));
+            let row = rows.next();
+            assert!(rows.next().is_none(), "one row per series");
+            row
+        };
+        for (id, name) in &series {
+            let shown = row(&terminal, *id).unwrap();
+            assert_eq!(shown.name, *name);
+            assert!(shown.visible);
+            object_tree(&mut terminal, ObjectTreeAction::ToggleVisibility(shown.id));
+            assert!(!terminal.chart().is_series_visible(*id));
+            assert!(!row(&terminal, *id).unwrap().visible);
+            assert!(terminal.chart_mut().undo());
+            assert!(terminal.chart().is_series_visible(*id));
+            assert!(row(&terminal, *id).unwrap().visible);
+
+            let color = egui::Color32::from_rgb(1, 2, 3);
+            assert_ne!(shown.color, color);
+            object_tree(
+                &mut terminal,
+                ObjectTreeAction::ChangeColor(shown.id, color),
+            );
+            assert_eq!(row(&terminal, *id).unwrap().color, color);
+            assert!(terminal.chart_mut().undo());
+            assert_eq!(row(&terminal, *id).unwrap().color, shown.color);
+
+            // Its settings are the compare dialog, as from its legend row.
+            assert!(!terminal.compare_modal());
+            object_tree(&mut terminal, ObjectTreeAction::OpenProperties(shown.id));
+            frame(&mut terminal, SIZE, vec![]);
+            assert!(terminal.compare_modal());
+            terminal.run(Action::Compare(CompareAction::Close));
+        }
+
+        // The comparison shares the main series' pane, and the one in front is listed first.
+        let compared = row(&terminal, series[0].0).unwrap().id;
+        for (action, first) in [
+            (ObjectTreeAction::BringToFront(compared), compared),
+            (ObjectTreeAction::SendToBack(compared), MAIN_SERIES_ID),
+        ] {
+            object_tree(&mut terminal, action);
+            let rows = terminal.build_source_items();
+            assert_eq!(rows[0].id, first);
+            assert!(rows[0].z_index > rows[1].z_index);
+        }
+
+        for (id, _) in &series {
+            let shown = row(&terminal, *id).unwrap();
+            object_tree(&mut terminal, ObjectTreeAction::Delete(shown.id));
+            assert!(terminal.chart().series().all(|(series, _)| series != *id));
+            assert!(row(&terminal, *id).is_none());
+            assert!(terminal.chart_mut().undo());
+            assert!(row(&terminal, *id).is_some());
+        }
+    }
+
+    /// The settings of a study open from its row.
+    #[test]
+    fn object_tree_opens_the_settings_of_a_study() {
+        let mut terminal = ready();
+        let study = terminal.chart_mut().add_indicator(Box::new(SMA::new(2)));
+        assert!(!terminal.studies_modal());
+        let action = ObjectTreeAction::OpenIndicatorSettings(study_tree_id(study));
+        assert!(terminal.run(Action::ObjectTree(action)).is_none());
+        assert!(terminal.studies_modal());
+    }
+
+    #[test]
+    fn object_tree_rows_carry_the_synchronisation_of_their_folder() {
+        use egui_charts::drawings::FolderSync;
+        let mut terminal = ready();
+        let folder = vec!["Levels".to_owned()];
+        for (id, folder) in [(1, folder.clone()), (2, folder.clone()), (3, Vec::new())] {
+            let mut drawing = line(id);
+            drawing.folder = folder;
+            terminal
+                .chart_mut()
+                .drawings_mut()
+                .add_synced_drawing(drawing)
+                .unwrap();
+        }
+        let modes = |terminal: &Terminal| -> Vec<_> {
+            let rows = terminal.build_source_items();
+            rows.iter()
+                .filter(|row| row.is_drawing())
+                .map(|row| row.folder_sync)
+                .collect()
+        };
+        assert_eq!(modes(&terminal), [None; 3]);
+        for sync in [Some(FolderSync::AllLayouts), Some(FolderSync::Chart), None] {
+            let action = ObjectTreeAction::SetFolderSync(folder.clone(), sync);
+            assert!(terminal.run(Action::ObjectTree(action)).is_none());
+            assert_eq!(modes(&terminal), [sync, sync, None]);
+        }
+    }
+
+    /// The tree's menu lists the drawings of every stored symbol. Deleting those of one that no
+    /// chart shows takes them out of storage, keeps the others and can be undone.
+    #[test]
+    fn drawings_by_symbol_lists_stored_symbols_and_deletes_one() {
+        let storage = Arc::new(MemoryStorage::default());
+        let start = || {
+            let mut terminal = Terminal::new(Arc::new(TestFeed))
+                .with_symbol("AAPL")
+                .with_storage(storage.clone());
+            for _ in 0..6 {
+                frame(&mut terminal, SIZE, vec![]);
+            }
+            terminal
+        };
+        let mut terminal = start();
+        for symbol in ["EURUSD", "AAPL"] {
+            terminal.switch_symbol(symbol);
+            for _ in 0..6 {
+                frame(&mut terminal, SIZE, vec![]);
+            }
+            terminal
+                .chart_mut()
+                .user_action(|chart| chart.drawings_mut().add_drawing(line(0)).unwrap());
+        }
+        assert!(terminal.flush_storage());
+        drop(terminal);
+        let stored = |symbol: &str| {
+            let document = storage.get(StoreKind::Drawings, symbol).unwrap();
+            let document: serde_json::Value = serde_json::from_str(&document).unwrap();
+            document["drawings"].as_array().unwrap().len()
+        };
+        assert_eq!([stored("AAPL"), stored("EURUSD")], [1, 1]);
+
+        // Only storage holds the other symbol's drawing now.
+        let mut terminal = start();
+        assert_eq!(terminal.chart().symbol(), "AAPL");
+        terminal.open_panel(SidePanel::ObjectTree);
+        let settle = |terminal: &mut Terminal| {
+            for _ in 0..3 {
+                frame(terminal, SIZE, vec![]);
+            }
+            frame(terminal, SIZE, vec![])
+        };
+        for label in ["Object actions", "Drawings by symbol"] {
+            let shown = settle(&mut terminal);
+            let at = shown.text_at(label).expect(label);
+            click(&mut terminal, SIZE, at);
+        }
+        settle(&mut terminal);
+        let listed = |terminal: &Terminal| -> Vec<(String, usize)> {
+            let inventory = &terminal.drawings.object_tree.state().symbol_drawings;
+            inventory
+                .iter()
+                .flatten()
+                .map(|symbol| (symbol.symbol.clone(), symbol.drawings.len()))
+                .collect()
+        };
+        let both = [("AAPL".to_owned(), 1), ("EURUSD".to_owned(), 1)];
+        assert_eq!(listed(&terminal), both);
+
+        let delete = ObjectTreeAction::DeleteSymbolDrawings("EURUSD".into());
+        assert!(terminal.run(Action::ObjectTree(delete)).is_none());
+        settle(&mut terminal);
+        assert_eq!(listed(&terminal), both[..1]);
+        assert_eq!(terminal.chart().drawings().drawings.len(), 1);
+        assert!(terminal.flush_storage());
+        assert_eq!([stored("AAPL"), stored("EURUSD")], [1, 0]);
+
+        terminal.run(Action::TopToolbar(TopToolbarAction::Undo));
+        settle(&mut terminal);
+        assert_eq!(listed(&terminal), both);
+        assert!(terminal.flush_storage());
+        assert_eq!([stored("AAPL"), stored("EURUSD")], [1, 1]);
+    }
+
+    /// Drawings by symbol covers every chart of the grid and leaves alone those in slots that a
+    /// smaller grid hides.
+    #[test]
+    fn drawings_by_symbol_covers_the_charts_the_grid_shows() {
+        let mut terminal = ready();
+        terminal.run(Action::Layout(LayoutAction::SelectGrid(
+            ChartLayoutMode::TwoHorizontal,
+        )));
+        terminal.charts[1].set_symbol("EURUSD");
+        for chart in &mut terminal.charts {
+            chart.user_action(|chart| chart.drawings_mut().add_drawing(line(0)).unwrap());
+        }
+        terminal
+            .drawings
+            .object_tree
+            .state_mut()
+            .showing_symbol_drawings = true;
+        let listed = |terminal: &mut Terminal| -> Vec<String> {
+            terminal.refresh_symbol_drawings();
+            let inventory = &terminal.drawings.object_tree.state().symbol_drawings;
+            let symbols = inventory.iter().flatten();
+            symbols.map(|symbol| symbol.symbol.clone()).collect()
+        };
+        let delete = Action::ObjectTree(ObjectTreeAction::DeleteSymbolDrawings("EURUSD".into()));
+        assert_eq!(listed(&mut terminal), ["AAPL", "EURUSD"]);
+        terminal.run(Action::Layout(LayoutAction::SelectGrid(
+            ChartLayoutMode::Single,
+        )));
+        assert_eq!(listed(&mut terminal), ["AAPL"]);
+        terminal.run(delete.clone());
+        assert_eq!(terminal.charts[1].drawings().drawings.len(), 1);
+
+        terminal.run(Action::Layout(LayoutAction::SelectGrid(
+            ChartLayoutMode::TwoHorizontal,
+        )));
+        terminal.run(delete);
+        assert!(terminal.charts[1].drawings().drawings.is_empty());
+        assert_eq!(listed(&mut terminal), ["AAPL"]);
     }
 
     #[test]
