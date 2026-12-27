@@ -32,6 +32,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Lock and Hide in the terminal's drawing menu and selection toolbar apply to every selected drawing, with one undo step. ([#3479](https://github.com/userFRM/egui-charts/issues/3479))
 - The terminal keeps starred drawing tools, cursor modes and registered tool favourites, and the favourites strip's visibility and position, across restarts. ([#3765](https://github.com/userFRM/egui-charts/issues/3765))
 - The terminal's Copy price copies the text its menu row shows, on the clicked pane's or series' scale, where it wrote the price at the instrument's precision, and the series menu of a compared series opens its alert on that series' symbol, where it named the chart's. ([#4898](https://github.com/userFRM/egui-charts/issues/4898))
 - The terminal's Icons/Emojis picker offers the full Unicode emoji set in colour, and placed emoji, signposts and the Magic cursor's confetti draw in colour. ([#4386](https://github.com/userFRM/egui-charts/issues/4386))
