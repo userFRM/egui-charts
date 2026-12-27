@@ -2086,13 +2086,8 @@ impl DemoApp {
 
     fn write_export(&mut self, save_path: Option<std::path::PathBuf>, extension: &str, out: &[u8]) {
         let from_dialog = save_path.is_some();
-        let path = save_path.unwrap_or_else(|| default_export_path(&self.state.symbol, extension));
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = std::fs::write(&path, out).map_err(|e| e.to_string());
-        #[cfg(target_arch = "wasm32")]
-        let result = browser_download(out, &path);
-        match result {
-            Ok(()) => {
+        match save_export(save_path, &self.state.symbol, extension, out) {
+            Ok(path) => {
                 if from_dialog {
                     self.export_dialog.mark_success();
                 }
@@ -5587,12 +5582,8 @@ impl DemoApp {
         png: &[u8],
         path: Option<std::path::PathBuf>,
     ) -> Result<String, String> {
-        let path = path.unwrap_or_else(|| default_export_path(&self.state.symbol, "png"));
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = std::fs::write(&path, png).map_err(|error| error.to_string());
-        #[cfg(target_arch = "wasm32")]
-        let result = browser_download(png, &path);
-        result.map(|()| format!("Export successful: {}", path.display()))
+        save_export(path, &self.state.symbol, "png", png)
+            .map(|path| format!("Export successful: {}", path.display()))
     }
 }
 
@@ -5651,6 +5642,51 @@ fn default_export_path(symbol: &str, extension: &str) -> std::path::PathBuf {
     return std::env::temp_dir().join(filename);
     #[cfg(target_arch = "wasm32")]
     std::path::PathBuf::from(filename)
+}
+
+/// Saves an export and returns its path. A file at a `path` the user chose is replaced. Without
+/// one, the export gets the default name, and a counter when that file already exists, such as
+/// `SAMPLE_2026-11-20_06-50-12_2.png`, so two exports in one second are both kept.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_export(
+    path: Option<std::path::PathBuf>,
+    symbol: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    if let Some(path) = path {
+        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        return Ok(path);
+    }
+    let mut path = default_export_path(symbol, extension);
+    let stem = path.file_stem().unwrap_or_default();
+    let stem = stem.to_string_lossy().into_owned();
+    let mut count = 1;
+    let mut file = loop {
+        match std::fs::File::create_new(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                count += 1;
+                path.set_file_name(format!("{stem}_{count}.{extension}"));
+            }
+            result => break result.map_err(|error| error.to_string())?,
+        }
+    };
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
+/// Downloads an export under `path`, or the default name without one. The browser keeps an
+/// earlier download of the same name.
+#[cfg(target_arch = "wasm32")]
+fn save_export(
+    path: Option<std::path::PathBuf>,
+    symbol: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    let path = path.unwrap_or_else(|| default_export_path(symbol, extension));
+    browser_download(bytes, &path).map(|()| path)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -18358,6 +18394,13 @@ mod tests {
         }
     }
 
+    /// The path in the newest "Export successful" notice.
+    fn exported_path(app: &DemoApp) -> std::path::PathBuf {
+        let message = &app.toasts.toasts().last().unwrap().message;
+        let path = message.strip_prefix("Export successful: ");
+        path.unwrap_or_else(|| panic!("{message}")).into()
+    }
+
     /// The dialog's CSV choices reach the file the demo writes.
     #[test]
     fn csv_export_follows_the_dialog_data_options() {
@@ -18383,6 +18426,29 @@ mod tests {
         let header = csv.lines().next().unwrap();
         assert!(header.starts_with("time"), "{header}");
         assert!(!header.contains("open"), "{header}");
+
+        // Under the default name, a second export keeps the first.
+        let paths = [true, false].map(|include_main_series| {
+            let mut data = egui_charts::widget::DataExportOptions::default();
+            data.include_main_series = include_main_series;
+            app.run_export(
+                &ctx,
+                egui_charts::ui::export::ExportConfig {
+                    format: ExportFormat::Csv,
+                    data,
+                    ..Default::default()
+                },
+                None,
+            );
+            exported_path(&app)
+        });
+        let headers = paths.map(|path| {
+            let csv = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            csv.lines().next().unwrap().to_owned()
+        });
+        assert!(headers[0].contains("open"), "{headers:?}");
+        assert!(!headers[1].contains("open"), "{headers:?}");
     }
 
     #[test]
@@ -18469,46 +18535,53 @@ mod tests {
             output.drop_without_applying_deltas();
         }
 
-        // Every download of a symbol is kept: the default name carries the capture time.
+        // Every download of a symbol is kept: the default name carries the capture time, and a
+        // counter when an earlier download has that name.
         use chrono::Timelike;
         fn paths_time(path: &std::path::Path) -> chrono::NaiveDateTime {
             let name = path.file_name().unwrap().to_str().unwrap();
-            let stamp = name
-                .strip_prefix("BTC_USD_")
-                .and_then(|name| name.strip_suffix(".png"));
-            chrono::NaiveDateTime::parse_from_str(stamp.unwrap(), "%Y-%m-%d_%H-%M-%S").unwrap()
+            let stamp = name.strip_prefix("BTC_USD_").unwrap();
+            let (stamp, rest) = stamp.split_at("2026-11-20_06-50-12".len());
+            let count = rest.strip_suffix(".png").unwrap();
+            let number = count.strip_prefix('_').map(str::parse::<u32>);
+            assert!(count.is_empty() || matches!(number, Some(Ok(_))), "{name}");
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d_%H-%M-%S").unwrap()
         }
         let now = || chrono::Local::now().naive_local();
         app.state.symbol = "BTC/USD".into();
         let mut paths: Vec<std::path::PathBuf> = Vec::new();
-        for _ in 0..2 {
-            // The second download is a second after the first.
-            while paths.len() == 1 && now().with_nanosecond(0).unwrap() <= paths_time(&paths[0]) {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+        // Download until three in a row land in the same second.
+        while paths
+            .windows(3)
+            .all(|three| paths_time(&three[0]) != paths_time(&three[2]))
+        {
+            assert!(paths.len() < 50, "no three downloads in one second");
             let before = now().with_nanosecond(0).unwrap();
             app.handle_top_toolbar(&ctx, TopToolbarAction::TakeScreenshot);
-            app.screenshot_requested.as_mut().unwrap().1.size = [200, 120];
+            let options = &mut app.screenshot_requested.as_mut().unwrap().1;
+            options.size = [200, 120];
+            options.include_timestamp = false;
+            options.include_crosshair = paths.len() % 2 == 1;
             app.handle_screenshot(&ctx);
             let after = now();
-            let message = &app.toasts.toasts().last().unwrap().message;
-            let path = std::path::PathBuf::from(
-                message
-                    .strip_prefix("Export successful: ")
-                    .unwrap_or_else(|| panic!("{message}")),
-            );
+            let path = exported_path(&app);
             assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
             assert!(
                 (before..=after).contains(&paths_time(&path)),
                 "{}",
                 path.display()
             );
-            assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG"));
             paths.push(path);
         }
-        assert_ne!(paths[0], paths[1]);
-        for path in paths {
-            std::fs::remove_file(path).unwrap();
+        let saved: Vec<_> = paths
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect();
+        for path in &paths {
+            let _ = std::fs::remove_file(path);
+        }
+        for (index, png) in saved.iter().enumerate() {
+            assert!(*png == images[index % 2], "{}", paths[index].display());
         }
     }
 
