@@ -910,6 +910,7 @@ Terminal,Crosshair and interaction,"Chart, series and drawing context menus",inc
 Terminal,Crosshair and interaction,Hover tooltip and floating data window,incomplete,host,terminal/src/drawings.rs,4034
 Terminal,Datafeed API,Quotes for watchlist and details,incomplete,host,terminal/src/panels.rs,3285
 Terminal,Drawing management,Per-tool settings dialog,incomplete,host,terminal/src/drawings.rs;terminal/src/studies.rs,
+Terminal,Drawing management,Lock and hide selected drawings,unverified,host,terminal/src/drawings.rs,3479
 Terminal,Drawings,Polyline,unverified,host,terminal/src/drawings.rs,
 Terminal,Indicator infrastructure,Indicator templates,incomplete,host,terminal/src/compare.rs,
 Terminal,Indicator infrastructure,Other-symbol inputs,unverified,host,terminal/src/studies.rs,4619

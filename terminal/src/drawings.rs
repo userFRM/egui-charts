@@ -542,10 +542,18 @@ impl Terminal {
                 match action {
                     DrawingContextMenuAction::Delete => manager.delete_selected(),
                     DrawingContextMenuAction::Lock => {
-                        let _ = manager.edit_drawing(id, |d| d.locked = !d.locked);
+                        let locked = manager
+                            .drawings
+                            .iter()
+                            .any(|drawing| drawing.id == id && drawing.locked);
+                        manager.set_selected_locked(!locked);
                     }
                     DrawingContextMenuAction::Hide => {
-                        let _ = manager.edit_drawing(id, |d| d.visible = !d.visible);
+                        let visible = manager
+                            .drawings
+                            .iter()
+                            .any(|drawing| drawing.id == id && drawing.visible);
+                        manager.set_selected_visible(!visible);
                     }
                     DrawingContextMenuAction::BringToFront => manager.bring_to_front(id),
                     DrawingContextMenuAction::SendToBack => manager.send_to_back(id),
@@ -1747,6 +1755,65 @@ mod tests {
             frame(&mut terminal, SIZE, vec![Event::PointerGone]);
             assert_eq!(terminal.build_data_window().close, latest, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn drawing_menu_bulk_lock_and_hide_follow_clicked_state_and_undo_together() {
+        use egui_charts::ui::context_menu::ChartContextAction as Menu;
+        use egui_charts::ui::dialogs::DrawingContextMenuAction as Draw;
+
+        let mut terminal = ready();
+        let manager = terminal.chart_mut().drawings_mut();
+        for id in 0..3 {
+            manager.add_synced_drawing(line(id)).unwrap();
+        }
+        let ids: Vec<_> = manager.drawings.iter().map(|drawing| drawing.id).collect();
+        manager.drawings[1].locked = true;
+        manager.drawings[2].visible = false;
+        manager.select_drawings([ids[1], ids[0], ids[2]]);
+
+        let states = |terminal: &Terminal| {
+            terminal
+                .chart()
+                .drawings()
+                .drawings
+                .iter()
+                .map(|drawing| (drawing.locked, drawing.visible))
+                .collect::<Vec<_>>()
+        };
+        let menu = |terminal: &mut Terminal, action| {
+            assert!(
+                terminal
+                    .run(Action::ChartMenu(Menu::Drawing(action)))
+                    .is_none()
+            );
+        };
+
+        menu(&mut terminal, Draw::Hide);
+        assert_eq!(
+            states(&terminal),
+            [(false, false), (true, false), (false, false)]
+        );
+        assert!(terminal.chart_mut().undo());
+        assert_eq!(
+            states(&terminal),
+            [(false, true), (true, true), (false, false)]
+        );
+
+        terminal
+            .chart_mut()
+            .drawings_mut()
+            .select_drawings(ids.iter().copied());
+        menu(&mut terminal, Draw::Lock);
+        assert_eq!(
+            states(&terminal),
+            [(true, true), (true, true), (true, false)]
+        );
+        assert!(terminal.chart_mut().undo());
+        assert_eq!(
+            states(&terminal),
+            [(false, true), (true, true), (false, false)]
+        );
     }
 
     #[test]
