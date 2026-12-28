@@ -1843,7 +1843,7 @@ pub(crate) fn render_footprint_statistics_rows_read(
         {
             continue;
         }
-        let share = |side: f64| (volume > 0.0).then(|| side / volume * 100.0);
+        let share = |side: f64| (volume > 0.0).then_some(side / volume * 100.0);
         let poc = rows
             .contains(&FootprintStatistic::PointOfControl)
             .then(|| {
@@ -1891,7 +1891,7 @@ pub(crate) fn render_footprint_statistics_rows_read(
             Some(row.max_delta),
             cumulative_known.then(|| crate::data::side_delta(ask, bid)),
             row.delta_percent(),
-            (row.bid > 0.0).then(|| row.ask / row.bid),
+            (row.bid > 0.0).then_some(row.ask / row.bid),
             Some(row.trades() as f64),
             row.average_size(),
             share(row.bid),

@@ -3816,7 +3816,7 @@ mod tests {
             assert!((metrics.all.net_profit - profit).abs() < 1e-15);
             assert_eq!(
                 metrics.all.win_rate,
-                (closed > 0).then(|| wins as f64 / closed as f64)
+                (closed > 0).then_some(wins as f64 / closed as f64)
             );
             assert_eq!(metrics.all.profit_factor, None);
             #[cfg(feature = "csv")]

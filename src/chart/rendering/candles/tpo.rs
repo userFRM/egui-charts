@@ -1332,7 +1332,7 @@ pub(crate) fn profile_at(
             let left = anchor - volume_shift(&config) - label_room;
             if reach > 0 && pos.x >= left && pos.x < anchor + reach as f32 * column {
                 let period = (pos.x >= anchor)
-                    .then(|| ((pos.x - anchor) / column) as usize)
+                    .then_some(((pos.x - anchor) / column) as usize)
                     .and_then(|col| {
                         if let Some(starts) = &starts {
                             starts

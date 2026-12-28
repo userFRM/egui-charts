@@ -666,7 +666,7 @@ impl OrderTicket {
             let entry = entry?;
             let reward = reward(request, entry)?;
             let risk = risk(request, entry)?;
-            (risk > 0.0).then(|| reward / risk)
+            (risk > 0.0).then_some(reward / risk)
         });
         if let Some(ratio) = ratio {
             let ratio = l10n::format_text(

@@ -407,10 +407,11 @@ impl AlertFeed {
                     );
                     self.end = end || before.is_none();
                     self.ready = self.end
-                        || self.start.map_or_else(
-                            || self.bars.len() >= self.request.count,
-                            |start| self.bars.first().is_some_and(|bar| bar.time <= start),
-                        );
+                        || self
+                            .start
+                            .map_or(self.bars.len() >= self.request.count, |start| {
+                                self.bars.first().is_some_and(|bar| bar.time <= start)
+                            });
                     self.request.before = before;
                     if merged.rejected > 0 {
                         errors.push(FeedError::InvalidData("Invalid alert history bars".into()));
