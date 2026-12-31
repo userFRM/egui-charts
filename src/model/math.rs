@@ -130,7 +130,7 @@ impl WeightedPrices {
 
     /// `sum(price * volume) / sum(volume)`; `None` while the volume sums to zero.
     pub(crate) fn mean(&self) -> Option<f64> {
-        (self.volume != 0.0).then(|| self.price_volume / self.volume)
+        (self.volume != 0.0).then_some(self.price_volume / self.volume)
     }
 
     /// Volume-weighted population standard deviation of the prices about their mean; `None`

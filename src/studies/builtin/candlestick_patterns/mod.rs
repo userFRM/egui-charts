@@ -786,7 +786,7 @@ impl Indicator for CandlestickPatterns {
                     None => {
                         state.ranges += 1;
                         state.range_sum += true_range;
-                        (state.ranges == MARK_ATR).then(|| state.range_sum / MARK_ATR as f64)
+                        (state.ranges == MARK_ATR).then_some(state.range_sum / MARK_ATR as f64)
                     }
                 };
                 if state.closes.len() > 200 {

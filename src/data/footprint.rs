@@ -108,7 +108,7 @@ impl FootprintLevel {
 
     /// Ask divided by bid. Undefined when the bid is zero.
     pub fn ratio(&self) -> Option<f64> {
-        (self.bid > 0.0).then(|| self.ask / self.bid)
+        (self.bid > 0.0).then_some(self.ask / self.bid)
     }
 }
 

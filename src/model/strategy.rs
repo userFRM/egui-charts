@@ -660,7 +660,7 @@ fn trade_stats(trades: &[&StrategyTrade], capital: f64) -> StrategyTradeStats {
     }
     let closed = p.closed_trades as f64;
     p.net_profit_fraction = (capital.is_finite() && capital > 0.0)
-        .then(|| p.net_profit / capital)
+        .then_some(p.net_profit / capital)
         .and_then(finite);
     p.profit_factor = finite(p.gross_profit / p.gross_loss);
     p.win_rate = finite(p.winning_trades as f64 / closed);
@@ -1208,7 +1208,7 @@ impl StrategyReport {
             .and_then(|size| finite(p.all.net_profit / size));
         let phases = curve_phases(&curve);
         let average =
-            |total: f64, count: usize| (count > 0).then(|| total / count as f64).and_then(finite);
+            |total: f64, count: usize| (count > 0).then_some(total / count as f64).and_then(finite);
         p.average_drawdown = average(phases.drawdown, phases.drawdowns);
         p.average_drawdown_days = average(phases.drawdown_seconds / 86_400.0, phases.drawdowns);
         p.average_run_up = average(phases.run_up, phases.run_ups);
@@ -1632,7 +1632,7 @@ impl StrategyReport {
                 }
             }
             let average =
-                |(bars, trades): (u128, usize)| (trades > 0).then(|| bars as f64 / trades as f64);
+                |(bars, trades): (u128, usize)| (trades > 0).then_some(bars as f64 / trades as f64);
             StrategyHolding {
                 average_bars: average(sums[0]),
                 average_winning_bars: average(sums[1]),
